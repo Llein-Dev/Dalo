@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.zalux.ZaluxR</id>
+  <name>Zalux</name>
+  <summary>Lightweight native Rust desktop client for Zalo</summary>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>
+      Zalux Rush is a lightweight, high-refresh native Rust desktop client for Zalo
+      built on Dioxus Desktop, featuring 1-1 and group audio/video calls, full sync-v2
+      history synchronization, ZStyle/RTF rendering, interactive group polls, and
+      floating incoming call alerts.
+    </p>
+  </description>
+  <launchable type="desktop-id">zalux-r.desktop</launchable>
+  <provides>
+    <binary>zalux-r</binary>
+  </provides>
+  <categories>
+    <category>Network</category>
+    <category>InstantMessaging</category>
+  </categories>
+</component>

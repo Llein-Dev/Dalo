@@ -1,0 +1,81 @@
+[package]
+name = "zalux-r"
+version = "1.0.0"
+edition = "2021"
+description = "Zalux Rush - lightweight native Zalo desktop client (Dioxus + zalo-core/zalo-app)"
+license = "MIT"
+authors = ["Zalux Contributors"]
+repository = "https://github.com/todo-laterx/zalux-r"
+
+[dependencies]
+mimalloc = { version = "0.1", default-features = false }
+dioxus = { version = "0.7", features = ["desktop", "logger"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
+zalo-core = { path = "crates/zalo-core" }
+zalo-app = { path = "crates/zalo-app" }
+# Decode RGBA cho badge "nướng" vào tray icon. image + png đã được
+# dioxus-desktop build sẵn trong graph — thêm trực tiếp không tốn compile.
+image = { version = "0.25", default-features = false, features = ["png"] }
+futures-lite = "2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
+notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
+# Badge dock qua Unity LauncherEntry (src/system/dock_badge.rs). zbus 6 đã có
+# sẵn trong graph qua notify-rust (feature set trùng → không compile thêm).
+zbus = { version = "6", default-features = false, features = ["proxy", "default-rt"] }
+webkit2gtk = { version = "=2.0.1", features = ["v2_38"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+rfd = "0.17"
+notify-rust = "4.19.0"
+
+[package.metadata.deb]
+name = "zalux-r"
+maintainer = "Zalux Contributors"
+section = "net"
+priority = "optional"
+depends = "$auto, libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1"
+recommends = "libgtk-layer-shell0, ffmpeg"
+extended-description = """\
+Zalux Rush is a lightweight native Rust desktop client for Zalo built with Dioxus Desktop, \
+supporting full-refresh GPU acceleration, 1-1 & group audio/video calls, sync-v2 history, \
+ZStyle/RTF messages, interactive polls, and floating incoming call alerts."""
+assets = [
+    ["target/release/zalux-r", "usr/bin/zalux-r", "755"],
+    ["packaging/linux/zalux-r.desktop", "usr/share/applications/zalux-r.desktop", "644"],
+    ["packaging/linux/io.zalux.ZaluxR.metainfo.xml", "usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml", "644"],
+    ["assets/zalux.png", "usr/share/icons/hicolor/256x256/apps/zalux-r.png", "644"],
+]
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/zalux-r", dest = "/usr/bin/zalux-r", mode = "755" },
+    { source = "packaging/linux/zalux-r.desktop", dest = "/usr/share/applications/zalux-r.desktop", mode = "644" },
+    { source = "packaging/linux/io.zalux.ZaluxR.metainfo.xml", dest = "/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml", mode = "644" },
+    { source = "assets/zalux.png", dest = "/usr/share/icons/hicolor/256x256/apps/zalux-r.png", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+gtk3 = "*"
+"webkit2gtk4.1" = "*"
+
+[package.metadata.generate-rpm.recommends]
+gtk-layer-shell = "*"
+ffmpeg-free = "*"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+strip = true
+opt-level = "z"
+lto = true

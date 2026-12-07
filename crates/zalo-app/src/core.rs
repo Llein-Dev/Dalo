@@ -1,0 +1,513 @@
+//! `AppCore` — state dùng chung cho sidecar Electron và vỏ Tauri.
+//!
+//! Layout dữ liệu:
+//! - `$XDG_DATA_HOME/me.zalo.lite.unofficial` (fallback `$HOME/.local/share/...`)
+//! - `zalo-lite.db` (schema như Tauri), `session.json` (uid/cookies/service map)
+//! - Secret Service: service `me.zalo.lite.unofficial`, user `session`
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde_json::Value;
+use zalo_core::context::{create_pc_context, Context};
+use zalo_core::qr::HttpClient;
+
+use crate::db::Db;
+
+pub type EventTx = tokio::sync::mpsc::UnboundedSender<(String, Value)>;
+
+/// Snapshot phiên không giữ lock qua `.await`.
+pub(crate) struct SessionParts {
+    pub ctx: Context,
+    pub secret: String,
+    pub imei: String,
+    pub cookies: String,
+}
+
+#[derive(Clone)]
+pub struct AppCore {
+    pub data_dir: PathBuf,
+    pub db: Db,
+    /// `Arc<Mutex<_>>` để poll loop QR và UI dùng chung mà không cần Tauri.
+    pub ctx: Arc<Mutex<Context>>,
+    pub cookies: Arc<Mutex<String>>,
+    pub service_map: Arc<Mutex<Value>>,
+    pub zpw_ws: Arc<Mutex<Vec<String>>>,
+    pub events: EventTx,
+    /// Trạng thái đồng bộ tin nhắn (transfer-sync-v2).
+    pub sync: Arc<crate::sync::SyncManager>,
+    /// Cuộc gọi thoại/video (ZRTC + SRTP).
+    pub call: Arc<crate::call_engine::CallManager>,
+    /// Cuộc gọi nhóm (Zavi SFU).
+    pub group: Arc<crate::group_engine::GroupManager>,
+
+    client: Arc<Mutex<Option<HttpClient>>>,
+    poll_cancel: Arc<AtomicBool>,
+    qr_generation: Arc<AtomicU64>,
+    last_status: Arc<Mutex<Value>>,
+    /// Mốc `typing_start` cuối theo thread (debounce 4s phía gửi).
+    typing_last: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    /// Kênh gửi lệnh qua WS realtime (cmd, subCmd, body). `None` khi chưa có
+    /// kết nối; `request_old_reactions` dùng kênh này để không cần await.
+    pub(crate) ws_out:
+        Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<(u16, u8, String)>>>>,
+    /// WS realtime: `swap(true)` để start idempotent.
+    live_started: Arc<AtomicBool>,
+    /// Tăng mỗi lần start/stop; vòng lặp WS cũ thấy khác thì tự thoát.
+    live_generation: Arc<AtomicU64>,
+    /// Chờ WS `file_done` (cmd 601) cho upload asyncfile: fileId → fileUrl.
+    pub upload_waiters:
+        Arc<Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+    /// Backoff backfill tên nhóm (`getmg-v2` gộp): gid → lượt thử cuối.
+    /// Nhóm server không bao giờ trả info không bị hỏi lại mỗi lượt 45s.
+    group_enrich_cool: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    /// Cache dùng chung + singleflight lock cho `/api/social/friend/getfriends`:
+    /// chia sẻ xuyên suốt giữa `threads()`, `friends_list()`, `friend_global_ids()` và `sync`
+    /// để tránh gọi trùng lặp dẫn tới Zalo rate-limit (HTTP 429 / empty body).
+    pub(crate) friends_raw_cache: Arc<Mutex<Option<(std::time::Instant, Vec<Value>)>>>,
+    pub(crate) friends_fetch_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Cache dùng chung (TTL 45s) cho `/api/social/friend/onlines`.
+    pub(crate) onlines_cache: Arc<Mutex<Option<(std::time::Instant, Value)>>>,
+    /// Cờ nhận diện tài khoản đã chuyển sang `task.chat.zalo.me` (`board-wpa` trả `-69`).
+    pub(crate) board_migrated: Arc<AtomicBool>,
+}
+
+impl AppCore {
+    pub fn new(data_dir: PathBuf, events: EventTx) -> Result<Self, String> {
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            format!("tạo thư mục dữ liệu {}: {e}", data_dir.display())
+        })?;
+        // Nếu đã có `session.json` kèm `uid`, mở thẳng DB riêng `<data_dir>/accounts/<uid>/zalo-lite.db`
+        // ngay khi khởi động để tuyệt đối không lẫn dữ liệu tài khoản cũ.
+        let db = if let Some(uid) = crate::session::peek_session_uid(&data_dir) {
+            Db::open_for_account(&data_dir, &uid)?
+        } else {
+            Db::open(&data_dir)?
+        };
+        let mut ctx = create_pc_context(None);
+        ctx.imei = Some(zalo_core::utils::new_imei(
+            zalo_core::context::PC_USER_AGENT,
+        ));
+        Ok(Self {
+            data_dir,
+            db,
+            ctx: Arc::new(Mutex::new(ctx)),
+            cookies: Arc::new(Mutex::new(String::new())),
+            service_map: Arc::new(Mutex::new(Value::Null)),
+            zpw_ws: Arc::new(Mutex::new(Vec::new())),
+            events,
+            sync: Arc::new(crate::sync::SyncManager::default()),
+            call: Arc::new(crate::call_engine::CallManager::default()),
+            group: Arc::new(crate::group_engine::GroupManager::default()),
+            client: Arc::new(Mutex::new(None)),
+            poll_cancel: Arc::new(AtomicBool::new(false)),
+            qr_generation: Arc::new(AtomicU64::new(0)),
+            last_status: Arc::new(Mutex::new(serde_json::json!({"state": "idle"}))),
+            typing_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            ws_out: Arc::new(Mutex::new(None)),
+            live_started: Arc::new(AtomicBool::new(false)),
+            live_generation: Arc::new(AtomicU64::new(0)),
+            upload_waiters: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            group_enrich_cool: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            friends_raw_cache: Arc::new(Mutex::new(None)),
+            friends_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            onlines_cache: Arc::new(Mutex::new(None)),
+            board_migrated: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// `uid` đang đăng nhập trong RAM (nếu có).
+    pub fn current_uid(&self) -> Option<String> {
+        Self::lock(&self.ctx)
+            .ok()
+            .and_then(|c| c.uid.clone())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    /// Thư mục dữ liệu riêng theo tài khoản đang đăng nhập (`accounts/<uid>`),
+    /// fallback về `data_dir` nếu chưa có phiên.
+    pub fn account_data_dir(&self) -> PathBuf {
+        self.current_uid()
+            .and_then(|uid| crate::db::account_dir(&self.data_dir, &uid))
+            .unwrap_or_else(|| self.data_dir.clone())
+    }
+
+    /// WebSocket realtime hiện đã có kênh gửi lệnh (`ws_out`) hay chưa.
+    pub fn ws_ready(&self) -> bool {
+        Self::lock(&self.ws_out)
+            .map(|slot| slot.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Đồng bộ cờ `pinned` trong DB với danh sách ghim chính thức từ server.
+    pub fn sync_pinned_flags(&self, pinned_ids: &[String]) {
+        self.db.sync_pinned_flags(pinned_ids);
+    }
+
+    /// Xoá toàn bộ cache trong RAM + HTTP cookie store khi đổi tài khoản / đăng xuất.
+    pub fn reset_account_caches(&self) {
+        self.invalidate_friends_cache();
+        if let Ok(mut m) = self.group_enrich_cool.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.typing_last.lock() {
+            m.clear();
+        }
+        self.board_migrated.store(false, Ordering::SeqCst);
+        if let Ok(mut cl) = self.client.lock() {
+            *cl = None;
+        }
+        zalo_core::webqr::clear_cookies();
+    }
+
+    /// Xoá cache bạn bè & trạng thái online khi có thay đổi (kết bạn/huỷ/đổi biệt danh/đăng xuất).
+    pub fn invalidate_friends_cache(&self) {
+        if let Ok(mut g) = self.friends_raw_cache.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.onlines_cache.lock() {
+            *g = None;
+        }
+    }
+
+    /// Gửi event tới UI. Không log payload (có thể chứa nội dung tin).
+    pub fn emit(&self, event: &str, payload: Value) {
+        let _ = self.events.send((event.to_string(), payload));
+    }
+
+    pub(crate) fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>, String> {
+        m.lock().map_err(|e| format!("khoá dữ liệu bị lỗi: {e}"))
+    }
+
+    pub(crate) fn set_last_status(&self, v: Value) {
+        if let Ok(mut last) = Self::lock(&self.last_status) {
+            *last = v;
+        }
+    }
+
+    pub(crate) fn last_status_value(&self) -> Value {
+        Self::lock(&self.last_status)
+            .map(|v| v.clone())
+            .unwrap_or_else(|_| serde_json::json!({"state": "idle"}))
+    }
+
+    /// Backfill tên nhóm này đang trong cooldown (10 phút, in-memory)?
+    pub(crate) fn group_enrich_cooling(&self, gid: &str) -> bool {
+        match Self::lock(&self.group_enrich_cool) {
+            Ok(m) => m
+                .get(gid)
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(600)),
+            Err(_) => false,
+        }
+    }
+
+    /// Ghi nhận một lượt backfill cho gid (kể cả thất bại — cooldown tránh
+    /// hỏi lại mỗi lượt refresh 45s). Nhóm nào resolve được sẽ tự khỏi cần
+    /// backfill nữa vì tên đã persist.
+    pub(crate) fn mark_group_enrich(&self, gid: &str) {
+        if let Ok(mut m) = Self::lock(&self.group_enrich_cool) {
+            m.insert(gid.to_string(), std::time::Instant::now());
+        }
+    }
+
+    pub(crate) fn cancel_flag(&self) -> bool {
+        self.poll_cancel.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_cancel(&self, value: bool) {
+        self.poll_cancel.store(value, Ordering::SeqCst);
+    }
+
+    /// Tăng thế hệ QR; poll loop cũ tự dừng khi thấy thế hệ đổi.
+    pub(crate) fn next_qr_generation(&self) -> u64 {
+        self.qr_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(crate) fn current_qr_generation(&self) -> u64 {
+        self.qr_generation.load(Ordering::SeqCst)
+    }
+
+    /// Bắt đầu listener WS realtime. `None` nếu đã chạy (idempotent).
+    pub(crate) fn begin_live(&self) -> Option<u64> {
+        if self.live_started.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(self.live_generation.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+
+    /// Dừng listener (logout/force logout). Vòng lặp generation cũ tự thoát.
+    pub(crate) fn stop_live(&self) {
+        self.live_started.store(false, Ordering::SeqCst);
+        self.live_generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Task listener kết thúc; chỉ mở cờ nếu chưa có thế hệ mới hơn.
+    pub(crate) fn end_live(&self, generation: u64) {
+        if self.current_live_generation() == generation {
+            self.live_started.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn current_live_generation(&self) -> u64 {
+        self.live_generation.load(Ordering::SeqCst)
+    }
+
+    /// Debounce typing chiều đi: `true` = vừa gửi trong 4s, caller nên bỏ qua.
+    /// `false` = đã ghi mốc mới, caller được gửi.
+    pub(crate) fn typing_throttled(&self, thread_id: &str) -> bool {
+        const THROTTLE: std::time::Duration = std::time::Duration::from_secs(4);
+        let now = std::time::Instant::now();
+        let Ok(mut m) = Self::lock(&self.typing_last) else {
+            return false;
+        };
+        if let Some(last) = m.get(thread_id) {
+            if now.duration_since(*last) < THROTTLE {
+                return true;
+            }
+        }
+        m.insert(thread_id.to_string(), now);
+        false
+    }
+
+    /// Xoá mốc debounce (khi gửi tin xong hoặc dừng nhập).
+    pub(crate) fn clear_typing(&self, thread_id: &str) {
+        if let Ok(mut m) = Self::lock(&self.typing_last) {
+            m.remove(thread_id);
+        }
+    }
+
+    /// Gắn kênh WS của connection hiện tại (session_loop gọi khi bắt đầu).
+    pub(crate) fn set_ws_out(
+        &self,
+        tx: tokio::sync::mpsc::UnboundedSender<(u16, u8, String)>,
+    ) {
+        if let Ok(mut slot) = Self::lock(&self.ws_out) {
+            *slot = Some(tx);
+        }
+    }
+
+    /// Bỏ kênh khi connection đóng; lệnh sau đó trả `sent:false` thay vì treo.
+    pub(crate) fn clear_ws_out(&self) {
+        if let Ok(mut slot) = Self::lock(&self.ws_out) {
+            *slot = None;
+        }
+    }
+
+    /// Yêu cầu server đẩy lại reaction cũ của hội thoại (zca-js
+    /// `requestOldReactions`): cmd 610 (1-1) / 611 (nhóm), subCmd 1.
+    /// Best-effort: chưa có WS/không gửi được thì trả `{sent:false}`.
+    pub fn request_old_reactions(&self, thread_id: &str) -> Result<Value, String> {
+        let cmd = old_reaction_cmd(self.is_group(thread_id));
+        let body = serde_json::json!({
+            "version": 1,
+            "cmd": cmd,
+            "subCmd": 1,
+            // Web dùng lastId:"1" cho lần đầu và kèm reqId (offline queue).
+            "data": {
+                "first": true,
+                "reqId": (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0) % 1_000_000_000) as u32,
+                "lastId": "1",
+                "preIds": [],
+            },
+        })
+        .to_string();
+        let tx = {
+            let slot = Self::lock(&self.ws_out)?;
+            slot.clone()
+        };
+        let Some(tx) = tx else {
+            return Ok(serde_json::json!({"sent": false}));
+        };
+        match tx.send((cmd, 1, body)) {
+            Ok(()) => Ok(serde_json::json!({"sent": true, "cmd": cmd})),
+            Err(_) => Ok(serde_json::json!({"sent": false, "reason": "ws đã đóng"})),
+        }
+    }
+
+    pub(crate) fn http_client(&self) -> Result<HttpClient, String> {
+        let mut client = Self::lock(&self.client)?;
+        if client.is_none() {
+            *client = Some(zalo_core::qr::http_client().map_err(|e| e.to_string())?);
+        }
+        Ok(client.clone().expect("HTTP client vừa khởi tạo"))
+    }
+
+    pub(crate) fn session_parts(&self) -> Result<SessionParts, String> {
+        let ctx = { Self::lock(&self.ctx)?.clone() };
+        let secret = ctx.secret_key.clone().unwrap_or_default();
+        if secret.is_empty() {
+            return Err("chưa đăng nhập".into());
+        }
+        let imei = ctx.imei.clone().unwrap_or_default();
+        let cookies = Self::lock(&self.cookies)?.clone();
+        Ok(SessionParts {
+            ctx,
+            secret,
+            imei,
+            cookies,
+        })
+    }
+
+    pub(crate) fn service_map_value(&self) -> Value {
+        Self::lock(&self.service_map)
+            .map(|v| v.clone())
+            .unwrap_or(Value::Null)
+    }
+
+    pub(crate) fn clear_session_state(&self) -> Result<(), String> {
+        {
+            let mut ctx = Self::lock(&self.ctx)?;
+            ctx.uid = None;
+            ctx.secret_key = None;
+        }
+        *Self::lock(&self.cookies)? = String::new();
+        *Self::lock(&self.service_map)? = Value::Null;
+        self.zpw_ws
+            .lock()
+            .map_err(|e| format!("khoá zpw_ws bị lỗi: {e}"))?
+            .clear();
+        self.reset_account_caches();
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_path(&self) -> PathBuf {
+        crate::session::session_path(&self.data_dir)
+    }
+}
+
+/// `requestOldReactions` dùng 610 cho chat 1-1, 611 cho nhóm (zca-js listen.js).
+pub(crate) fn old_reaction_cmd(is_group: bool) -> u16 {
+    if is_group { 611 } else { 610 }
+}
+
+/// `$XDG_DATA_HOME/me.zalo.lite.unofficial` hoặc `$HOME/.local/share/...`.
+/// Tách hàm thuần để test không cần đụng biến môi trường.
+pub fn data_dir_from(
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    let base = xdg_data_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| {
+            home.filter(|p| !p.as_os_str().is_empty())
+                .map(|h| h.join(".local").join("share"))
+        })
+        .ok_or_else(|| "không xác định được XDG_DATA_HOME/HOME".to_string())?;
+    Ok(base.join("me.zalo.lite.unofficial"))
+}
+
+pub fn default_data_dir() -> Result<PathBuf, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return Ok(p.join("me.zalo.lite.unofficial"));
+        }
+        if let Some(h) = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return Ok(h
+                .join("AppData")
+                .join("Roaming")
+                .join("me.zalo.lite.unofficial"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(h) = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            return Ok(h
+                .join("Library")
+                .join("Application Support")
+                .join("me.zalo.lite.unofficial"));
+        }
+    }
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    data_dir_from(xdg, home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_dir_prefers_xdg() {
+        let p = data_dir_from(
+            Some(PathBuf::from("/tmp/xdg")),
+            Some(PathBuf::from("/home/u")),
+        )
+        .unwrap();
+        assert_eq!(p, PathBuf::from("/tmp/xdg/me.zalo.lite.unofficial"));
+    }
+
+    #[test]
+    fn data_dir_falls_back_to_home() {
+        let p = data_dir_from(None, Some(PathBuf::from("/home/u"))).unwrap();
+        assert_eq!(
+            p,
+            PathBuf::from("/home/u/.local/share/me.zalo.lite.unofficial")
+        );
+    }
+
+    #[test]
+    fn data_dir_requires_a_base() {
+        assert!(data_dir_from(None, None).is_err());
+        assert!(data_dir_from(Some(PathBuf::new()), Some(PathBuf::new())).is_err());
+    }
+
+    #[test]
+    fn old_reaction_cmd_picks_direct_or_group() {
+        assert_eq!(old_reaction_cmd(false), 610);
+        assert_eq!(old_reaction_cmd(true), 611);
+    }
+
+    #[tokio::test]
+    async fn request_old_reactions_without_ws_reports_not_sent() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-old-reaction-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
+        let v = core.request_old_reactions("u1").expect("offline vẫn Ok");
+        assert_eq!(v["sent"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_core_creates_db_and_session_path() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-core-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
+        assert!(dir.join("zalo-lite.db").exists());
+        assert_eq!(
+            core.session_path(),
+            dir.join("session.json"),
+            "session.json phải nằm cùng data dir"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

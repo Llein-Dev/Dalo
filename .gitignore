@@ -1,0 +1,16 @@
+**/target/
+/dist
+*.log
+crates/*/Cargo.lock
+
+# Local agent / dev metadata
+.projectmem/
+AGENTS.md
+CLAUDE.md
+
+# Local session & runtime data
+session.json
+*.db
+*.sqlite*
+.env
+.env.*
