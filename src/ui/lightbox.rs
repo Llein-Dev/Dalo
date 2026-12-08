@@ -1,24 +1,43 @@
-//! Lightbox toàn màn hình xem ảnh/video — port từ
-//! `Zalo Linux/src/lib/components/chat/Lightbox.svelte`: thanh công cụ
-//! (thu/phóng, xoay có nhớ, lưu file), prev/next + filmstrip, zoom bằng cuộn
-//! thường / Ctrl+cuộn / nút / dblclick, pan khi đã phóng, xem video trong
-//! modal, phím tắt (Esc/←/→/+/−/0). Zoom/pan/xoay clamp tính trong
-//! `ui::media` (pure, test được).
+//! Lightbox toàn màn hình thuần GPUI xem ảnh/video (100% feature parity với bản Dioxus).
+//!
+//! Tính năng:
+//! - Thanh công cụ trên: bộ đếm `index+1 / total`, Thu nhỏ / Đặt lại 100% / Phóng to (`0.5x..3.0x`),
+//!   Xoay 90° có lưu đĩa (`chat_actions::media_rot_store`), Lưu vào Cloud (`save_url_to_cloud_now`),
+//!   Tải về máy (`open_or_download_file`), Mở ngoài (`open_external`), Đóng (`×`).
+//! - Sân khấu chính:
+//!   - Ảnh tải bất đồng bộ qua `media_cache::request_image` với xoay 0/90/180/270° và thu phóng,
+//!     hỗ trợ kéo pan khi đang phóng to, cuộn chuột để zoom, bấm nền đen để đóng.
+//!   - Video hiển thị poster + nút "Mở video bằng trình phát hệ thống" (`open_or_download_file`)
+//!     và nút mở trình duyệt (`open_external`).
+//! - Mũi tên Trước / Sau ở hai bên + dải filmstrip thumbnail cửa sổ trượt bên dưới.
+//! - Phím tắt đầy đủ: `Escape`, `Left`, `Right`, `+`/`=`, `-`/`_`, `0`, `r`.
 
-use dioxus::prelude::*;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, AsyncApp, Context, Entity, FocusHandle, Focusable, FontWeight, ImageSource,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    RenderImage, ScrollDelta, ScrollEvent, SharedString, Subscription, Window, div, img, px,
+    relative,
+};
+use gpui_component::tooltip::Tooltip;
 
 use crate::api;
+use crate::app::{AppEvent, AppStore, LightboxState, chat_actions, media_cache, spawn_bg};
+use crate::app::video_player::{VideoPlayer, fmt_video_time};
 use crate::i18n::t;
-use crate::ui::common::{Icon, Img};
+use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
-use crate::Ui;
+use crate::ui::reaction as rx_ui;
+use crate::ui::theme::{hex, hexa, palette};
 
-/// Bước zoom mỗi lần cuộn (như `zoomBy(1.15)` của bản Zalo).
+const ZOOM_MIN: f64 = 0.5;
+const ZOOM_MAX: f64 = 3.0;
 const WHEEL_FACTOR: f64 = 1.15;
-/// Bước zoom nút +/− và phím tắt (`zoomBy(1.25)`).
 const BUTTON_FACTOR: f64 = 1.25;
-/// Số lượng thumbnail tối đa hiển thị đồng thời trên filmstrip (cửa sổ trượt quanh `index`,
-/// tránh render hàng trăm ảnh cùng lúc gây khựng khi chuyển hình).
 const FILMSTRIP_WINDOW: usize = 15;
 
 /// Tính lát cắt cửa sổ trượt `[start..end)` tối đa `window` mục căn giữa quanh `index`.
@@ -40,521 +59,1757 @@ pub(crate) fn filmstrip_window(total: usize, index: usize, window: usize) -> (us
     (start, end)
 }
 
-/// Xả ngay bộ đệm giải mã VA-API/GStreamer của thẻ `<video>` trong Lightbox
-/// để `WebKitWebProcess` không giữ 120–180 MB RAM sau khi đóng hoặc chuyển slide.
-fn release_lightbox_video() {
-    let _ = document::eval(
-        r#"(()=>{
-            document.querySelectorAll('.lightbox video').forEach(v => {
-                try { v.pause(); v.removeAttribute('src'); v.load(); } catch (_) {}
-            });
-        })()"#,
-    );
+fn clamp_lb_zoom(next: f64) -> f64 {
+    let rounded = (next * 100.0).round() / 100.0;
+    rounded.clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
-#[component]
-pub fn LightboxView(ui: Ui) -> Element {
-    let mut zoom = use_signal(|| 1.0);
-    let mut tx = use_signal(|| 0.0);
-    let mut ty = use_signal(|| 0.0);
-    // (start_x, start_y, tx0, ty0) khi đang pan.
-    let mut panning = use_signal(|| Option::<(f64, f64, f64, f64)>::None);
-    let mut saving = use_signal(|| false);
+fn request_lb_image(
+    store: &Entity<AppStore>,
+    src: &str,
+    width_hint: u32,
+    rot: u32,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    let clean = src.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Some(hit) = media_cache::get_cached(clean, width_hint, rot) {
+        return Some(hit);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    if let Some(hit) = media_cache::request_image(clean.to_string(), width_hint, rot, move |key| {
+        let _ = tx.send(key);
+    }) {
+        return Some(hit);
+    }
+    let weak = store.downgrade();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(key) = rx.await {
+            let _ = weak.update(cx, |s, cx| {
+                s.media_cache_rev = s.media_cache_rev.wrapping_add(1);
+                cx.emit(AppEvent::MediaCacheUpdated(key));
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+    None
+}
 
-    // Đổi media (index/url mới) → reset zoom + vị trí và prefetch ngầm tối đa
-    // 1 ảnh kế tiếp (`index + 1`) ở tối đa 1440px để tiết kiệm RAM WebKit decoded RGBA.
-    // Khi đóng Lightbox (`None`, kể cả bằng Escape hoặc chuyển hội thoại) → xả `<video>` ngay.
-    use_effect(move || {
-        let Some(s) = ui.lightbox.read().clone() else {
-            release_lightbox_video();
+/// View GPUI độc lập hiển thị Lightbox toàn cửa sổ.
+pub struct LightboxView {
+    store: Entity<AppStore>,
+    focus_handle: FocusHandle,
+    zoom: f64,
+    pan_x: f64,
+    pan_y: f64,
+    pan_drag: Option<(f64, f64, f64, f64)>,
+    last_slide_key: String,
+    was_open: bool,
+    video_player: VideoPlayer,
+    video_url: String,
+    video_tick_running: bool,
+    video_fullscreen: bool,
+    _subs: Vec<Subscription>,
+}
+
+impl Focusable for LightboxView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl LightboxView {
+    pub fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let sub = cx.observe(&store, |this, store, cx| {
+            let open = store.read(cx).lightbox.is_some();
+            if !open {
+                this.was_open = false;
+                this.zoom = 1.0;
+                this.pan_x = 0.0;
+                this.pan_y = 0.0;
+                this.pan_drag = None;
+                this.last_slide_key.clear();
+                this.video_fullscreen = false;
+                this.stop_video();
+            }
+            cx.notify();
+        });
+        Self {
+            store,
+            focus_handle,
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            pan_drag: None,
+            last_slide_key: String::new(),
+            was_open: false,
+            video_player: VideoPlayer::new(),
+            video_url: String::new(),
+            video_tick_running: false,
+            video_fullscreen: false,
+            _subs: vec![sub],
+        }
+    }
+
+    fn stop_video(&mut self) {
+        self.video_player.stop();
+        self.video_url.clear();
+        self.video_fullscreen = false;
+    }
+
+    fn start_video_for_url(&mut self, url: String, cx: &mut Context<Self>) {
+        self.video_player.stop();
+        self.video_url = url.clone();
+        if url.trim().is_empty() {
             return;
+        }
+        self.video_player.set_loading(true);
+        self.ensure_video_tick(cx);
+
+        let hint = m::file_name_hint("video", "", &url);
+        let url_check = url.clone();
+        cx.spawn(async move |this, cx| {
+            let local_res = if PathBuf::from(&url).is_file() {
+                Ok(PathBuf::from(&url))
+            } else {
+                spawn_bg(async move { api::save_media(&url, &hint).await })
+                    .await
+                    .unwrap_or_else(|e| Err(e.to_string()))
+                    .map(PathBuf::from)
+            };
+            let _ = this.update(cx, |view, cx| {
+                if view.video_url != url_check {
+                    return;
+                }
+                match local_res {
+                    Ok(path) => {
+                        view.video_player.open_file(path, 0.0);
+                        view.ensure_video_tick(cx);
+                    }
+                    Err(err) => {
+                        view.video_player.set_error(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_video_tick(&mut self, cx: &mut Context<Self>) {
+        if self.video_tick_running {
+            return;
+        }
+        self.video_tick_running = true;
+        cx.spawn(async move |this, cx| {
+            let mut last_seq = 0u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(24))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if view.video_url.is_empty() {
+                            view.video_tick_running = false;
+                            return false;
+                        }
+                        let snap = view.video_player.snapshot();
+                        if snap.frame_seq != last_seq || snap.playing || snap.loading {
+                            last_seq = snap.frame_seq;
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.stop_video();
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.pan_drag = None;
+        self.was_open = false;
+        self.store.update(cx, |s, cx| {
+            s.close_popovers();
+            s.lightbox = None;
+            cx.notify();
+        });
+    }
+
+    fn step(&mut self, delta: i64, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            let Some(lb) = s.lightbox.as_mut() else {
+                return;
+            };
+            if lb.items.is_empty() {
+                return;
+            }
+            let next = lb.clamp_index((lb.index as i64 + delta).max(0) as usize);
+            if next != lb.index {
+                lb.index = next;
+                s.close_popovers();
+                cx.notify();
+            }
+        });
+    }
+
+    fn jump_to_index(&mut self, target: usize, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| {
+            let Some(lb) = s.lightbox.as_mut() else {
+                return;
+            };
+            if target < lb.items.len() && target != lb.index {
+                lb.index = target;
+                s.close_popovers();
+                cx.notify();
+            }
+        });
+    }
+
+    fn zoom_by(&mut self, factor: f64, cx: &mut Context<Self>) {
+        let next = clamp_lb_zoom(self.zoom * factor);
+        self.zoom = next;
+        if m::pan_reset_at_neutral(next) {
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+        }
+        cx.notify();
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.pan_drag = None;
+        cx.notify();
+    }
+
+    fn rotate_current(&mut self, cx: &mut Context<Self>) {
+        let (url, cur_rot) = {
+            let s = self.store.read(cx);
+            let Some(item) = s.lightbox.as_ref().and_then(|lb| lb.current()) else {
+                return;
+            };
+            if item.video || item.url.is_empty() {
+                return;
+            }
+            let rot = m::rot_get(&s.media_rot, &item.url);
+            (item.url.clone(), rot)
         };
-        if *zoom.peek() != 1.0 {
-            zoom.set(1.0);
-        }
-        if *tx.peek() != 0.0 {
-            tx.set(0.0);
-        }
-        if *ty.peek() != 0.0 {
-            ty.set(0.0);
-        }
-        let cur_i = s.index;
-        let len = s.items.len();
-        let mut full_targets: Vec<String> = Vec::new();
-        let mut thumb_targets: Vec<String> = Vec::new();
-        let ni = cur_i.saturating_add(1);
-        if ni < len {
-            let it = &s.items[ni];
-            if !it.video && !it.url.is_empty() {
-                full_targets.push(it.url.clone());
-            } else if it.video && !it.thumb.is_empty() {
-                thumb_targets.push(it.thumb.clone());
+        let next_rot = m::add_deg(cur_rot, 1);
+        chat_actions::media_rot_store(self.store.clone(), &url, next_rot, cx);
+    }
+
+    fn prefetch_neighbors(&self, state: &LightboxState, cx: &mut App) {
+        let len = state.items.len();
+        let cur_i = state.index;
+        let media_rot = self.store.read(cx).media_rot.clone();
+
+        // Nạp trước tối đa 1 ảnh kế tiếp ở độ phân giải gốc (`width = 0`) trùng đúng khoá `#orig`
+        // với stage chính để lật trang hiển thị sắc nét tức thì.
+        if let Some(next_it) = state.items.get(cur_i.saturating_add(1)) {
+            if !next_it.video && !next_it.url.is_empty() {
+                let rot = m::rot_get(&media_rot, &next_it.url);
+                let _ = request_lb_image(&self.store, &next_it.url, 0, rot, cx);
+            } else if next_it.video && !next_it.thumb.is_empty() {
+                let _ = request_lb_image(&self.store, &next_it.thumb, 640, 0, cx);
             }
         }
         let (ws, we) = filmstrip_window(len, cur_i, FILMSTRIP_WINDOW);
         for extra_i in [we, we.saturating_add(1), ws.saturating_sub(1)] {
             if extra_i < len && (extra_i < ws || extra_i >= we) {
-                let it = &s.items[extra_i];
-                let t = if !it.thumb.is_empty() { &it.thumb } else if !it.video { &it.url } else { "" };
-                if !t.is_empty() {
-                    thumb_targets.push(t.to_string());
-                }
-            }
-        }
-        if !full_targets.is_empty() || !thumb_targets.is_empty() {
-            spawn(async move {
-                for u in full_targets {
-                    let _ = api::image_data_uri(&u, 1440).await;
-                }
-                for t in thumb_targets {
-                    let _ = api::image_data_uri(&t, 160).await;
-                }
-            });
-        }
-    });
-
-    let lang = ui.lang();
-    let state = ui.lightbox.read().clone();
-    let Some(state) = state else {
-        return rsx! {};
-    };
-    let total = state.items.len();
-    let Some(item) = state.current().cloned() else {
-        // State rác (list rỗng) → tự đóng thay vì treo màn hình.
-        let mut ui = ui;
-        ui.lightbox.set(None);
-        return rsx! {};
-    };
-    let url = item.url.clone();
-    let is_video = item.video;
-    let index = state.index;
-    let multi = total > 1;
-    let rot = m::rot_get(&ui.media_rot.read(), &url);
-
-    let mut close = {
-        let mut ui = ui;
-        move |_: ()| {
-            release_lightbox_video();
-            ui.lightbox.set(None);
-        }
-    };
-
-    let mut step = {
-        let mut ui = ui;
-        move |d: i64| {
-            let mut s = ui.lightbox.read().clone().unwrap_or_default();
-            if s.items.is_empty() {
-                return;
-            }
-            let next = s.clamp_index((s.index as i64 + d).max(0) as usize);
-            if next != s.index {
-                if s.current().map(|it| it.video).unwrap_or(false) {
-                    release_lightbox_video();
-                }
-                s.index = next;
-                ui.lightbox.set(Some(s));
-            }
-        }
-    };
-
-    let rotate = {
-        let url = url.clone();
-        move |_: ()| {
-            let cur = *ui.media_rot.read().get(&url).unwrap_or(&0);
-            crate::media_rot_store(ui, &url, m::add_deg(cur, 1));
-        }
-    };
-
-    let mut zoom_by = move |factor: f64| {
-        let next = m::zoom_step(*zoom.peek(), factor);
-        zoom.set(next);
-        if m::pan_reset_at_neutral(next) {
-            tx.set(0.0);
-            ty.set(0.0);
-        }
-    };
-
-    let mut save = {
-        let url = url.clone();
-        move |_: ()| {
-            if *saving.peek() {
-                return;
-            }
-            saving.set(true);
-            let name = m::file_name_hint("", "", &url);
-            let dl = url.clone();
-            spawn(async move {
-                let ok = api::save_media(&dl, &name).await;
-                saving.set(false);
-                match ok {
-                    Ok(path) => crate::toast(ui, format!("{}: {path}", t(lang, "Đã lưu", "Saved")), false),
-                    Err(e) => crate::toast(ui, e, true),
-                }
-            });
-        }
-    };
-
-    let on_wheel = move |e: WheelEvent| {
-        e.prevent_default();
-        e.stop_propagation();
-        let dy = e.delta().strip_units().y;
-        if dy == 0.0 {
-            return;
-        }
-        let factor = if dy < 0.0 { WHEEL_FACTOR } else { 1.0 / WHEEL_FACTOR };
-        zoom_by(factor);
-    };
-
-    let on_pan_start = move |e: PointerEvent| {
-        if *zoom.read() <= 1.0 || is_video {
-            return;
-        }
-        e.stop_propagation();
-        let p = e.client_coordinates();
-        panning.set(Some((p.x, p.y, *tx.read(), *ty.read())));
-    };
-    let on_pan_move = move |e: PointerEvent| {
-        let Some((sx, sy, tx0, ty0)) = *panning.read() else {
-            return;
-        };
-        e.stop_propagation();
-        let p = e.client_coordinates();
-        tx.set(m::clamp_pan(tx0 + (p.x - sx)));
-        ty.set(m::clamp_pan(ty0 + (p.y - sy)));
-    };
-    let mut on_pan_end = move |_: ()| {
-        panning.set(None);
-    };
-
-    let on_key = move |e: KeyboardEvent| {
-        match e.key() {
-            Key::Escape => {
-                e.stop_propagation();
-                close(());
-            }
-            Key::ArrowLeft => step(-1),
-            Key::ArrowRight => step(1),
-            Key::Character(c) => match c.as_str() {
-                "+" | "=" => zoom_by(BUTTON_FACTOR),
-                "-" | "_" => zoom_by(1.0 / BUTTON_FACTOR),
-                "0" => {
-                    zoom.set(1.0);
-                    tx.set(0.0);
-                    ty.set(0.0);
-                }
-                _ => return,
-            },
-            _ => return,
-        }
-    };
-
-    let pannable = *zoom.read() > 1.0 && !is_video;
-    let panning_now = panning.read().is_some();
-    let tf = format!("translate({tx}px, {ty}px) rotate({rot}deg) scale({zoom:.2})");
-
-    rsx! {
-        div {
-            id: "lb-root",
-            class: "lightbox on",
-            tabindex: "0",
-            role: "dialog",
-            aria_label: t(lang, "Xem ảnh/video", "Media viewer"),
-            onkeydown: on_key,
-            onmounted: move |_| {
-                let _ = document::eval("document.getElementById('lb-root')?.focus();");
-            },
-            // Bấm nền đen (ngoài mọi phần tử con) → đóng; con tự stop.
-            onclick: move |_| close(()),
-
-            // --- thanh công cụ trên ---
-            div { class: "lb-bar", onclick: move |e| e.stop_propagation(),
-                span { class: "lb-count",
-                    if multi { "{index + 1} / {total}" }
-                }
-                span { class: "lb-tools",
-                    if !is_video {
-                        button {
-                            r#type: "button",
-                            class: "lb-btn",
-                            title: t(lang, "Thu nhỏ (−)", "Zoom out (−)"),
-                            aria_label: t(lang, "Thu nhỏ", "Zoom out"),
-                            onclick: move |_| zoom_by(1.0 / BUTTON_FACTOR),
-                            Icon { name: "minus".to_string(), size: 15 }
-                        }
-                        button {
-                            r#type: "button",
-                            class: "lb-btn",
-                            title: t(lang, "Phóng to (+)", "Zoom in (+)"),
-                            aria_label: t(lang, "Phóng to", "Zoom in"),
-                            onclick: move |_| zoom_by(BUTTON_FACTOR),
-                            Icon { name: "plus".to_string(), size: 15 }
-                        }
-                        button {
-                            r#type: "button",
-                            class: "lb-btn",
-                            title: t(lang, "Xoay 90° (nhớ cho lần sau)", "Rotate 90° (remembered)"),
-                            aria_label: t(lang, "Xoay 90 độ", "Rotate 90 degrees"),
-                            onclick: move |_| rotate(()),
-                            Icon { name: "refresh".to_string(), size: 15 }
-                        }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "lb-btn",
-                        title: t(lang, "Lưu vào My Documents (Cloud)", "Save to My Documents (Cloud)"),
-                        aria_label: t(lang, "Lưu vào My Documents", "Save to My Documents"),
-                        onclick: {
-                            let url = url.clone();
-                            move |_| {
-                                let name = m::file_name_hint("", "", &url);
-                                crate::save_url_to_cloud_now(ui, url.clone(), name);
-                            }
-                        },
-                        Icon { name: "cloud".to_string(), size: 15 }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "lb-btn",
-                        title: t(lang, "Lưu file", "Save file"),
-                        aria_label: t(lang, "Lưu file", "Save file"),
-                        disabled: *saving.read(),
-                        onclick: move |_| save(()),
-                        Icon { name: "download".to_string(), size: 15 }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "lb-btn",
-                        title: t(lang, "Mở ngoài", "Open externally"),
-                        aria_label: t(lang, "Mở bằng trình duyệt", "Open in browser"),
-                        onclick: move |_| crate::open_external(&url),
-                        Icon { name: "link".to_string(), size: 15 }
-                    }
-                    button {
-                        r#type: "button",
-                        class: "lb-btn",
-                        title: t(lang, "Đóng (Esc)", "Close (Esc)"),
-                        aria_label: t(lang, "Đóng", "Close"),
-                        onclick: move |_| close(()),
-                        Icon { name: "close".to_string(), size: 15 }
-                    }
-                }
-            }
-
-            // --- prev / next ---
-            if multi {
-                button {
-                    r#type: "button",
-                    class: "lb-nav prev",
-                    title: t(lang, "Trước", "Previous"),
-                    aria_label: t(lang, "Ảnh trước", "Previous photo"),
-                    disabled: index == 0,
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        step(-1);
-                    },
-                    Icon { name: "chevron-left".to_string(), size: 20 }
-                }
-                button {
-                    r#type: "button",
-                    class: "lb-nav next",
-                    title: t(lang, "Sau", "Next"),
-                    aria_label: t(lang, "Ảnh sau", "Next photo"),
-                    disabled: index >= total - 1,
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        step(1);
-                    },
-                    Icon { name: "chevron-right".to_string(), size: 20 }
-                }
-            }
-
-            // --- sân khấu chính ---
-            div {
-                class: if panning_now { "lb-stage panning" } else if pannable { "lb-stage pannable" } else { "lb-stage" },
-                onclick: move |e| e.stop_propagation(),
-                onwheel: on_wheel,
-                ondoubleclick: move |e| {
-                    e.stop_propagation();
-                    if !is_video {
-                        if *zoom.read() > 1.01 {
-                            zoom.set(1.0);
-                            tx.set(0.0);
-                            ty.set(0.0);
-                        } else {
-                            zoom.set(2.0);
-                        }
-                    }
-                },
-                onpointerdown: on_pan_start,
-                onpointermove: on_pan_move,
-                onpointerup: move |_| on_pan_end(()),
-                onpointercancel: move |_| on_pan_end(()),
-                onmouseleave: move |_| on_pan_end(()),
-
-                if is_video {
-                    // Tránh giật ngược frame đầu trên WebKitGTK/GStreamer: dùng `preload="auto"`
-                    // và chỉ gọi `play()` khi đã buffer đủ (`canplay` / readyState >= 3) thay vì
-                    // `autoplay` thô chạy khi mới nhận được 1 frame đầu.
-                    video {
-                        key: "lb-vid-{url}",
-                        id: "lb-active-video",
-                        class: "lb-media-video",
-                        src: "{url}",
-                        controls: true,
-                        playsinline: true,
-                        preload: "auto",
-                        onmounted: move |_| {
-                            let _ = document::eval(
-                                r#"(()=>{
-                                    const v = document.getElementById('lb-active-video');
-                                    if (!v || v.__zlxPlayInit) return;
-                                    v.__zlxPlayInit = true;
-                                    let started = false;
-                                    const startPlay = () => {
-                                        if (started || !v.isConnected) return;
-                                        started = true;
-                                        v.play().catch(() => {});
-                                    };
-                                    if (v.readyState >= 3) {
-                                        startPlay();
-                                    } else {
-                                        v.addEventListener('canplay', startPlay, { once: true });
-                                        setTimeout(startPlay, 450);
-                                    }
-                                })()"#,
-                            );
-                        },
-                    }
+                let it = &state.items[extra_i];
+                let tsrc = if !it.thumb.is_empty() {
+                    &it.thumb
+                } else if !it.video {
+                    &it.url
                 } else {
-                    div {
-                        class: "lb-media-wrap",
-                        style: "transform:{tf}",
-                        Img {
-                            key: "lb-main-{url}",
-                            src: url.clone(),
-                            class: "lb-media-img".to_string(),
-                            width: 2400,
-                            fallback: t(lang, "Ảnh", "Photo").to_string(),
-                        }
-                    }
-                }
-            }
-
-            // --- filmstrip cửa sổ trượt (tối đa 15 ô quanh `index`, hỗ trợ cả ảnh & video) ---
-            if multi {
-                {
-                    let (win_start, win_end) = filmstrip_window(total, index, FILMSTRIP_WINDOW);
-                    let hidden_left = win_start;
-                    let hidden_right = total.saturating_sub(win_end);
-                    rsx! {
-                        div { class: "lb-strip", onclick: move |e| e.stop_propagation(),
-                            if hidden_left > 0 {
-                                button {
-                                    r#type: "button",
-                                    class: "lb-strip-more",
-                                    title: t(lang, "Xem các mục trước", "Earlier items"),
-                                    onclick: move |e| {
-                                        e.stop_propagation();
-                                        step(-(FILMSTRIP_WINDOW as i64 / 2).max(1));
-                                    },
-                                    "‹ +{hidden_left}"
-                                }
-                            }
-                            for i in win_start..win_end {
-                                {
-                                    let it = &state.items[i];
-                                    let thumb_rot = m::rot_get(&ui.media_rot.read(), &it.url);
-                                    let thumb_tf = if thumb_rot != 0 {
-                                        format!("transform:rotate({thumb_rot}deg)")
-                                    } else {
-                                        String::new()
-                                    };
-                                    let title = if it.video {
-                                        format!("{} {}", t(lang, "Xem video", "View video"), i + 1)
-                                    } else {
-                                        format!("{} {}", t(lang, "Xem ảnh", "View photo"), i + 1)
-                                    };
-                                    let thumb_src = if !it.thumb.is_empty() {
-                                        it.thumb.clone()
-                                    } else if !it.video {
-                                        it.url.clone()
-                                    } else {
-                                        String::new()
-                                    };
-                                    rsx! {
-                                        button {
-                                            key: "{i}-{it.url}",
-                                            r#type: "button",
-                                            class: if i == index { "lb-thumb active" } else { "lb-thumb" },
-                                            title: "{title}",
-                                            aria_label: "{title}",
-                                            onclick: move |e| {
-                                                e.stop_propagation();
-                                                let mut s = ui.lightbox.read().clone().unwrap_or_default();
-                                                if s.items.get(i).is_some() {
-                                                    s.index = i;
-                                                    ui.lightbox.set(Some(s));
-                                                }
-                                            },
-                                            if it.video {
-                                                if !thumb_src.is_empty() {
-                                                    div { class: "lb-thumb-vid",
-                                                        Img {
-                                                            key: "lbt-v-{i}-{thumb_src}",
-                                                            src: thumb_src,
-                                                            class: "lb-thumb-img".to_string(),
-                                                            width: 160,
-                                                            fallback: String::new(),
-                                                        }
-                                                        span { class: "lb-thumb-vid-badge",
-                                                            Icon { name: "play".to_string(), size: 13 }
-                                                        }
-                                                    }
-                                                } else {
-                                                    span { class: "lb-play",
-                                                        Icon { name: "play".to_string(), size: 16 }
-                                                    }
-                                                }
-                                            } else {
-                                                div {
-                                                    class: "lb-thumb-fit",
-                                                    style: "{thumb_tf}",
-                                                    Img {
-                                                        key: "lbt-i-{i}-{thumb_src}",
-                                                        src: thumb_src,
-                                                        class: "lb-thumb-img".to_string(),
-                                                        width: 160,
-                                                        fallback: String::new(),
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if hidden_right > 0 {
-                                button {
-                                    r#type: "button",
-                                    class: "lb-strip-more",
-                                    title: t(lang, "Xem các mục tiếp theo", "Next items"),
-                                    onclick: move |e| {
-                                        e.stop_propagation();
-                                        step((FILMSTRIP_WINDOW as i64 / 2).max(1));
-                                    },
-                                    "+{hidden_right} ›"
-                                }
-                            }
-                        }
-                    }
+                    ""
+                };
+                if !tsrc.is_empty() {
+                    let rot = if it.video {
+                        0
+                    } else {
+                        m::rot_get(&media_rot, &it.url)
+                    };
+                    let _ = request_lb_image(&self.store, tsrc, 160, rot, cx);
                 }
             }
         }
     }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let ch = ev.keystroke.key_char.as_deref().unwrap_or("");
+        match key {
+            "escape" => {
+                cx.stop_propagation();
+                if self.video_fullscreen {
+                    self.video_fullscreen = false;
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                    cx.notify();
+                } else {
+                    self.close(cx);
+                }
+            }
+            "f" | "F" => {
+                if !self.video_url.is_empty() {
+                    cx.stop_propagation();
+                    self.video_fullscreen = !self.video_fullscreen;
+                    window.toggle_fullscreen();
+                    cx.notify();
+                }
+            }
+            "space" => {
+                if !self.video_url.is_empty() {
+                    cx.stop_propagation();
+                    self.video_player.toggle_play();
+                    cx.notify();
+                }
+            }
+            "left" => {
+                cx.stop_propagation();
+                self.step(-1, cx);
+            }
+            "right" => {
+                cx.stop_propagation();
+                self.step(1, cx);
+            }
+            "+" | "=" => {
+                cx.stop_propagation();
+                self.zoom_by(BUTTON_FACTOR, cx);
+            }
+            "-" | "_" => {
+                cx.stop_propagation();
+                self.zoom_by(1.0 / BUTTON_FACTOR, cx);
+            }
+            "0" => {
+                cx.stop_propagation();
+                self.reset_zoom(cx);
+            }
+            "r" | "R" => {
+                cx.stop_propagation();
+                self.rotate_current(cx);
+            }
+            "c" | "C" if ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform => {
+                cx.stop_propagation();
+                let copy_target = {
+                    let s = self.store.read(cx);
+                    s.lightbox
+                        .as_ref()
+                        .and_then(|lb| lb.current())
+                        .filter(|it| !it.video)
+                        .map(|it| {
+                            let rot = m::rot_get(&s.media_rot, &it.url);
+                            (it.url.clone(), rot)
+                        })
+                };
+                if let Some((u, rot)) = copy_target {
+                    chat_actions::copy_image_url_now(self.store.clone(), u, rot, cx);
+                }
+            }
+            _ => match ch {
+                "+" | "=" => {
+                    cx.stop_propagation();
+                    self.zoom_by(BUTTON_FACTOR, cx);
+                }
+                "-" | "_" => {
+                    cx.stop_propagation();
+                    self.zoom_by(1.0 / BUTTON_FACTOR, cx);
+                }
+                "0" => {
+                    cx.stop_propagation();
+                    self.reset_zoom(cx);
+                }
+                "r" | "R" => {
+                    cx.stop_propagation();
+                    self.rotate_current(cx);
+                }
+                _ => {}
+            },
+        }
+    }
+}
+
+fn lb_tool_btn(
+    id: impl Into<gpui::ElementId>,
+    tooltip: &'static str,
+    kind: IconKind,
+    label: Option<&str>,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let mut btn = div()
+        .id(id)
+        .h(px(34.0))
+        .min_w(px(34.0))
+        .px(px(if label.is_some() { 10.0 } else { 0.0 }))
+        .rounded(px(9.0))
+        .bg(hexa(0xffffff, 0.10))
+        .border_1()
+        .border_color(hexa(0xffffff, 0.14))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(hexa(0xffffff, 0.20)))
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(icon(kind, 16.0, hex(0xffffff)));
+
+    if let Some(lbl) = label {
+        btn = btn.child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hex(0xffffff))
+                .child(lbl.to_string()),
+        );
+    }
+    btn.into_any_element()
+}
+
+impl Render for LightboxView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (lang, pal, state_opt, media_rot) = {
+            let s = self.store.read(cx);
+            (
+                s.lang(),
+                palette(&s.shell_settings.theme),
+                s.lightbox.clone(),
+                s.media_rot.clone(),
+            )
+        };
+
+        let Some(state) = state_opt else {
+            return div().into_any_element();
+        };
+        let total = state.items.len();
+        let Some(item) = state.current().cloned() else {
+            self.close(cx);
+            return div().into_any_element();
+        };
+
+        // Tự focus khi Lightbox vừa mở để phím tắt (Esc/←/→/+/−/r) hoạt động tức thì.
+        if !self.was_open {
+            self.was_open = true;
+            window.focus(&self.focus_handle, cx);
+        }
+
+        // Reset zoom/pan khi chuyển sang ảnh/video khác + tự phát video trực tiếp + prefetch lân cận.
+        let slide_key = format!("{}:{}:{}", state.index, item.video, item.url);
+        if self.last_slide_key != slide_key {
+            self.last_slide_key = slide_key;
+            self.zoom = 1.0;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            self.pan_drag = None;
+            if item.video {
+                self.start_video_for_url(item.url.clone(), cx);
+            } else {
+                self.stop_video();
+            }
+            self.prefetch_neighbors(&state, cx);
+        }
+
+        let index = state.index;
+        let multi = total > 1;
+        let url = item.url.clone();
+        let thumb = item.thumb.clone();
+        let is_video = item.video;
+        let rot = if is_video {
+            0
+        } else {
+            m::rot_get(&media_rot, &url)
+        };
+        let zoom_val = self.zoom;
+        let zoom_pct = (zoom_val * 100.0).round() as i32;
+        let pan_x = self.pan_x;
+        let pan_y = self.pan_y;
+
+        // Tính kích thước khung sân khấu từ viewport thực tế của cửa sổ.
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width).max(640.0);
+        let vh = f32::from(vp.height).max(480.0);
+        let vid_fs = is_video && self.video_fullscreen;
+        let top_bar_h = if vid_fs { 0.0_f32 } else { 56.0_f32 };
+        let strip_h = if vid_fs {
+            0.0_f32
+        } else if multi {
+            84.0_f32
+        } else {
+            20.0_f32
+        };
+        let stage_w = if vid_fs { vw } else { (vw - 128.0).max(320.0) };
+        let stage_h = if vid_fs {
+            vh
+        } else {
+            (vh - top_bar_h - strip_h - 24.0).max(240.0)
+        };
+
+        // --- Thanh công cụ trên ---
+        let mut tools = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        if !is_video {
+            let view_zo = cx.entity().clone();
+            tools = tools.child(lb_tool_btn(
+                "lb-zoom-out",
+                t(lang, "Thu nhỏ (-)", "Zoom out (-)"),
+                IconKind::ZoomOut,
+                None,
+                move |_, cx| {
+                    view_zo.update(cx, |this, cx| this.zoom_by(1.0 / BUTTON_FACTOR, cx));
+                },
+            ));
+
+            let view_zr = cx.entity().clone();
+            let pct_label = format!("{zoom_pct}%");
+            tools = tools.child(
+                div()
+                    .id("lb-zoom-reset")
+                    .h(px(34.0))
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(hexa(0xffffff, if (zoom_val - 1.0).abs() > 0.01 { 0.16 } else { 0.09 }))
+                    .border_1()
+                    .border_color(hexa(0xffffff, 0.14))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(0xffffff))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(hexa(0xffffff, 0.22)))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(lang, "Đặt lại 100% (0)", "Reset 100% (0)"))
+                            .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        view_zr.update(cx, |this, cx| this.reset_zoom(cx));
+                    })
+                    .child(pct_label),
+            );
+
+            let view_zi = cx.entity().clone();
+            tools = tools.child(lb_tool_btn(
+                "lb-zoom-in",
+                t(lang, "Phóng to (+)", "Zoom in (+)"),
+                IconKind::ZoomIn,
+                None,
+                move |_, cx| {
+                    view_zi.update(cx, |this, cx| this.zoom_by(BUTTON_FACTOR, cx));
+                },
+            ));
+
+            let view_rot = cx.entity().clone();
+            tools = tools.child(lb_tool_btn(
+                "lb-rotate",
+                t(lang, "Xoay 90° (R)", "Rotate 90° (R)"),
+                IconKind::RotateCw,
+                None,
+                move |_, cx| {
+                    view_rot.update(cx, |this, cx| this.rotate_current(cx));
+                },
+            ));
+
+            let st_copy = self.store.clone();
+            let url_copy = url.clone();
+            tools = tools.child(lb_tool_btn(
+                "lb-copy-img",
+                t(lang, "Sao chép hình ảnh (Ctrl+C)", "Copy image (Ctrl+C)"),
+                IconKind::Copy,
+                None,
+                move |_, cx| {
+                    chat_actions::copy_image_url_now(st_copy.clone(), url_copy.clone(), rot, cx);
+                },
+            ));
+        }
+
+        // Lưu vào Cloud
+        let st_cloud = self.store.clone();
+        let url_cloud = url.clone();
+        let kind_hint = if is_video { "video" } else { "image" };
+        tools = tools.child(lb_tool_btn(
+            "lb-save-cloud",
+            t(lang, "Lưu vào Cloud của tôi", "Save to My Cloud"),
+            IconKind::Cloud,
+            None,
+            move |_, cx| {
+                let name = m::file_name_hint(kind_hint, "", &url_cloud);
+                chat_actions::save_url_to_cloud_now(st_cloud.clone(), url_cloud.clone(), name, cx);
+            },
+        ));
+
+        // Tải về máy
+        let st_dl = self.store.clone();
+        let url_dl = url.clone();
+        tools = tools.child(lb_tool_btn(
+            "lb-download",
+            t(lang, "Tải về máy", "Download"),
+            IconKind::Download,
+            None,
+            move |_, cx| {
+                let name = m::file_name_hint(kind_hint, "", &url_dl);
+                chat_actions::open_or_download_file(
+                    st_dl.clone(),
+                    url_dl.clone(),
+                    name,
+                    String::new(),
+                    false,
+                    cx,
+                );
+            },
+        ));
+
+        // Mở ngoài
+        let url_ext = url.clone();
+        tools = tools.child(lb_tool_btn(
+            "lb-open-ext",
+            t(lang, "Mở bằng ứng dụng ngoài", "Open externally"),
+            IconKind::ExternalLink,
+            None,
+            move |_, _| {
+                crate::app::open_external(&url_ext);
+            },
+        ));
+
+        // Đóng
+        let view_close = cx.entity().clone();
+        tools = tools.child(lb_tool_btn(
+            "lb-close",
+            t(lang, "Đóng (Esc)", "Close (Esc)"),
+            IconKind::Close,
+            None,
+            move |_, cx| {
+                view_close.update(cx, |this, cx| this.close(cx));
+            },
+        ));
+
+        let counter_text = if multi {
+            format!("{} / {}", index + 1, total)
+        } else {
+            String::new()
+        };
+
+        let top_bar = div()
+            .id("lb-top-bar")
+            .w_full()
+            .h(px(top_bar_h))
+            .px(px(18.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .bg(hexa(0x000000, 0.36))
+            .border_b_1()
+            .border_color(hexa(0xffffff, 0.08))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hex(0xeef3fb))
+                            .child(counter_text),
+                    )
+                    .when(rot != 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(hexa(0xffffff, 0.12))
+                                .text_size(px(11.0))
+                                .text_color(hex(0xbcc7d9))
+                                .child(format!("{rot}°")),
+                        )
+                    }),
+            )
+            .child(tools);
+
+        // --- Sân khấu chính (Ảnh hoặc Trình phát Video trực tiếp đa nền tảng) ---
+        let stage_inner: AnyElement = if is_video {
+            let snap = self.video_player.snapshot();
+            let poster_img = if snap.frame.is_none() && !thumb.is_empty() {
+                request_lb_image(&self.store, &thumb, 960, 0, cx)
+            } else {
+                None
+            };
+            let avail_w = if vid_fs {
+                (vw - 16.0).max(360.0)
+            } else {
+                (vw - 88.0).max(360.0)
+            };
+            let avail_h = if vid_fs {
+                (vh - 68.0).max(240.0)
+            } else {
+                (vh - top_bar_h - strip_h - 76.0).max(260.0)
+            };
+            // Tính khung hình vừa khít tỷ lệ thật của video để phóng to tối đa theo màn xem
+            // (cả video ngang 16:9 lẫn video dọc 9:16), không bó hẹp 1080×680 như trước.
+            let (vid_w, vid_h) = if snap.width > 0 && snap.height > 0 {
+                let fw = snap.width as f32;
+                let fh = snap.height as f32;
+                let scale = (avail_w / fw).min(avail_h / fh);
+                (
+                    (fw * scale).round().clamp(220.0, avail_w),
+                    (fh * scale).round().clamp(220.0, avail_h),
+                )
+            } else {
+                (avail_w, avail_h)
+            };
+            let progress = if snap.duration > 0.0 {
+                (snap.position / snap.duration).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+
+            let view_toggle = cx.entity().clone();
+            let view_btn_play = cx.entity().clone();
+            let view_mute = cx.entity().clone();
+            let view_fs = cx.entity().clone();
+            let view_seek_back = cx.entity().clone();
+            let view_seek_fwd = cx.entity().clone();
+            let url_browser = url.clone();
+            let st_sys = self.store.clone();
+            let url_sys = url.clone();
+            let cur_pos = snap.position;
+            let total_dur = snap.duration;
+
+            let display_frame = snap.frame.or(poster_img);
+            let mut canvas = div()
+                .id("lb-video-canvas")
+                .relative()
+                .w(px(vid_w))
+                .h(px(vid_h))
+                .rounded(px(14.0))
+                .overflow_hidden()
+                .bg(hex(0x06090f))
+                .border_1()
+                .border_color(hexa(0xffffff, 0.14))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    view_toggle.update(cx, |this, cx| {
+                        this.video_player.toggle_play();
+                        cx.notify();
+                    });
+                });
+
+            if let Some(arc_img) = display_frame {
+                canvas = canvas.child(
+                    img(ImageSource::Render(arc_img))
+                        .size_full()
+                        .object_fit(ObjectFit::Contain),
+                );
+            } else {
+                canvas = canvas.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(icon(IconKind::Video, 36.0, pal.accent_fg))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .text_color(hex(0xbcc7d9))
+                                .child(if snap.loading {
+                                    t(lang, "Đang tải video…", "Loading video…")
+                                } else {
+                                    t(lang, "Video đính kèm", "Video attachment")
+                                }),
+                        ),
+                );
+            }
+
+            // Lớp phủ Play / Loading / Lỗi ngay giữa khung video
+            if let Some(err) = snap.error.as_ref() {
+                canvas = canvas.child(
+                    div()
+                        .absolute()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .rounded(px(10.0))
+                        .bg(hexa(0x080c14, 0.86))
+                        .border_1()
+                        .border_color(hexa(0xf05d67, 0.45))
+                        .text_size(px(12.5))
+                        .text_color(hex(0xffb8be))
+                        .child(err.clone()),
+                );
+            } else if snap.loading {
+                canvas = canvas.child(
+                    div()
+                        .absolute()
+                        .px(px(14.0))
+                        .py(px(7.0))
+                        .rounded_full()
+                        .bg(hexa(0x080c14, 0.78))
+                        .border_1()
+                        .border_color(hexa(0xffffff, 0.16))
+                        .text_size(px(12.0))
+                        .text_color(hex(0xeef3fb))
+                        .child(t(lang, "Đang tải & giải mã video…", "Buffering video…")),
+                );
+            } else if !snap.playing {
+                canvas = canvas.child(
+                    div()
+                        .absolute()
+                        .size(px(64.0))
+                        .rounded_full()
+                        .bg(hexa(0x000000, 0.62))
+                        .border_2()
+                        .border_color(hexa(0xffffff, 0.82))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(
+                            if snap.ended {
+                                IconKind::Refresh
+                            } else {
+                                IconKind::Play
+                            },
+                            28.0,
+                            hex(0xffffff),
+                        )),
+                );
+            }
+
+            // Thanh điều khiển trực tiếp (Play/Pause · -5s/+5s · Thanh tiến trình tua được · Thời lượng · Mute · Phóng to · Tải · Mở ngoài)
+            let bar_w = if vid_fs {
+                (avail_w * 0.92).clamp(420.0, 980.0)
+            } else {
+                avail_w.min(860.0).max(420.0).min(avail_w)
+            };
+            let mut seek_segments = div()
+                .flex_1()
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .relative();
+            // Chia 24 vùng bấm nhanh trên thanh tiến trình để tua chính xác bằng 1 click mà không cần đo toạ độ tuyệt đối
+            let mut hit_row = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center();
+            for step_i in 0..24usize {
+                let view_sk = cx.entity().clone();
+                let frac = (step_i as f64 + 0.5) / 24.0;
+                hit_row = hit_row.child(
+                    div()
+                        .id(SharedString::from(format!("lb-vseek-{step_i}")))
+                        .flex_1()
+                        .h_full()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            if total_dur > 0.0 {
+                                view_sk.update(cx, |this, cx| {
+                                    this.video_player.seek(total_dur * frac);
+                                    cx.notify();
+                                });
+                            }
+                        }),
+                );
+            }
+            seek_segments = seek_segments
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.0))
+                        .rounded_full()
+                        .bg(hexa(0xffffff, 0.22))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(progress))
+                                .rounded_full()
+                                .bg(pal.accent),
+                        ),
+                )
+                .child(hit_row);
+
+            let time_txt = if total_dur > 0.0 {
+                format!(
+                    "{} / {}",
+                    fmt_video_time(cur_pos),
+                    fmt_video_time(total_dur)
+                )
+            } else {
+                fmt_video_time(cur_pos)
+            };
+
+            let ctrl_bar = div()
+                .id("lb-video-ctrl-bar")
+                .w(px(bar_w))
+                .px(px(12.0))
+                .py(px(8.0))
+                .rounded(px(12.0))
+                .bg(hexa(0x0b101b, 0.88))
+                .border_1()
+                .border_color(hexa(0xffffff, 0.14))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id("lb-vplay-btn")
+                        .size(px(32.0))
+                        .rounded_full()
+                        .bg(pal.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.accent2))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_btn_play.update(cx, |this, cx| {
+                                this.video_player.toggle_play();
+                                cx.notify();
+                            });
+                        })
+                        .child(icon(
+                            if snap.playing {
+                                IconKind::Pause
+                            } else if snap.ended {
+                                IconKind::Refresh
+                            } else {
+                                IconKind::Play
+                            },
+                            15.0,
+                            pal.accent_ink,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("lb-vback-5s")
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(hexa(0xffffff, 0.08))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xdbe6f6))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xffffff, 0.16)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_seek_back.update(cx, |this, cx| {
+                                this.video_player.seek((cur_pos - 5.0).max(0.0));
+                                cx.notify();
+                            });
+                        })
+                        .child("-5s"),
+                )
+                .child(
+                    div()
+                        .id("lb-vfwd-5s")
+                        .px(px(7.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(hexa(0xffffff, 0.08))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xdbe6f6))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xffffff, 0.16)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_seek_fwd.update(cx, |this, cx| {
+                                this.video_player.seek(cur_pos + 5.0);
+                                cx.notify();
+                            });
+                        })
+                        .child("+5s"),
+                )
+                .child(seek_segments)
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hex(0xcbd5e1))
+                        .whitespace_nowrap()
+                        .child(time_txt),
+                )
+                .child(
+                    div()
+                        .id("lb-vmute-btn")
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(hexa(0xffffff, 0.08))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xffffff, 0.18)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_mute.update(cx, |this, cx| {
+                                this.video_player.toggle_mute();
+                                cx.notify();
+                            });
+                        })
+                        .child(icon(
+                            if snap.muted {
+                                IconKind::VolumeOff
+                            } else {
+                                IconKind::Volume
+                            },
+                            15.0,
+                            hex(0xeef3fb),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("lb-vfullscreen-btn")
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(if vid_fs {
+                            pal.accent_soft
+                        } else {
+                            hexa(0xffffff, 0.08)
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xffffff, 0.18)))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(if vid_fs {
+                                t(lang, "Thu nhỏ video (F / Esc)", "Exit fullscreen (F / Esc)")
+                            } else {
+                                t(lang, "Phóng to toàn màn hình (F)", "Fullscreen (F)")
+                            })
+                            .build(window, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            view_fs.update(cx, |this, cx| {
+                                this.video_fullscreen = !this.video_fullscreen;
+                                window.toggle_fullscreen();
+                                cx.notify();
+                            });
+                        })
+                        .child(icon(
+                            if vid_fs {
+                                IconKind::Minimize
+                            } else {
+                                IconKind::Maximize
+                            },
+                            15.0,
+                            hex(0xeef3fb),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("lb-video-open-sys")
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(hexa(0xffffff, 0.08))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xffffff, 0.18)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let name = m::file_name_hint("video", "", &url_sys);
+                            chat_actions::open_or_download_file(
+                                st_sys.clone(),
+                                url_sys.clone(),
+                                name,
+                                String::new(),
+                                true,
+                                cx,
+                            );
+                        })
+                        .child(icon(IconKind::Download, 14.0, hex(0xeef3fb))),
+                )
+                .child(
+                    div()
+                        .id("lb-video-open-ext")
+                        .size(px(30.0))
+                        .rounded(px(8.0))
+                        .bg(hexa(0xffffff, 0.08))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xffffff, 0.18)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::app::open_external(&url_browser);
+                        })
+                        .child(icon(IconKind::ExternalLink, 14.0, hex(0xeef3fb))),
+                );
+
+            div()
+                .id("lb-video-stage")
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(canvas)
+                .child(ctrl_bar)
+                .into_any_element()
+        } else {
+            // Tải bản gốc 100% độ phân giải (`width = 0` → bucket `#orig`, KHÔNG downscale).
+            // Trong lúc bản gốc đang giải mã (~20-80ms), hiện tức thì bản preview từ RAM cache
+            // (nếu đã mở trong chat) kèm nhãn nhỏ "Đang tải bản gốc…" thay vì khung trống.
+            let loaded_orig = request_lb_image(&self.store, &url, 0, rot, cx);
+            let (display_img, loading_hd) = if let Some(img) = loaded_orig {
+                (Some(img), false)
+            } else {
+                let preview = media_cache::get_cached(&url, 960, rot)
+                    .or_else(|| {
+                        if !thumb.is_empty() && thumb != url {
+                            media_cache::get_cached(&thumb, 960, rot)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| media_cache::get_cached(&url, 160, rot))
+                    .or_else(|| {
+                        if !thumb.is_empty() {
+                            media_cache::get_cached(&thumb, 160, rot)
+                        } else {
+                            None
+                        }
+                    });
+                (preview, true)
+            };
+            let disp_w = (stage_w as f64 * zoom_val) as f32;
+            let disp_h = (stage_h as f64 * zoom_val) as f32;
+
+            if let Some(arc_img) = display_img {
+                div()
+                    .relative()
+                    .w(px(stage_w))
+                    .h(px(stage_h))
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .relative()
+                            .left(px(pan_x as f32))
+                            .top(px(pan_y as f32))
+                            .w(px(disp_w))
+                            .h(px(disp_h))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                img(ImageSource::Render(arc_img))
+                                    .w(px(disp_w))
+                                    .h(px(disp_h))
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    )
+                    .when(loading_hd, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom(px(12.0))
+                                .right(px(14.0))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded_full()
+                                .bg(hexa(0x0b1019, 0.78))
+                                .border_1()
+                                .border_color(hexa(0xffffff, 0.14))
+                                .text_size(px(11.5))
+                                .text_color(hex(0xdce6f5))
+                                .child(t(lang, "Đang tải bản gốc HD…", "Loading HD original…")),
+                        )
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(280.0))
+                    .h(px(190.0))
+                    .rounded(px(14.0))
+                    .bg(hexa(0xffffff, 0.06))
+                    .border_1()
+                    .border_color(hexa(0xffffff, 0.12))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(icon(IconKind::Image, 30.0, hex(0x8a97ad)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(hex(0x8a97ad))
+                            .child(t(lang, "Đang tải ảnh…", "Loading photo…")),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        // Container sân khấu hỗ trợ cuộn chuột zoom, double-click zoom 2x và kéo pan khi phóng to.
+        let stage = div()
+            .id("lb-stage")
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .overflow_hidden()
+            .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _window, cx| {
+                if is_video {
+                    return;
+                }
+                cx.stop_propagation();
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y as f64,
+                    ScrollDelta::Pixels(p) => f32::from(p.y) as f64,
+                };
+                if dy.abs() < f64::EPSILON {
+                    return;
+                }
+                let factor = if dy > 0.0 {
+                    WHEEL_FACTOR
+                } else {
+                    1.0 / WHEEL_FACTOR
+                };
+                this.zoom_by(factor, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                    cx.stop_propagation();
+                    if is_video {
+                        return;
+                    }
+                    if ev.click_count >= 2 {
+                        if this.zoom > 1.05 {
+                            this.reset_zoom(cx);
+                        } else {
+                            this.zoom = 2.0;
+                            cx.notify();
+                        }
+                        return;
+                    }
+                    if this.zoom > 1.01 {
+                        let mx = f32::from(ev.position.x) as f64;
+                        let my = f32::from(ev.position.y) as f64;
+                        this.pan_drag = Some((mx, my, this.pan_x, this.pan_y));
+                    }
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                let Some((sx, sy, tx0, ty0)) = this.pan_drag else {
+                    return;
+                };
+                // Chỉ di chuyển khi người dùng ĐANG GIỮ chuột trái — thả chuột ở bất kỳ đâu là dừng ngay.
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.pan_drag = None;
+                    cx.notify();
+                    return;
+                }
+                let mx = f32::from(ev.position.x) as f64;
+                let my = f32::from(ev.position.y) as f64;
+                this.pan_x = m::clamp_pan(tx0 + (mx - sx));
+                this.pan_y = m::clamp_pan(ty0 + (my - sy));
+                cx.notify();
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.pan_drag.is_some() {
+                        this.pan_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.pan_drag.is_some() {
+                        this.pan_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(stage_inner);
+
+        // --- Mũi tên Prev / Next hai bên ---
+        let mut stage_wrap = div()
+            .relative()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(stage);
+
+        if multi && !vid_fs {
+            let can_prev = index > 0;
+            let can_next = index + 1 < total;
+            let view_prev = cx.entity().clone();
+            let view_next = cx.entity().clone();
+
+            stage_wrap = stage_wrap
+                .child(
+                    div()
+                        .id("lb-prev")
+                        .absolute()
+                        .left(px(16.0))
+                        .size(px(42.0))
+                        .rounded_full()
+                        .bg(hexa(0x000000, if can_prev { 0.56 } else { 0.22 }))
+                        .border_1()
+                        .border_color(hexa(0xffffff, if can_prev { 0.20 } else { 0.08 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(can_prev, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(hexa(0xffffff, 0.22)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    view_prev.update(cx, |this, cx| this.step(-1, cx));
+                                })
+                        })
+                        .opacity(if can_prev { 1.0 } else { 0.35 })
+                        .child(icon(IconKind::ChevronLeft, 22.0, hex(0xffffff))),
+                )
+                .child(
+                    div()
+                        .id("lb-next")
+                        .absolute()
+                        .right(px(16.0))
+                        .size(px(42.0))
+                        .rounded_full()
+                        .bg(hexa(0x000000, if can_next { 0.56 } else { 0.22 }))
+                        .border_1()
+                        .border_color(hexa(0xffffff, if can_next { 0.20 } else { 0.08 }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(can_next, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(hexa(0xffffff, 0.22)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    view_next.update(cx, |this, cx| this.step(1, cx));
+                                })
+                        })
+                        .opacity(if can_next { 1.0 } else { 0.35 })
+                        .child(icon(IconKind::ChevronRight, 22.0, hex(0xffffff))),
+                );
+        }
+
+        // --- Thanh cảm xúc dùng chung (pill tổng số + nút thả nhanh + mở popup chung đồng bộ realtime) ---
+        let matched_msg: Option<(usize, api::Message)> = {
+            let s = self.store.read(cx);
+            let mut found = None;
+            if !item.msg_id.is_empty() || !item.cli_id.is_empty() {
+                found = s
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .find(|(_, msg)| {
+                        (!item.msg_id.is_empty() && msg.id == item.msg_id)
+                            || (!item.cli_id.is_empty() && msg.cli_id == item.cli_id)
+                    })
+                    .map(|(i, msg)| (i, msg.clone()));
+            }
+            if found.is_none() {
+                found = s
+                    .messages
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, msg)| {
+                        msg.attachment.as_ref().is_some_and(|a| {
+                            (!item.url.is_empty()
+                                && (a.url == item.url || a.href == item.url || a.thumb == item.url))
+                                || (!item.thumb.is_empty()
+                                    && (a.thumb == item.thumb || a.url == item.thumb))
+                        })
+                    })
+                    .map(|(i, msg)| (i, msg.clone()));
+            }
+            found
+        };
+
+        if !vid_fs {
+            if let Some((msg_idx, msg)) = matched_msg {
+                let lb_pal = palette("dark");
+                let can_react = crate::reaction::can_send_reaction(&msg);
+                let pills_opt =
+                    rx_ui::render_reaction_pills(&self.store, msg_idx, &msg, true, lb_pal, cx);
+                let bursts_opt = rx_ui::render_heart_bursts(&self.store, &msg, lb_pal, cx);
+
+                if pills_opt.is_some() || can_react {
+                    let st_pick = self.store.clone();
+                    let mut rx_dock = div()
+                        .id("lb-react-dock")
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded_full()
+                        .bg(hexa(0x0b1220, 0.78))
+                        .border_1()
+                        .border_color(hexa(0xffffff, 0.16))
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_, _, cx| cx.stop_propagation());
+
+                    if let Some((pills_el, _)) = pills_opt {
+                        rx_dock = rx_dock.child(pills_el);
+                    }
+                    if can_react {
+                        rx_dock = rx_dock.child(
+                            div()
+                                .id(SharedString::from(format!("lb-react-more-{msg_idx}")))
+                                .size(px(26.0))
+                                .rounded_full()
+                                .bg(hexa(0xffffff, 0.10))
+                                .border_1()
+                                .border_color(hexa(0xffffff, 0.16))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(hexa(0xffffff, 0.22)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(t(lang, "Chọn cảm xúc", "Choose reaction"))
+                                        .build(window, cx)
+                                })
+                                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                    cx.stop_propagation();
+                                    let x = f32::from(ev.position.x) as f64;
+                                    let y = f32::from(ev.position.y) as f64;
+                                    st_pick.update(cx, |s, cx| {
+                                        let same = s.react_for == Some(msg_idx);
+                                        s.close_popovers();
+                                        if !same {
+                                            s.react_at = (x, y);
+                                            s.react_for = Some(msg_idx);
+                                            s.react_more_open = false;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Smile, 14.5, hex(0xe2e8f0))),
+                        );
+                    }
+                    if let Some(bursts) = bursts_opt {
+                        rx_dock = rx_dock.child(bursts);
+                    }
+
+                    stage_wrap = stage_wrap.child(
+                        div()
+                            .absolute()
+                            .right(px(20.0))
+                            .bottom(px(14.0))
+                            .child(rx_dock),
+                    );
+                }
+            }
+        }
+
+        // --- Dải Filmstrip thumbnail bên dưới ---
+        let mut root = div()
+            .id("lb-root")
+            .occlude()
+            .track_focus(&self.focus_handle)
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(hexa(0x03060c, 0.94))
+            .flex()
+            .flex_col()
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.pan_drag.is_some() {
+                        this.pan_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.pan_drag.is_some() {
+                        this.pan_drag = None;
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                if this.video_fullscreen {
+                    this.video_fullscreen = false;
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                    cx.notify();
+                } else {
+                    this.close(cx);
+                }
+            }))
+            .when(!vid_fs, |el| el.child(top_bar))
+            .child(stage_wrap);
+
+        if multi && !vid_fs {
+            let (win_start, win_end) = filmstrip_window(total, index, FILMSTRIP_WINDOW);
+            let hidden_left = win_start;
+            let hidden_right = total.saturating_sub(win_end);
+
+            let mut strip_row = div()
+                .id("lb-strip-row")
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .overflow_x_scroll();
+
+            if hidden_left > 0 {
+                let view_ml = cx.entity().clone();
+                let jump = -((FILMSTRIP_WINDOW as i64 / 2).max(1));
+                strip_row = strip_row.child(
+                    div()
+                        .id("lb-strip-left")
+                        .h(px(54.0))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(hexa(0xffffff, 0.10))
+                        .border_1()
+                        .border_color(hexa(0xffffff, 0.14))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xdbe4f5))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xffffff, 0.18)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_ml.update(cx, |this, cx| this.step(jump, cx));
+                        })
+                        .child(format!("‹ +{hidden_left}")),
+                );
+            }
+
+            for i in win_start..win_end {
+                let it = &state.items[i];
+                let active = i == index;
+                let thumb_rot = if it.video {
+                    0
+                } else {
+                    m::rot_get(&media_rot, &it.url)
+                };
+                let thumb_src = if !it.thumb.is_empty() {
+                    it.thumb.as_str()
+                } else if !it.video {
+                    it.url.as_str()
+                } else {
+                    ""
+                };
+                let thumb_img = if !thumb_src.is_empty() {
+                    request_lb_image(&self.store, thumb_src, 160, thumb_rot, cx)
+                } else {
+                    None
+                };
+                let view_t = cx.entity().clone();
+                let mut cell = div()
+                    .id(SharedString::from(format!("lb-thumb-{i}")))
+                    .relative()
+                    .size(px(56.0))
+                    .flex_shrink_0()
+                    .rounded(px(8.0))
+                    .overflow_hidden()
+                    .bg(hexa(0xffffff, 0.08))
+                    .border_2()
+                    .border_color(if active {
+                        pal.accent
+                    } else {
+                        hexa(0xffffff, 0.14)
+                    })
+                    .opacity(if active { 1.0 } else { 0.68 })
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(1.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        view_t.update(cx, |this, cx| this.jump_to_index(i, cx));
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_center();
+
+                if let Some(arc_t) = thumb_img {
+                    cell = cell.child(
+                        img(ImageSource::Render(arc_t))
+                            .size(px(56.0))
+                            .object_fit(ObjectFit::Cover),
+                    );
+                } else {
+                    cell = cell.child(icon(
+                        if it.video {
+                            IconKind::Play
+                        } else {
+                            IconKind::Image
+                        },
+                        18.0,
+                        hex(0x94a3b8),
+                    ));
+                }
+
+                if it.video {
+                    cell = cell.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .size(px(24.0))
+                                    .rounded_full()
+                                    .bg(hexa(0x000000, 0.64))
+                                    .border_1()
+                                    .border_color(hexa(0xffffff, 0.82))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .pl(px(1.5))
+                                    .child(icon(IconKind::Play, 11.0, hex(0xffffff))),
+                            ),
+                    );
+                }
+
+                strip_row = strip_row.child(cell);
+            }
+
+            if hidden_right > 0 {
+                let view_mr = cx.entity().clone();
+                let jump = (FILMSTRIP_WINDOW as i64 / 2).max(1);
+                strip_row = strip_row.child(
+                    div()
+                        .id("lb-strip-right")
+                        .h(px(54.0))
+                        .px(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(hexa(0xffffff, 0.10))
+                        .border_1()
+                        .border_color(hexa(0xffffff, 0.14))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xdbe4f5))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(hexa(0xffffff, 0.18)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_mr.update(cx, |this, cx| this.step(jump, cx));
+                        })
+                        .child(format!("+{hidden_right} ›")),
+                );
+            }
+
+            let strip_wrap = div()
+                .id("lb-strip-wrap")
+                .w_full()
+                .h(px(strip_h))
+                .bg(hexa(0x000000, 0.42))
+                .border_t_1()
+                .border_color(hexa(0xffffff, 0.08))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, _, cx| cx.stop_propagation())
+                .child(strip_row);
+
+            root = root.child(strip_wrap);
+        }
+
+        root.into_any_element()
+    }
+}
+
+/// Hàm tiện ích dựng `LightboxView` ở tầng gốc của Shell.
+pub fn render_lightbox(view: &Entity<LightboxView>) -> AnyElement {
+    view.clone().into_any_element()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::filmstrip_window;
+    use super::{clamp_lb_zoom, filmstrip_window};
 
     #[test]
     fn filmstrip_window_centers_and_clamps_smoothly() {
@@ -564,5 +1819,12 @@ mod tests {
         assert_eq!(filmstrip_window(129, 8, 15), (1, 16));
         assert_eq!(filmstrip_window(129, 60, 15), (53, 68));
         assert_eq!(filmstrip_window(129, 128, 15), (114, 129));
+    }
+
+    #[test]
+    fn clamp_lb_zoom_bounds_between_half_and_3x() {
+        assert_eq!(clamp_lb_zoom(0.1), 0.5);
+        assert_eq!(clamp_lb_zoom(1.25), 1.25);
+        assert_eq!(clamp_lb_zoom(5.0), 3.0);
     }
 }

@@ -1,1008 +1,1818 @@
-//! Khung hội thoại: header, banner ghim, danh sách tin đã gom nhóm, popover,
-//! composer + neo đáy ổn định. Layout port từ MessageList/MessageItem Svelte.
+//! Khung hội thoại trung tâm (`ChatPaneView`) thuần GPUI:
+//! - Màn hình trống (logo Zalux + lời chào song ngữ) khi chưa chọn hội thoại.
+//! - Header hội thoại: avatar + tên + trạng thái (online / last seen / đang nhập / sĩ số nhóm),
+//!   nút Gọi thoại, Gọi video, Tìm trong hội thoại, Bật/tắt Panel Thông tin, Menu hội thoại (`⋮`).
+//! - Thanh tìm kiếm trong hội thoại (`chat_search_open`) với `gpui_component::input::Input`,
+//!   bộ đếm kết quả, nút Lên/Xuống, danh sách kết quả khớp nhảy tới tin gốc.
+//! - Thanh tin ghim (`PinnedBar`) có carousel Trước/Sau, danh sách mở rộng, Bỏ ghim & Ẩn thanh ghim.
+//! - Dòng tin nhắn dựng từ `crate::ui::rows::build_rows` + `crate::ui::bubbles::render_message_row`,
+//!   nút "Tải tin cũ hơn", tiến trình upload, chỉ báo "đang nhập…", nút nổi "Xuống cuối" kèm badge
+//!   chưa đọc, khe gắn Picker nổi và thanh hành động Chọn nhiều tin (`MultiSelectBar`).
+//! - Menu hội thoại (`ChatMenu`): Ghim/Bỏ ghim, Tắt/Bật thông báo, Ẩn/Bỏ ẩn hội thoại,
+//!   Tạo bình chọn (nhóm), Tìm kiếm, Thông tin hội thoại, Làm mới tin nhắn.
 
-use dioxus::prelude::*;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, Focusable, FollowMode,
+    FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState, MouseButton,
+    ObjectFit, Render, SharedString, Subscription, Window, div, img, list, px,
+};
+use gpui_component::Sizable;
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_component::tooltip::Tooltip;
 
 use crate::api;
-use crate::i18n::{t, tr, Lang};
-use crate::ui::bubbles::{
-    active_upload, decor_class_of, parse_bank_syntax, poll_of, quote_of, BankBubble, CallBubble,
-    ContactBubble, FileBubble, LinkBubble, LocationBubble, MediaBubble, PhotoGroupBubble,
-    PollBubble, QuoteBubble, SenderAvatar, SystemNote, Tick, VoiceBubble,
+use crate::app::{
+    AppEvent, AppStore, MsgPreviewModalState, SideCtxMenu, SideCtxTarget, call_actions,
+    chat_actions, media_cache, social_actions,
 };
+use crate::i18n::{Lang, t};
+use crate::ui::bubbles::active_upload;
 use crate::ui::common::{
-    clock, day_label, now_ms, presence_text, split_mentions, Avatar, EmojiText, GroupAvatar, Icon,
-    Img, Logo, MentionSegment, ReactGlyph, SkeletonRows,
+    fmt_rel_time, fmt_time, icon_btn, now_ms, presence_text, render_avatar, render_group_avatar,
+    render_inline_preview_text,
 };
-use crate::ui::rich::RichCard;
-use crate::ui::rows::{build_rows, Row};
-use crate::Ui;
+use crate::ui::icons::{IconKind, icon};
+use crate::ui::rich::extract_first_url;
+use crate::ui::rows::{Row, build_rows};
+use crate::ui::theme::{Palette, hex, hexa, palette};
 
-/// 6 cảm xúc Zalo cho thanh nhanh (mã thô, nhãn, glyph sprite).
-#[allow(dead_code)]
-pub const QUICK_REACTIONS: &[(&str, &str)] = &[
-    ("/-heart", "Thả tim"),
-    ("/-strong", "Thả like"),
-    (":>", "Haha"),
-    (":o", "Wow"),
-    (":-(( ", "Buồn"),
-    (":-h", "Phẫn nộ"),
-];
+#[allow(unused_imports)]
+pub use crate::ui::bubbles::recalled_orig_text;
+#[allow(unused_imports)]
+pub use crate::ui::reaction::QUICK_REACTIONS;
 
-/// 30 phút — mốc chèn divider giờ (như Zalo Web).
-const TIME_HINT: &str = "Xuống tin mới nhất";
-
-/// Tin sticker mới gửi/nhận trong ~15 giây gần nhất tự chạy animation 2 nhịp rồi đứng;
-/// tin lịch sử cũ đứng yên (hover chuột vào sẽ chạy lại 2 nhịp).
-fn is_fresh_sticker_ts(ts_ms: i64) -> bool {
-    if ts_ms <= 0 {
-        return false;
-    }
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    now_ms >= ts_ms && now_ms - ts_ms <= 15_000
+#[derive(Clone)]
+enum ChatListEntry {
+    TopPad,
+    LoadOlder,
+    Empty,
+    Row(Row),
+    Upload { done: i64, tot: i64 },
+    BottomPad,
 }
 
-#[component]
-pub fn ChatPane(ui: Ui) -> Element {
-    let lang = ui.lang();
-    // Khung `#msgs` dùng `flex-direction: column-reverse` nên `scrollTop = 0` luôn nằm ngay
-    // tại đáy hội thoại từ frame đầu tiên (0 flicker, 0 nhảy khi ảnh/card giải mã).
-    // `scroll_seq` chỉ cần đưa `scrollTop = 0` khi người dùng gửi tin mới hoặc bấm nút xuống cuối.
-    use_effect(move || {
-        let seq = *ui.scroll_seq.read();
-        if seq == 0 {
-            return;
-        }
-        let _ = document::eval(
-            "(()=>{const el=document.getElementById('msgs');if(!el)return;el.scrollTop=0;requestAnimationFrame(()=>{el.scrollTop=0;});})()",
+/// View trung tâm của khung hội thoại (GPUI Entity).
+pub struct ChatPaneView {
+    store: Entity<AppStore>,
+    chat_search_input: Entity<InputState>,
+    list_state: ListState,
+    search_list_open: bool,
+    pinned_expanded: bool,
+    last_search_open: bool,
+    last_active_tid: Option<String>,
+    /// Theo dõi danh sách mục ảo hoá frame trước để `splice` mượt khi chèn tin cũ lên đầu.
+    prev_entry_count: usize,
+    prev_has_older: bool,
+    prev_first_msg_id: String,
+    /// Bộ nhớ đệm danh sách mục đã gộp (`build_rows`) để tránh tính lại mỗi frame khi cuộn 120Hz+.
+    cached_entries_key: (String, usize, String, String, bool, bool, bool, Option<(i64, i64)>),
+    cached_entries: Rc<Vec<ChatListEntry>>,
+    /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
+    is_scrolled_up: bool,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl ChatPaneView {
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let lang = store.read(cx).lang();
+        let placeholder = t(
+            lang,
+            "Tìm tin nhắn trong hội thoại này…",
+            "Search messages in this conversation…",
         );
-    });
+        let chat_search_input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
 
-    let Some(tid) = ui.active.read().clone() else {
-        return rsx! {
-            section { class: "chat empty-pane",
-                div { class: "empty-hero",
-                    Logo { size: 56, class: "empty-logo".to_string() }
-                    h2 { "{t(lang, \"Chọn một hội thoại\", \"Select a conversation\")}" }
-                    p { class: "muted", "{t(lang, \"Tin nhắn sẽ hiện ở đây.\", \"Messages will appear here.\")}" }
+        // Virtualized variable-height chat list neo đáy tự nhiên (`ListAlignment::Bottom` + `FollowMode::Tail`).
+        let list_state = ListState::new(0, ListAlignment::Bottom, px(320.0));
+        list_state.set_follow_mode(FollowMode::Tail);
+
+        let st_scroll = store.clone();
+        let weak_self = cx.entity().downgrade();
+        list_state.set_scroll_handler(move |ev: &ListScrollEvent, _window, cx| {
+            let near_bottom = ev.is_following_tail || !ev.is_scrolled;
+            let should_load_older = !near_bottom && ev.visible_range.start <= 2 && ev.count >= 10;
+
+            let _ = weak_self.update(cx, |this, cx| {
+                if this.is_scrolled_up != !near_bottom {
+                    this.is_scrolled_up = !near_bottom;
+                    cx.notify();
+                }
+            });
+
+            if should_load_older {
+                let can_load = {
+                    let s = st_scroll.read(cx);
+                    s.has_older && !s.load_older_busy && !s.loading_chat && s.messages.len() >= 10
+                };
+                if can_load {
+                    chat_actions::load_older(st_scroll.clone(), cx);
                 }
             }
-        };
-    };
 
-    rsx! {
-        section { class: "chat",
-            // Sprite SVG dùng chung 1 lần cho toàn bộ nút hover trong khung chat
-            // (1 node `<use>` thay vì 5–8 `<path>` lặp lại trên 150 dòng tin nhắn).
-            svg {
-                style: "position:absolute;width:0;height:0;overflow:hidden",
-                "aria-hidden": "true",
-                defs {
-                    symbol { id: "ch-reply", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8", stroke_linecap: "round", stroke_linejoin: "round",
-                        polyline { points: "9 14 4 9 9 4" }
-                        path { d: "M20 20v-7a4 4 0 0 0-4-4H4" }
-                    }
-                    symbol { id: "ch-fwd", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8", stroke_linecap: "round", stroke_linejoin: "round",
-                        polyline { points: "15 14 20 9 15 4" }
-                        path { d: "M4 20v-7a4 4 0 0 1 4-4h12" }
-                    }
-                    symbol { id: "ch-smile", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "1.8", stroke_linecap: "round", stroke_linejoin: "round",
-                        circle { cx: "12", cy: "12", r: "9" }
-                        path { d: "M8 14s1.5 2 4 2 4-2 4-2" }
-                        line { x1: "9", y1: "9", x2: "9.01", y2: "9" }
-                        line { x1: "15", y1: "9", x2: "15.01", y2: "9" }
-                    }
-                    symbol { id: "ch-more", view_box: "0 0 24 24", fill: "none", stroke: "currentColor", stroke_width: "2", stroke_linecap: "round", stroke_linejoin: "round",
-                        circle { cx: "5", cy: "12", r: "1.3" }
-                        circle { cx: "12", cy: "12", r: "1.3" }
-                        circle { cx: "19", cy: "12", r: "1.3" }
+            let (trimmed, returned_bottom) = st_scroll.update(cx, |s, cx| {
+                let was_away = !s.at_bottom;
+                let mut changed =
+                    s.at_bottom != near_bottom || (near_bottom && s.unread_below > 0);
+                let mut trimmed = false;
+                s.at_bottom = near_bottom;
+                if near_bottom {
+                    s.unread_below = 0;
+                    if was_away
+                        && crate::app::chat_actions::trim_messages_vec_to_window(&mut s.messages)
+                    {
+                        s.has_older = true;
+                        changed = true;
+                        trimmed = true;
                     }
                 }
+                if changed {
+                    cx.notify();
+                }
+                (trimmed, near_bottom && was_away)
+            });
+
+            if returned_bottom {
+                chat_actions::mark_active_read_now(st_scroll.clone(), cx);
             }
-            // Tách Header/Pinned, Danh sách tin nhắn và Footer thành 3 component độc lập:
-            // đổi presence/typing/group_info/pinned/threads KHÔNG BAO GIỜ re-render danh sách tin!
-            ChatHeaderHost { ui, tid: tid.clone() }
-            ChatMessagesPane { ui, tid: tid.clone() }
-            ChatFooterHost { ui }
+            if trimmed {
+                // TUYỆT ĐỐI không gọi `list_state.set_follow_mode` / `scroll_to_end` đồng bộ
+                // bên trong `set_scroll_handler` vì GPUI `List` đang giữ borrow `RefCell` trên
+                // `ListState` → sẽ panic `RefCell already borrowed` tại `list.rs:595`.
+                let weak_defer = weak_self.clone();
+                cx.defer(move |cx| {
+                    let _ = weak_defer.update(cx, |this, cx| {
+                        this.list_state.set_follow_mode(FollowMode::Tail);
+                        this.list_state.scroll_to_end();
+                        cx.notify();
+                    });
+                });
+            }
+        });
+
+        let mut subscriptions = Vec::new();
+
+        // Đồng bộ ô tìm kiếm trong hội thoại -> chat_actions::run_chat_search / chat_search_step
+        let sub_input = cx.subscribe_in(
+            &chat_search_input,
+            window,
+            |this, input, event: &InputEvent, _window, cx| match event {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    this.search_list_open = !q.trim().is_empty();
+                    chat_actions::run_chat_search(this.store.clone(), q, cx);
+                }
+                InputEvent::PressEnter { shift, .. } => {
+                    let delta = if *shift { -1 } else { 1 };
+                    chat_actions::chat_search_step(this.store.clone(), delta, cx);
+                }
+                _ => {}
+            },
+        );
+        subscriptions.push(sub_input);
+
+        // Phản ứng với sự kiện cuộn & cập nhật từ AppStore
+        let sub_store_events = cx.subscribe(&store, |this, store, event: &AppEvent, cx| match event {
+            AppEvent::ScrollChatBottom => {
+                this.is_scrolled_up = false;
+                this.list_state.set_follow_mode(FollowMode::Tail);
+                this.list_state.scroll_to_end();
+                cx.notify();
+            }
+            AppEvent::ScrollChatToIndex(msg_idx) => {
+                let (has_older, rows) = {
+                    let s = store.read(cx);
+                    let is_group = s.active_thread().map(|th| th.group).unwrap_or(false);
+                    (s.has_older, build_rows(&s.messages, is_group))
+                };
+                if let Some(pos) = rows.iter().position(|r| match r {
+                    Row::Msg { idx, run, .. } => *idx == *msg_idx || run.contains(msg_idx),
+                    _ => false,
+                }) {
+                    // +1 cho TopPad, +1 nữa nếu có nút LoadOlder phía trên
+                    let target_ix = 1 + usize::from(has_older) + pos;
+                    this.list_state.pause_following_tail();
+                    this.list_state.scroll_to_reveal_item(target_ix);
+                }
+                cx.notify();
+            }
+            AppEvent::StateChanged => {
+                cx.notify();
+            }
+            _ => {}
+        });
+        subscriptions.push(sub_store_events);
+
+        let sub_observe = cx.observe(&store, |_, _, cx| {
+            cx.notify();
+        });
+        subscriptions.push(sub_observe);
+
+        Self {
+            store,
+            chat_search_input,
+            list_state,
+            search_list_open: false,
+            pinned_expanded: false,
+            last_search_open: false,
+            last_active_tid: None,
+            prev_entry_count: 0,
+            prev_has_older: false,
+            prev_first_msg_id: String::new(),
+            cached_entries_key: (String::new(), 0, String::new(), String::new(), false, false, false, None),
+            cached_entries: Rc::new(Vec::new()),
+            is_scrolled_up: false,
+            _subscriptions: subscriptions,
         }
     }
-}
 
-#[component]
-fn ChatHeaderHost(ui: Ui, tid: String) -> Element {
-    let lang = ui.lang();
-    let thread = ui.threads.read().iter().find(|t| t.id == tid).cloned();
-    let title = thread
-        .as_ref()
-        .map(|t| t.name.clone())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| tid.clone());
-    let is_group = thread.as_ref().map(|t| t.group).unwrap_or(false);
-    let is_oa = thread.as_ref().map(|t| t.oa).unwrap_or(false);
-    let is_cloud = thread.as_ref().map(|t| t.cloud).unwrap_or(false);
-    let avatar = thread
-        .as_ref()
-        .map(|t| t.avatar.clone())
-        .unwrap_or_default();
-    let typing = *ui.typing_until.read() > now_ms() as u64;
-    let (member_total, header_member_avatars) = {
-        let gi = ui.group_info.read();
-        let th_member = thread.as_ref().map(|x| x.member).unwrap_or(0);
-        let gi_matches = gi.id == tid;
-        let gi_total = if gi_matches { gi.total } else { 0 };
-        let total = gi_total.max(th_member);
-        let th_avatars = thread
-            .as_ref()
-            .map(|x| x.member_avatars.clone())
-            .unwrap_or_default();
-        let avatars = if gi_matches && !gi.member_avatars.is_empty() {
-            gi.member_avatars.clone()
-        } else {
-            th_avatars
+    fn sync_local_ui_state(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let (active, search_open) = {
+            let s = self.store.read(cx);
+            (s.active.clone(), s.chat_search_open)
         };
-        (total, avatars)
-    };
-    let is_online = !typing
-        && !is_oa
-        && !is_group
-        && matches!(thread.as_ref().map(|x| x.presence.as_str()), Some("online" | "1"));
-    let sub = if typing {
-        t(lang, "đang nhập…", "typing…").to_string()
-    } else if is_oa {
-        t(lang, "Tài khoản Zalo", "Zalo Official Account").to_string()
-    } else if is_group {
-        if member_total > 0 {
-            if lang.is_en() {
-                if member_total == 1 {
-                    "1 member".to_string()
+        let thread_switched = active != self.last_active_tid;
+        if thread_switched {
+            self.last_active_tid = active;
+            self.pinned_expanded = false;
+            self.search_list_open = false;
+            self.is_scrolled_up = false;
+            self.prev_entry_count = 0;
+            self.prev_has_older = false;
+            self.prev_first_msg_id.clear();
+            self.chat_search_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+        if search_open && !self.last_search_open {
+            let fh = self.chat_search_input.focus_handle(cx);
+            window.focus(&fh, cx);
+        } else if !search_open && self.last_search_open {
+            self.search_list_open = false;
+            self.chat_search_input.update(cx, |inp, cx| {
+                inp.set_value("", window, cx);
+            });
+        }
+        self.last_search_open = search_open;
+        thread_switched
+    }
+
+    /// Dựng toàn bộ khung hội thoại, nhận khe `composer` và khe `picker` nổi phía trên composer.
+    pub fn render_pane(
+        &mut self,
+        composer: AnyElement,
+        picker: Option<AnyElement>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let thread_switched = self.sync_local_ui_state(window, cx);
+
+        let (
+            lang,
+            pal,
+            active_tid,
+            active_thread,
+            loading_chat,
+            has_older,
+            load_older_busy,
+            chat_search_open,
+            chat_menu_open,
+            show_info,
+            pinned,
+            pinned_hidden,
+            pinned_index,
+            select_mode,
+            typing,
+            upload_pair,
+            unread_below,
+            at_bottom_store,
+            member_total,
+            msg_count,
+            first_msg_id,
+        ) = {
+            let s = self.store.read(cx);
+            let pal = palette(&s.shell_settings.theme);
+            let th = s.active_thread().cloned();
+            let tid = s.active.clone();
+            let typing = s.typing_until > now_ms() as u64;
+            let member_total = {
+                let th_m = th.as_ref().map(|x| x.member).unwrap_or(0);
+                let gi_m = if tid.as_deref() == Some(s.group_info.id.as_str()) {
+                    s.group_info.total
                 } else {
-                    format!("{member_total} members")
-                }
-            } else {
-                format!("{member_total} thành viên")
-            }
+                    0
+                };
+                gi_m.max(th_m)
+            };
+            let first_msg_id = s
+                .messages
+                .first()
+                .map(|m| format!("{}:{}:{}", m.id, m.cli_id, m.ts))
+                .unwrap_or_default();
+            (
+                s.lang(),
+                pal,
+                tid,
+                th,
+                s.loading_chat,
+                s.has_older,
+                s.load_older_busy,
+                s.chat_search_open,
+                s.chat_menu,
+                s.show_info,
+                s.pinned.clone(),
+                s.pinned_hidden,
+                s.pinned_index,
+                s.select_mode,
+                typing,
+                active_upload(s),
+                s.unread_below,
+                s.at_bottom,
+                member_total,
+                s.messages.len(),
+                first_msg_id,
+            )
+        };
+
+        // 1. Trạng thái trống (chưa chọn hội thoại)
+        let Some(tid) = active_tid else {
+            let compact_layout = self.store.read(cx).compact_layout;
+            return render_empty_pane(&self.store, compact_layout, lang, pal);
+        };
+
+        let is_group = active_thread.as_ref().map(|x| x.group).unwrap_or(false);
+        let is_oa = active_thread.as_ref().map(|x| x.oa).unwrap_or(false);
+        let is_cloud = active_thread.as_ref().map(|x| x.cloud).unwrap_or(false);
+
+        // 2. Header hội thoại
+        let header = self.render_header(
+            &tid,
+            active_thread.as_ref(),
+            is_group,
+            is_oa,
+            is_cloud,
+            typing,
+            member_total,
+            loading_chat,
+            chat_search_open,
+            chat_menu_open,
+            show_info,
+            lang,
+            pal,
+            cx,
+        );
+
+        // 3. Thanh tìm kiếm trong hội thoại
+        let search_bar = if chat_search_open {
+            Some(self.render_search_bar(lang, pal, cx))
         } else {
-            thread
-                .as_ref()
-                .map(|t| t.presence.clone())
+            None
+        };
+
+        // 4. Thanh tin ghim (1 dòng gọn + dropdown nổi phủ trên stream_stage, KHÔNG đẩy khung chat)
+        let (pinned_bar, pinned_dropdown) = if !pinned.is_empty() && !pinned_hidden {
+            let (bar, drop) = self.render_pinned_bar(&pinned, pinned_index, lang, pal, cx);
+            (Some(bar), drop)
+        } else {
+            (None, None)
+        };
+
+        // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
+        // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
+        let last_msg_id = {
+            let s = self.store.read(cx);
+            s.messages
+                .last()
+                .map(|m| format!("{}:{}:{}:{}", m.id, m.cli_id, m.ts, m.kind))
                 .unwrap_or_default()
-        }
-    } else if is_online {
-        t(lang, "Đang hoạt động", "Online").to_string()
-    } else {
-        let raw_p = thread.as_ref().map(|t| t.presence.as_str()).unwrap_or("");
-        let mapped = presence_text(raw_p);
-        if !mapped.is_empty() {
-            mapped.to_string()
-        } else if raw_p.starts_with("Truy cập") || raw_p.starts_with("Active ") || raw_p.starts_with("Last seen ") {
-            raw_p.to_string()
-        } else {
-            String::new()
-        }
-    };
-    let loading = *ui.loading_chat.read();
-    let chat_search_open = *ui.chat_search_open.read();
-    let pinned = ui.pinned.read().clone();
-    let pinned_hidden = *ui.pinned_hidden.read();
-
-    rsx! {
-            header { class: "chat-head",
-                div { class: "chat-id",
-                    // Bấm avatar/tên → mở trang cá nhân (1-1) hoặc panel thông tin (Nhóm/OA).
-                    button {
-                        class: "chat-id-open",
-                        title: if !is_group && !is_oa && !is_cloud {
-                            t(lang, "Xem trang cá nhân & đổi tên gợi nhớ", "View profile & edit alias")
-                        } else {
-                            t(lang, "Thông tin hội thoại", "Conversation info")
-                        },
-                        onclick: {
-                            let tid_open = tid.clone();
-                            move |_| {
-                                if !tid_open.is_empty() {
-                                    crate::open_thread_profile(ui, tid_open.clone());
-                                }
-                            }
-                        },
-                        if is_group {
-                            GroupAvatar {
-                                src: avatar.clone(),
-                                name: title.clone(),
-                                size: 40,
-                                member_avatars: header_member_avatars,
-                                member_count: member_total,
-                            }
-                        } else {
-                            Avatar {
-                                src: avatar.clone(),
-                                name: title.clone(),
-                                size: 36,
-                                group: false,
-                                oa: is_oa,
-                            }
-                        }
-                    }
-                    div {
-                        div { class: "chat-title", "{title}" }
-                        div {
-                            class: if typing { "chat-sub typing" } else if is_online { "chat-sub online" } else { "chat-sub" },
-                            if is_online {
-                                span { class: "status-dot" }
-                            }
-                            "{sub}"
-                        }
-                    }
-                }
-                div { class: "chat-actions",
-                    if loading { span { class: "spin-dot" } }
-                    button {
-                        class: if chat_search_open { "icon-btn on" } else { "icon-btn" },
-                        title: t(lang, "Tìm tin nhắn trong hội thoại (Ctrl+F)", "Search messages in conversation (Ctrl+F)"),
-                        onclick: move |_| {
-                            let mut ui = ui;
-                            let next = !*ui.chat_search_open.read();
-                            ui.chat_search_open.set(next);
-                            if next {
-                                spawn(async move {
-                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                                    let _ = document::eval(
-                                        "document.getElementById('chat-search-input')?.focus();",
-                                    );
-                                });
-                            }
-                        },
-                        Icon { name: "search".to_string(), size: 16 }
-                    }
-                    if is_oa {
-                        // OA không hỗ trợ gọi: giữ nút nhưng disabled rõ ràng.
-                        button {
-                            class: "icon-btn off",
-                            title: t(lang, "OA không hỗ trợ gọi", "OA does not support calling"),
-                            aria_disabled: true,
-                            disabled: true,
-                            Icon { name: "phone".to_string(), size: 16 }
-                        }
-                        button {
-                            class: "icon-btn off",
-                            title: t(lang, "OA không hỗ trợ gọi video", "OA does not support video calls"),
-                            aria_disabled: true,
-                            disabled: true,
-                            Icon { name: "video".to_string(), size: 16 }
-                        }
-                    } else {
-                        if !is_group {
-                            button {
-                                class: "icon-btn",
-                                title: t(lang, "Gọi thoại", "Voice call"),
-                                onclick: move |_| crate::start_call(ui, false),
-                                Icon { name: "phone".to_string(), size: 16 }
-                            }
-                        }
-                        button {
-                            class: "icon-btn",
-                            title: if is_group {
-                                t(lang, "Gọi video nhóm", "Group video call")
-                            } else {
-                                t(lang, "Gọi video", "Video call")
-                            },
-                            onclick: move |_| crate::start_call(ui, true),
-                            Icon { name: "video".to_string(), size: 16 }
-                        }
-                    }
-                    button {
-                        class: if *ui.chat_menu.read() { "icon-btn on" } else { "icon-btn" },
-                        title: t(lang, "Menu hội thoại", "Conversation menu"),
-                        onclick: move |_| {
-                            let mut ui = ui;
-                            let next = !*ui.chat_menu.read();
-                            ui.chat_menu.set(next);
-                        },
-                        Icon { name: "more".to_string(), size: 17 }
-                    }
-                    button {
-                        class: if *ui.show_info.read() { "icon-btn info-toggle on" } else { "icon-btn info-toggle" },
-                        title: t(lang, "Thông tin hội thoại", "Conversation info"),
-                        onclick: move |_| crate::toggle_info(ui),
-                        Icon { name: "info".to_string(), size: 16 }
-                    }
-                }
+        };
+        let cache_key = (
+            tid.clone(),
+            msg_count,
+            first_msg_id.clone(),
+            last_msg_id,
+            is_group,
+            has_older,
+            loading_chat,
+            upload_pair,
+        );
+        if self.cached_entries_key != cache_key {
+            let rows = {
+                let s = self.store.read(cx);
+                build_rows(&s.messages, is_group)
+            };
+            let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 4);
+            entries.push(ChatListEntry::TopPad);
+            if has_older {
+                entries.push(ChatListEntry::LoadOlder);
             }
-
-            if *ui.chat_menu.read() {
-                ChatMenu { ui, thread: thread.clone() }
-            }
-
-            if chat_search_open {
-                ChatSearchBar { ui }
-            }
-
-            if !pinned.is_empty() && !pinned_hidden {
-                PinnedBar { ui, items: pinned }
-            }
-    }
-}
-
-#[component]
-fn ChatMessagesPane(ui: Ui, tid: String) -> Element {
-    let lang = ui.lang();
-    // Dùng `.peek()` cho metadata thread để `ChatMessagesPane` KHÔNG subscribe `ui.threads`:
-    // tin mới ở hội thoại khác / typing / presence sẽ không re-render danh sách tin đang mở!
-    let (title, is_group, avatar) = {
-        let th = ui.threads.peek();
-        let found = th.iter().find(|t| t.id == tid);
-        (
-            found
-                .map(|t| t.name.clone())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| tid.clone()),
-            found.map(|t| t.group).unwrap_or(false),
-            found.map(|t| t.avatar.clone()).unwrap_or_default(),
-        )
-    };
-    let visible_msgs = ui.messages.read().clone();
-    let rows = build_rows(&visible_msgs, is_group);
-    let loading = *ui.loading_chat.read();
-    let can_older = *ui.has_older.read();
-    let older_busy = *ui.load_older_busy.read();
-    let flash_ts = *ui.flash_ts.read();
-    // Subscribe 1 lần vào `ui.emoji_css` để tin nhắn Tầng 1 vừa render lúc khởi động tự nâng cấp
-    // sang ô PNG 64×64 sắc nét ngay khi gói emoji nạp xong (~100ms đầu).
-    let _emoji_ready = !ui.emoji_css.read().is_empty();
-    let quick_code = ui.quick_react_code.read().clone();
-    let quick_icon_url = crate::ui::reaction::reaction_sprite_pos(&quick_code)
-        .or_else(|| api::emoji_pos(&quick_code))
-        .and_then(|pos| api::emoji_cell_url(&pos));
-    let quick_css_var = quick_icon_url
-        .as_deref()
-        .map(|u| format!("--quick-icon: url(\"{u}\")"))
-        .unwrap_or_default();
-    let has_messages = !visible_msgs.is_empty();
-    let mut chat_drag_depth = use_signal(|| 0i32);
-    let chat_dragging = *chat_drag_depth.read() > 0;
-
-    rsx! {
-        div {
-            class: "messages-stage",
-            ondragenter: move |e| {
-                if crate::ui::common::is_os_file_drag(&e) {
-                    e.prevent_default();
-                    let next = chat_drag_depth.peek().saturating_add(1);
-                    chat_drag_depth.set(next);
-                }
-            },
-            ondragover: move |e| {
-                if crate::ui::common::is_os_file_drag(&e) {
-                    e.prevent_default();
-                    if *chat_drag_depth.peek() <= 0 {
-                        chat_drag_depth.set(1);
-                    }
-                }
-            },
-            ondragleave: move |_| {
-                let next = (*chat_drag_depth.peek() - 1).max(0);
-                chat_drag_depth.set(next);
-            },
-            ondrop: move |e| {
-                chat_drag_depth.set(0);
-                if crate::ui::common::is_os_file_drag(&e) {
-                    e.prevent_default();
-                    e.stop_propagation();
-                    let paths = crate::ui::common::extract_dropped_file_paths(&e);
-                    if !paths.is_empty() {
-                        crate::send_files_now(ui, paths);
-                    }
-                }
-            },
-            input {
-                id: "scroll-probe",
-                class: "vp-probe",
-                value: "",
-                tabindex: "-1",
-                aria_hidden: "true",
-                oninput: move |e| {
-                    let mut ui = ui;
-                    let v = e.value();
-                    if let Some(rest) = v.strip_prefix("near:") {
-                        let near = rest == "1";
-                        if *ui.at_bottom.read() != near {
-                            ui.at_bottom.set(near);
-                        }
-                        if near && *ui.unread_below.read() > 0 {
-                            ui.unread_below.set(0);
-                        }
-                        if near {
-                            crate::mark_active_read_now(ui);
-                        }
-                    } else if v.starts_with("top:") {
-                        if *ui.has_older.read()
-                            && !*ui.loading_chat.read()
-                            && !*ui.load_older_busy.read()
-                            && !ui.messages.read().is_empty()
-                        {
-                            crate::load_older(ui);
-                        }
-                    } else if v.starts_with("menu:") {
-                        if ui.msg_menu.read().is_some() {
-                            ui.msg_menu.set(None);
-                            ui.menu_more.set(false);
-                        }
-                        // Không tự đóng bảng emoji khi người dùng đang mở lưới `+` / tuỳ chỉnh
-                        // (tránh cuộn nhẹ làm tắt nhầm popup).
-                        if ui.react_for.read().is_some() && !*ui.react_more_open.read() {
-                            ui.react_for.set(None);
-                        }
-                    }
-                },
-            }
-
-            div {
-                key: "msgs-{tid}",
-                class: "messages",
-                id: "msgs",
-                style: "{quick_css_var}",
-                onclick: move |_| crate::mark_active_read_now(ui),
-                oncontextmenu: move |e| e.prevent_default(),
-                onmounted: move |_| {
-                    let _ = document::eval(
-                        r#"(()=>{
-                            const el = document.getElementById('msgs');
-                            if (!el) return;
-                            el.scrollTop = 0;
-                            if (el.__zaluxScrollBound) return;
-                            el.__zaluxScrollBound = true;
-                            let lastNear = true;
-                            let lastTop = 0;
-                            let scrollCheckTimer = 0;
-                            const emit = (val) => {
-                                const p = document.getElementById('scroll-probe');
-                                if (!p) return;
-                                p.value = val;
-                                p.dispatchEvent(new Event('input', { bubbles: true }));
-                            };
-                            // Với `flex-direction: column-reverse`, `scrollTop = 0` nằm ở đáy và
-                            // giảm dần về `-maxScroll` khi cuộn lên trên.
-                            const checkScroll = () => {
-                                scrollCheckTimer = 0;
-                                const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-                                const gap = Math.abs(el.scrollTop);
-                                const near = gap < 90;
-                                if (near !== lastNear) {
-                                    lastNear = near;
-                                    emit(near ? 'near:1' : 'near:0');
-                                }
-                                const distFromTop = Math.max(0, maxScroll - gap);
-                                const now = performance.now();
-                                if (distFromTop < 600 && maxScroll > 80 && now - lastTop > 300) {
-                                    lastTop = now;
-                                    emit('top:' + Math.floor(now));
-                                }
-                            };
-                            el.addEventListener('scroll', () => {
-                                if (!scrollCheckTimer) {
-                                    scrollCheckTimer = setTimeout(checkScroll, 80);
-                                }
-                            }, { passive: true });
-                        })()"#,
-                    );
-                },
-                div { class: "msgs-stack",
-                    if can_older {
-                        div { class: "load-older",
-                            button {
-                                class: "btn ghost small",
-                                disabled: older_busy,
-                                onclick: move |_| crate::load_older(ui),
-                                if older_busy {
-                                    "{t(lang, \"Đang tải…\", \"Loading…\")}"
-                                } else {
-                                    "{t(lang, \"Tải tin cũ hơn\", \"Load older messages\")}"
-                                }
-                            }
-                        }
-                    }
-                    if visible_msgs.is_empty() {
-                        if loading {
-                            SkeletonRows { rows: 5, variant: "msg".to_string() }
-                        } else {
-                            div { class: "empty-note", "{t(lang, \"Chưa có tin nhắn trong phiên này\", \"No messages in this session yet\")}" }
-                        }
-                    }
-                    for row in rows {
-                        match row {
-                            Row::Day { ts } => rsx! {
-                                div { key: "day-{ts}", class: "day-sep", span { "{day_label(ts)}" } }
-                            },
-                            Row::Time { ts } => rsx! {
-                                div { key: "time-{ts}", class: "time-sep", span { "{clock(ts)}" } }
-                            },
-                            Row::Msg { idx, run, mine, system, show_avatar, show_sender, first_of_group, last_of_group } => {
-                                let Some(msg) = visible_msgs.get(idx).cloned() else {
-                                    return rsx! {};
-                                };
-                                let sticker_items: Vec<(i64, i64)> = if msg.sticker.is_some() && run.len() > 1 {
-                                    run.iter()
-                                        .filter_map(|i| visible_msgs.get(*i).and_then(|x| x.sticker))
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
-                                let photo_run: Vec<api::Message> = if msg.sticker.is_none() && run.len() > 1 {
-                                    run.iter()
-                                        .filter_map(|i| visible_msgs.get(*i).cloned())
-                                        .collect()
-                                } else {
-                                    Vec::new()
-                                };
-                                let row_key = visible_msgs
-                                    .get(run[0])
-                                    .map(|m| {
-                                        if !m.id.is_empty() {
-                                            format!("m-{}", m.id)
-                                        } else if !m.cli_id.is_empty() {
-                                            format!("c-{}", m.cli_id)
-                                        } else {
-                                            format!("t-{}", m.ts)
-                                        }
-                                    })
-                                    .unwrap_or_else(|| format!("t-{}", msg.ts));
-                                let is_flash = flash_ts > 0 && msg.ts == flash_ts;
-                                rsx! {
-                                    MessageRow {
-                                        key: "{row_key}",
-                                        ui,
-                                        row_key: row_key.clone(),
-                                        m: msg,
-                                        sticker_items,
-                                        photo_run,
-                                        mine,
-                                        system,
-                                        show_avatar,
-                                        show_sender,
-                                        first_of_group,
-                                        last_of_group,
-                                        is_group,
-                                        thread_avatar: avatar.clone(),
-                                        thread_name: title.clone(),
-                                        quick_code: quick_code.clone(),
-                                        quick_icon_url: quick_icon_url.clone(),
-                                        flash: is_flash,
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Nút xuống cuối tách thành component riêng → đổi `at_bottom` khi cuộn
-            // KHÔNG bao giờ làm re-render `ChatMessagesPane` hay danh sách `MessageRow`!
-            ToBottomButton { ui, has_messages }
-            if chat_dragging {
-                div { class: "drop-overlay chat-drop-overlay",
-                    div { class: "drop-overlay-card",
-                        Icon { name: "upload".to_string(), size: 28 }
-                        span { class: "drop-overlay-title", "{t(lang, \"Thả tệp để gửi ngay\", \"Drop files to send now\")}" }
-                        span { class: "drop-overlay-sub", "{t(lang, \"Kéo vào khung nhập bên dưới để đính kèm kèm tin nhắn\", \"Drop onto the input box below to attach with text\")}" }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[component]
-fn ChatFooterHost(ui: Ui) -> Element {
-    let lang = ui.lang();
-    let upload = active_upload(ui);
-    rsx! {
-            // Tiến trình upload tệp/ảnh (event `upload-progress`).
-            if let Some(pct) = upload.and_then(|(d, t)| {
-                if t > 0 && d < t {
-                    Some((d as f64 / t as f64 * 100.0).round() as i64)
-                } else {
-                    None
-                }
-            }) {
-                div { class: "up-strip",
-                    span { class: "up-label", "{t(lang, \"Đang tải lên\", \"Uploading\")} · {pct}%" }
-                    div { class: "up-bar", div { class: "up-fill", style: "width:{pct}%" } }
-                }
-            }
-
-            if *ui.select_mode.read() {
-                MultiSelectBar { ui }
+            if rows.is_empty() {
+                entries.push(ChatListEntry::Empty);
             } else {
-                crate::ui::composer::Composer { ui }
+                for r in rows {
+                    entries.push(ChatListEntry::Row(r));
+                }
             }
-    }
-}
+            if let Some((done, tot)) = upload_pair {
+                entries.push(ChatListEntry::Upload { done, tot });
+            }
+            entries.push(ChatListEntry::BottomPad);
+            self.cached_entries = Rc::new(entries);
+            self.cached_entries_key = cache_key;
+        }
 
-/// Thanh thao tác đáy khi ở chế độ Chọn nhiều tin nhắn (giống Zalo gốc):
-/// bên trái `[N] Đã chọn`, bên phải `Sao chép · Chia sẻ · Thu hồi · Xoá · Huỷ`.
-#[component]
-fn MultiSelectBar(ui: Ui) -> Element {
-    let lang = ui.lang();
-    let picked = ui.selected_msgs.read().clone();
-    let count = picked.len();
-    let msgs = ui.messages.read();
-    let can_recall = picked
-        .iter()
-        .any(|i| msgs.get(*i).map(|m| m.mine).unwrap_or(false));
-    rsx! {
-        div { class: "select-bar",
-            div { class: "select-bar-left",
-                span { class: "select-bar-badge", "{count}" }
-                span { class: "select-bar-label", "{t(lang, \"Đã chọn\", \"Selected\")}" }
-            }
-            div { class: "select-bar-actions",
-                button {
-                    class: "select-bar-btn",
-                    r#type: "button",
-                    disabled: count == 0,
-                    onclick: move |_| crate::copy_selected_msgs(ui),
-                    Icon { name: "copy".to_string(), size: 14 }
-                    span { "{t(lang, \"Sao chép\", \"Copy\")}" }
-                }
-                button {
-                    class: "select-bar-btn",
-                    r#type: "button",
-                    disabled: count == 0,
-                    onclick: move |_| crate::forward_selected_msgs(ui),
-                    Icon { name: "share".to_string(), size: 14 }
-                    span { "{t(lang, \"Chia sẻ\", \"Share\")}" }
-                }
-                button {
-                    class: "select-bar-btn danger",
-                    r#type: "button",
-                    disabled: !can_recall,
-                    onclick: move |_| crate::recall_selected_msgs(ui),
-                    Icon { name: "refresh".to_string(), size: 14 }
-                    span { "{t(lang, \"Thu hồi\", \"Recall\")}" }
-                }
-                button {
-                    class: "select-bar-btn danger",
-                    r#type: "button",
-                    disabled: count == 0,
-                    onclick: move |_| crate::delete_selected_msgs(ui),
-                    Icon { name: "trash".to_string(), size: 14 }
-                    span { "{t(lang, \"Xoá\", \"Delete\")}" }
-                }
-                button {
-                    class: "select-bar-btn cancel",
-                    r#type: "button",
-                    onclick: move |_| crate::exit_select_mode(ui),
-                    "{t(lang, \"Huỷ\", \"Cancel\")}"
-                }
+        // Đồng bộ `ListState` theo sự kiện đổi hội thoại / chèn tin cũ lên đầu / thêm tin mới.
+        let total_entries = self.cached_entries.len();
+        let old_len = self.list_state.item_count();
+        let prepended_older = !thread_switched
+            && !first_msg_id.is_empty()
+            && !self.prev_first_msg_id.is_empty()
+            && first_msg_id != self.prev_first_msg_id
+            && total_entries > old_len
+            && old_len > 0;
+
+        if thread_switched || (self.prev_entry_count <= 3 && msg_count > 0 && at_bottom_store) {
+            self.list_state.reset(total_entries);
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
+            self.is_scrolled_up = false;
+        } else if prepended_older {
+            // Chèn tin cũ lên đầu danh sách: dùng `splice` và neo lại đúng tin đầu cũ
+            // (nằm ngay đáy đoạn tin vừa lazy-load) để người dùng tiếp tục cuộn lên mạch lạc,
+            // không bị nhảy cóc lên đầu đoạn tin vừa tải.
+            let (insert_at, added) = if self.prev_has_older == has_older {
+                let ins = 1 + usize::from(has_older);
+                let add = total_entries - old_len;
+                self.list_state.splice(ins..ins, add);
+                (ins, add)
+            } else if self.prev_has_older && !has_older {
+                let add = total_entries + 1 - old_len;
+                self.list_state.splice(1..2, add);
+                (1, add)
+            } else {
+                let add = total_entries - old_len;
+                self.list_state.splice(1..1, add);
+                (1, add)
+            };
+            let prev_id = self.prev_first_msg_id.as_str();
+            let prev_msg_idx = {
+                let s = self.store.read(cx);
+                s.messages.iter().position(|m| {
+                    let key = if !m.id.is_empty() {
+                        m.id.as_str()
+                    } else {
+                        m.cli_id.as_str()
+                    };
+                    key == prev_id
+                })
+            };
+            let anchor_ix = prev_msg_idx
+                .and_then(|target_idx| {
+                    self.cached_entries.iter().position(|entry| match entry {
+                        ChatListEntry::Row(Row::Msg { idx, run, .. }) => {
+                            *idx == target_idx || run.contains(&target_idx)
+                        }
+                        _ => false,
+                    })
+                })
+                .unwrap_or_else(|| (insert_at + added).min(total_entries.saturating_sub(1)));
+            self.list_state.scroll_to(ListOffset {
+                item_ix: anchor_ix,
+                offset_in_item: px(0.0),
+            });
+        } else if total_entries != old_len {
+            if self.list_state.is_following_tail() {
+                self.list_state.splice(0..old_len, total_entries);
+                self.list_state.set_follow_mode(FollowMode::Tail);
+                self.list_state.scroll_to_end();
+            } else if total_entries > old_len && old_len > 0 {
+                // Đang đọc ở trên và có tin mới ở đáy: chỉ cập nhật phần đuôi, không giật vị trí cuộn.
+                let tail_start = old_len.saturating_sub(1);
+                let new_tail = total_entries - tail_start;
+                self.list_state.splice(tail_start..old_len, new_tail);
+            } else {
+                self.list_state.splice(total_entries..old_len, 0);
             }
         }
-    }
-}
+        self.prev_entry_count = total_entries;
+        self.prev_has_older = has_older;
+        self.prev_first_msg_id = first_msg_id;
 
-// ---------------------------------------------------------------------------
-// Thanh tìm kiếm tin nhắn trong hội thoại (Ctrl+F / nút kính lúp)
-// ---------------------------------------------------------------------------
-
-#[component]
-fn ChatSearchBar(ui: Ui) -> Element {
-    let lang = ui.lang();
-    let q = ui.chat_search_q.read().clone();
-    let hits = ui.chat_search_hits.read().clone();
-    let idx = *ui.chat_search_idx.read();
-    let total = hits.len();
-    let mut show_list = use_signal(|| false);
-
-    rsx! {
-        div { class: "chat-search-wrap",
-            div { class: "chat-search-bar",
-                span { class: "chat-search-ico", Icon { name: "search".to_string(), size: 14 } }
-                input {
-                    id: "chat-search-input",
-                    class: "chat-search-input",
-                    placeholder: t(lang, "Tìm tin nhắn trong hội thoại này…", "Search messages in this conversation…"),
-                    value: "{q}",
-                    oninput: move |e| {
-                        show_list.set(true);
-                        crate::run_chat_search(ui, e.value());
-                    },
-                    onkeydown: move |e| {
-                        if e.key() == Key::Enter {
-                            e.prevent_default();
-                            let delta = if e.modifiers().shift() { -1 } else { 1 };
-                            crate::chat_search_step(ui, delta);
-                        } else if e.key() == Key::Escape {
-                            let mut ui = ui;
-                            ui.chat_search_open.set(false);
-                        }
-                    },
+        let entries_rc = self.cached_entries.clone();
+        let store_item = self.store.clone();
+        let msg_list = list(self.list_state.clone(), move |ix, window, cx| {
+            let Some(entry) = entries_rc.get(ix) else {
+                return div().into_any_element();
+            };
+            match entry {
+                ChatListEntry::TopPad => div().w_full().h(px(12.0)).into_any_element(),
+                ChatListEntry::BottomPad => div().w_full().h(px(14.0)).into_any_element(),
+                ChatListEntry::LoadOlder => {
+                    let st_older = store_item.clone();
+                    let older_label = if load_older_busy {
+                        t(lang, "Đang tải tin cũ hơn…", "Loading older messages…")
+                    } else {
+                        t(lang, "Tải tin nhắn cũ hơn", "Load older messages")
+                    };
+                    div()
+                        .w_full()
+                        .py(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .id("chat-load-older")
+                                .px(px(14.0))
+                                .py(px(5.5))
+                                .rounded_full()
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if load_older_busy {
+                                    pal.muted
+                                } else {
+                                    pal.accent_fg
+                                })
+                                .when(!load_older_busy, |el| {
+                                    el.cursor_pointer()
+                                        .hover(move |s| s.bg(pal.surface3))
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            chat_actions::load_older(st_older.clone(), cx);
+                                        })
+                                })
+                                .child(older_label),
+                        )
+                        .into_any_element()
                 }
-                if !q.trim().is_empty() {
-                    span { class: "chat-search-count",
-                        if total == 0 {
-                            "{t(lang, \"0 kết quả\", \"0 results\")}"
-                        } else {
-                            "{idx + 1} / {total}"
-                        }
-                    }
+                ChatListEntry::Empty => {
+                    let empty_msg = if loading_chat {
+                        t(lang, "Đang tải tin nhắn…", "Loading messages…")
+                    } else {
+                        t(lang, "Chưa có tin nhắn nào", "No messages yet")
+                    };
+                    div()
+                        .w_full()
+                        .py(px(48.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(13.0))
+                        .text_color(pal.muted)
+                        .child(empty_msg)
+                        .into_any_element()
                 }
-                button {
-                    class: "icon-btn tiny-btn",
-                    title: t(lang, "Kết quả cũ hơn (Enter)", "Older result (Enter)"),
-                    disabled: total == 0,
-                    onclick: move |_| crate::chat_search_step(ui, 1),
-                    Icon { name: "chevron-up".to_string(), size: 15 }
-                }
-                button {
-                    class: "icon-btn tiny-btn",
-                    title: t(lang, "Kết quả mới hơn (Shift+Enter)", "Newer result (Shift+Enter)"),
-                    disabled: total == 0,
-                    onclick: move |_| crate::chat_search_step(ui, -1),
-                    Icon { name: "chevron-down".to_string(), size: 15 }
-                }
-                if total > 1 {
-                    button {
-                        class: if *show_list.read() { "chip on small" } else { "chip small" },
-                        onclick: move |_| {
-                            let cur = *show_list.read();
-                            show_list.set(!cur);
-                        },
-                        "{t(lang, \"Danh sách\", \"List\")}"
-                    }
-                }
-                button {
-                    class: "icon-btn tiny-btn",
-                    title: t(lang, "Đóng tìm kiếm (Esc)", "Close search (Esc)"),
-                    onclick: move |_| {
-                        let mut ui = ui;
-                        ui.chat_search_open.set(false);
-                    },
-                    Icon { name: "close".to_string(), size: 14 }
+                ChatListEntry::Row(r) => crate::ui::bubbles::render_message_row(
+                    &store_item,
+                    r,
+                    is_group,
+                    pal,
+                    window,
+                    cx,
+                ),
+                ChatListEntry::Upload { done, tot } => {
+                    let pct = if *tot > 0 {
+                        ((*done * 100) / *tot).clamp(0, 100)
+                    } else {
+                        0
+                    };
+                    let fill_w = (220.0 * (pct as f32 / 100.0)).clamp(4.0, 220.0);
+                    div()
+                        .w_full()
+                        .px(px(16.0))
+                        .py(px(6.0))
+                        .flex()
+                        .justify_end()
+                        .child(
+                            div()
+                                .w(px(244.0))
+                                .p(px(9.0))
+                                .rounded(px(11.0))
+                                .bg(pal.surface)
+                                .border_1()
+                                .border_color(pal.border_strong)
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.text2)
+                                        .child(t(lang, "Đang tải tệp lên…", "Uploading file…"))
+                                        .child(format!("{pct}%")),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(220.0))
+                                        .h(px(5.0))
+                                        .rounded_full()
+                                        .bg(pal.surface3)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(px(fill_w))
+                                                .rounded_full()
+                                                .bg(pal.accent),
+                                        ),
+                                ),
+                        )
+                        .into_any_element()
                 }
             }
-            if *show_list.read() && !hits.is_empty() {
-                div { class: "chat-search-hits",
-                    for (hi, h) in hits.iter().take(8).enumerate() {
-                        {
-                            let mid = h.msg_id.clone();
-                            let cid = h.cli_id.clone();
-                            let ts = h.ts;
-                            let who = if h.mine {
-                                t(lang, "Bạn", "You").to_string()
-                            } else if h.sender.is_empty() {
-                                t(lang, "Người gửi", "Sender").to_string()
-                            } else {
-                                h.sender.clone()
-                            };
-                            let when = crate::ui::common::thread_time(ts);
-                            let snippet: String = h.text.chars().take(96).collect();
-                            let active_hit = hi == idx;
-                            rsx! {
-                                button {
-                                    key: "hit-{hi}-{ts}",
-                                    class: if active_hit { "chat-search-hit on" } else { "chat-search-hit" },
-                                    onclick: {
-                                        let who_fb = who.clone();
-                                        let body_fb = h.text.clone();
-                                        move |_| {
-                                            let mut ui = ui;
-                                            ui.chat_search_idx.set(hi);
-                                            show_list.set(false);
-                                            let url_fb = body_fb
-                                                .split_whitespace()
-                                                .find(|w| w.starts_with("http://") || w.starts_with("https://"))
-                                                .unwrap_or("")
-                                                .to_string();
-                                            crate::jump_to_with_preview(
-                                                ui,
-                                                mid.clone(),
-                                                cid.clone(),
-                                                ts,
-                                                Some(crate::MsgPreviewModalState {
-                                                    title: t(lang, "Tin nhắn", "Message").to_string(),
-                                                    sender: who_fb.clone(),
-                                                    body: body_fb.clone(),
-                                                    url: url_fb,
-                                                    ts,
-                                                    hint: t(
-                                                        lang,
-                                                        "Tin nhắn nằm ngoài trang lịch sử đã tải",
-                                                        "Message is outside loaded history",
-                                                    )
-                                                    .to_string(),
-                                                    restore_item: None,
-                                                }),
-                                            );
-                                        }
-                                    },
-                                    div { class: "chat-search-hit-top",
-                                        span { class: "chat-search-who", "{who}" }
-                                        span { class: "chat-search-when", "{when}" }
-                                    }
-                                    div { class: "chat-search-snippet", "{snippet}" }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+        })
+        .w_full()
+        .h_full();
 
-// ---------------------------------------------------------------------------
-// Menu hội thoại (⋮) — giữ nguyên hành vi, tách component cho gọn ChatPane
-// ---------------------------------------------------------------------------
+        let show_jump_bottom =
+            (self.is_scrolled_up || !at_bottom_store || unread_below > 0) && msg_count > 0;
 
-#[component]
-fn ChatMenu(ui: Ui, thread: Option<api::Thread>) -> Element {
-    let lang = ui.lang();
-    rsx! {
-        div {
-            class: "chat-menu-scrim",
-            onclick: move |_| {
-                let mut ui = ui;
-                ui.chat_menu.set(false);
-            },
-        }
-        div { class: "chat-menu",
-            // Chỉ giữ mục KHÔNG trùng toolbar (toolbar đã có: Tìm kiếm,
-            // Gọi thoại/video, Thông tin). Mọi mục đều chạy thật.
-            if let Some(th) = thread.as_ref() {
-                button {
-                    class: "menu-row",
-                    onclick: {
-                        let pinned = th.pinned;
-                        move |_| {
-                            let mut ui = ui;
-                            ui.chat_menu.set(false);
-                            crate::conv_now(ui, "pin", !pinned);
-                        }
-                    },
-                    Icon { name: "pin".to_string(), size: 15 }
-                    span {
-                        if th.pinned {
-                            "{t(lang, \"Bỏ ghim hội thoại\", \"Unpin conversation\")}"
-                        } else {
-                            "{t(lang, \"Ghim hội thoại\", \"Pin conversation\")}"
-                        }
-                    }
-                }
-                button {
-                    class: "menu-row",
-                    onclick: {
-                        let muted = th.muted;
-                        move |_| {
-                            let mut ui = ui;
-                            ui.chat_menu.set(false);
-                            crate::conv_now(ui, "mute", !muted);
-                        }
-                    },
-                    Icon { name: "mute".to_string(), size: 15 }
-                    span {
-                        if th.muted {
-                            "{t(lang, \"Bật thông báo\", \"Unmute notifications\")}"
-                        } else {
-                            "{t(lang, \"Tắt thông báo\", \"Mute notifications\")}"
-                        }
-                    }
-                }
-                button {
-                    class: "menu-row",
-                    onclick: {
-                        let (tid_hide, tname_hide) = (th.id.clone(), th.name.clone());
-                        let was_hidden = th.hidden;
-                        move |_| {
-                            let mut ui = ui;
-                            ui.chat_menu.set(false);
-                            if was_hidden {
-                                crate::unhide_conv_now(ui, tid_hide.clone());
-                            } else {
-                                // Ẩn kèm tuỳ chọn mật mã 4 chữ số (chuẩn Zalo gốc).
-                                ui.hide_conv_for.set(Some((tid_hide.clone(), tname_hide.clone())));
-                            }
-                        }
-                    },
-                    Icon { name: "close".to_string(), size: 15 }
-                    span {
-                        if th.hidden {
-                            "{t(lang, \"Bỏ ẩn hội thoại\", \"Unhide conversation\")}"
-                        } else {
-                            "{t(lang, \"Ẩn hội thoại\", \"Hide conversation\")}"
-                        }
-                    }
-                }
-                if th.group {
-                    button {
-                        class: "menu-row",
-                        onclick: move |_| {
-                            let mut ui = ui;
-                            ui.chat_menu.set(false);
-                            ui.poll_modal_open.set(true);
-                        },
-                        Icon { name: "tools".to_string(), size: 15 }
-                        span { "{t(lang, \"Tạo bình chọn\", \"Create poll\")}" }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Thanh ghim
-
-// ---------------------------------------------------------------------------
-
-#[component]
-fn PinnedBar(ui: Ui, items: Vec<api::PinnedItem>) -> Element {
-    let lang = ui.lang();
-    let mut expanded = use_signal(|| false);
-    let count = items.len();
-    let idx = (*ui.pinned_index.read()).min(count.saturating_sub(1));
-    let first = items.get(idx).cloned().unwrap_or_default();
-    let title = if first.title.is_empty() {
-        if first.sender.is_empty() {
-            t(lang, "Tin nhắn đã ghim", "Pinned message").to_string()
+        let thumb_bg = if pal.is_dark {
+            hexa(0x94a3b8, 0.34)
         } else {
-            first.sender.clone()
+            hexa(0x64748b, 0.32)
+        };
+        let thumb_hover = if pal.is_dark {
+            hexa(0xcbd5e1, 0.56)
+        } else {
+            hexa(0x475569, 0.52)
+        };
+        let thumb_active = if pal.is_dark {
+            hexa(0xe2e8f0, 0.72)
+        } else {
+            hexa(0x334155, 0.68)
+        };
+        let chat_scrollbar = Scrollbar::vertical(&self.list_state)
+            .id("chat-msg-scrollbar")
+            .mode(ScrollbarMode::Always)
+            .styles(move |styles| {
+                styles
+                    .track(|s| s.bg(gpui::transparent_black()))
+                    .thumb(move |s| s.bg(thumb_bg))
+                    .thumb_hover(move |s| s.bg(thumb_hover))
+                    .thumb_active(move |s| s.bg(thumb_active))
+            });
+
+        let mut stream_stage = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .bg(pal.chat_bg)
+            .overflow_hidden()
+            .child(msg_list)
+            .child(chat_scrollbar);
+
+        // Dropdown tin ghim mở rộng nổi phủ trên khung chat (không đẩy danh sách tin nhắn xuống).
+        if let Some(drop_el) = pinned_dropdown {
+            stream_stage = stream_stage.child(drop_el);
         }
-    } else {
-        first.title.clone()
-    };
-    let msg_id = first.msg_id.clone();
-    let cli_id = first.cli_id.clone();
-    let ts = first.ts;
-    let is_open = *expanded.read();
-    rsx! {
-        div { class: "pinned-wrap",
-            div { class: "pinned-bar",
-                button {
-                    class: "pinned-main",
-                    title: t(lang, "Nhấn để tới tin được ghim · Chuột phải để mở tuỳ chọn", "Click to jump · Right-click for options"),
-                    oncontextmenu: {
-                        let pid = first.id.clone();
-                        let pmid = msg_id.clone();
-                        let pcid = cli_id.clone();
-                        let psender = first.sender.clone();
-                        let ptitle = title.clone();
-                        move |ev| {
-                            ev.prevent_default();
-                            ev.stop_propagation();
-                            let c = ev.client_coordinates();
-                            let mut ui = ui;
-                            ui.msg_menu.set(None);
-                            ui.thread_menu.set(None);
-                            ui.side_ctx.set(Some(crate::SideCtxMenu {
-                                target: crate::SideCtxTarget::Pinned {
-                                    id: pid.clone(),
-                                    msg_id: pmid.clone(),
-                                    cli_id: pcid.clone(),
-                                    ts,
-                                    sender: psender.clone(),
-                                    title: ptitle.clone(),
-                                },
-                                x: c.x,
-                                y: c.y,
-                            }));
-                        }
+
+        // Nút nổi "Xuống tin mới nhất" kèm badge `unread_below`
+        if show_jump_bottom {
+            stream_stage = stream_stage.child(
+                div()
+                    .id("chat-to-bottom-fab")
+                    .absolute()
+                    .right(px(16.0))
+                    .bottom(px(14.0))
+                    .h(px(36.0))
+                    .px(px(11.0))
+                    .rounded_full()
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface2))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.is_scrolled_up = false;
+                        this.store.update(cx, |s, cx| {
+                            s.at_bottom = true;
+                            s.unread_below = 0;
+                            if crate::app::chat_actions::trim_messages_vec_to_window(&mut s.messages)
+                            {
+                                s.has_older = true;
+                            }
+                            s.scroll_seq = s.scroll_seq.wrapping_add(1);
+                            cx.notify();
+                        });
+                        chat_actions::mark_active_read_now(this.store.clone(), cx);
+                        this.list_state.set_follow_mode(FollowMode::Tail);
+                        this.list_state.scroll_to_end();
+                        cx.notify();
+                    }))
+                    .when(unread_below > 0, |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(pal.accent)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(pal.accent_ink)
+                                .child(if unread_below > 99 {
+                                    "99+".to_string()
+                                } else {
+                                    unread_below.to_string()
+                                }),
+                        )
+                    })
+                    .child(icon(IconKind::ChevronDown, 16.0, pal.text)),
+            );
+        }
+
+        // Chỉ báo đối phương đang soạn tin nổi tuyệt đối ngay trên ô nhập — KHÔNG tạo lớp nền đẩy tin nhắn lên.
+        if typing {
+            let typing_title = active_thread
+                .as_ref()
+                .map(|x| x.name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            if !typing_title.is_empty() {
+                let typing_text = if lang.is_en() {
+                    format!("{typing_title} is typing")
+                } else {
+                    format!("{typing_title} đang soạn tin")
+                };
+                let dot_color = pal.accent2;
+                let make_dot = |idx: usize, phase_shift: f32| {
+                    div()
+                        .size(px(5.0))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .with_animation(
+                            SharedString::from(format!("chat-typing-dot-{idx}")),
+                            gpui::Animation::new(Duration::from_millis(1050)).repeat(),
+                            move |el, delta| {
+                                let t_phase = (delta - phase_shift).rem_euclid(1.0);
+                                let wave = if t_phase < 0.45 {
+                                    (t_phase / 0.45 * std::f32::consts::PI).sin()
+                                } else {
+                                    0.0
+                                };
+                                el.mb(px(wave * 3.5)).opacity(0.32 + 0.68 * wave)
+                            },
+                        )
+                };
+                stream_stage = stream_stage.child(
+                    div()
+                        .id("chat-typing-floating")
+                        .absolute()
+                        .left(px(16.0))
+                        .bottom(px(8.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .px(px(12.0))
+                        .py(px(5.0))
+                        .rounded_full()
+                        .bg(pal.glass)
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .shadow(vec![gpui::BoxShadow {
+                            color: hexa(0x000000, if pal.is_dark { 0.34 } else { 0.12 }),
+                            offset: gpui::point(px(0.0), px(4.0)),
+                            blur_radius: px(14.0),
+                            spread_radius: px(0.0),
+                            inset: false,
+                        }])
+                        .child(
+                            div()
+                                .flex()
+                                .items_end()
+                                .gap(px(3.0))
+                                .h(px(10.0))
+                                .child(make_dot(0, 0.0))
+                                .child(make_dot(1, 0.16))
+                                .child(make_dot(2, 0.32)),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent_fg)
+                                .child(typing_text),
+                        )
+                        .with_animation(
+                            "chat-typing-pill-enter",
+                            gpui::Animation::new(Duration::from_millis(160))
+                                .with_easing(gpui::ease_out_quint()),
+                            |el, delta| el.opacity(0.2 + 0.8 * delta).mb(px(-(1.0 - delta) * 4.0)),
+                        ),
+                );
+            }
+        }
+
+        // Khe Picker (Sticker / Emoji / GIF) nổi ngay phía trên Composer — bọc `deferred(20)`
+        // để luôn vẽ phía trên nút tim thả cảm xúc nhanh (`deferred(8)`) và chặn xuyên cuộn xuống chat.
+        if let Some(picker_el) = picker {
+            stream_stage = stream_stage.child(
+                gpui::deferred(
+                    div()
+                        .absolute()
+                        .bottom(px(8.0))
+                        .left(px(12.0))
+                        .occlude()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(picker_el),
+                )
+                .with_priority(20),
+            );
+        }
+
+        // 6. Thanh đáy: Multi-select bar hoặc Composer
+        let bottom_bar: AnyElement = if select_mode {
+            self.render_multi_select_bar(lang, pal, cx)
+        } else {
+            composer
+        };
+
+        // 7. Root ChatPane + Dropdown ChatMenu phủ góc trên phải
+        let mut root = div()
+            .id("chat-pane")
+            .relative()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(pal.chat_bg)
+            .flex()
+            .flex_col()
+            .child(header)
+            .when_some(search_bar, |el, bar| el.child(bar))
+            .when_some(pinned_bar, |el, bar| el.child(bar))
+            .child(stream_stage)
+            .child(bottom_bar);
+
+        if chat_menu_open {
+            root = root.child(self.render_chat_menu(active_thread.as_ref(), lang, pal));
+        }
+
+        root.into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Header hội thoại
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_header(
+        &self,
+        tid: &str,
+        thread: Option<&api::Thread>,
+        is_group: bool,
+        is_oa: bool,
+        is_cloud: bool,
+        typing: bool,
+        member_total: i64,
+        loading_chat: bool,
+        chat_search_open: bool,
+        chat_menu_open: bool,
+        show_info: bool,
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = thread
+            .map(|x| x.name.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| tid.to_string());
+        let avatar = thread.map(|x| x.avatar.clone()).unwrap_or_default();
+
+        let _ = typing;
+        let is_online = !is_oa
+            && !is_group
+            && matches!(thread.map(|x| x.presence.as_str()), Some("online" | "1"));
+
+        let sub = if is_oa {
+            t(lang, "Tài khoản Zalo", "Zalo Official Account").to_string()
+        } else if is_cloud {
+            t(lang, "Lưu trữ cá nhân", "Personal Cloud").to_string()
+        } else if is_group {
+            if member_total > 0 {
+                if lang.is_en() {
+                    if member_total == 1 {
+                        "1 member".to_string()
+                    } else {
+                        format!("{member_total} members")
+                    }
+                } else {
+                    format!("{member_total} thành viên")
+                }
+            } else {
+                thread.map(|x| x.presence.clone()).unwrap_or_default()
+            }
+        } else if is_online {
+            t(lang, "Đang hoạt động", "Online").to_string()
+        } else {
+            let raw_p = thread.map(|x| x.presence.as_str()).unwrap_or("");
+            let mapped = presence_text(raw_p, lang);
+            if !mapped.is_empty() {
+                mapped.to_string()
+            } else if raw_p.starts_with("Truy cập")
+                || raw_p.starts_with("Active ")
+                || raw_p.starts_with("Last seen ")
+            {
+                raw_p.to_string()
+            } else {
+                String::new()
+            }
+        };
+
+        // Bấm Avatar + Tên: mở trang cá nhân (1-1) hoặc Group Popup (Nhóm)
+        let st_id = self.store.clone();
+        let tid_open = tid.to_string();
+        let avatar_sz = if is_group { 40.0 } else { 36.0 };
+        let header_member_avatars: Vec<String> = {
+            let s = self.store.read(cx);
+            if s.group_info.id == tid && !s.group_info.member_avatars.is_empty() {
+                s.group_info.member_avatars.clone()
+            } else {
+                thread
+                    .map(|x| x.member_avatars.clone())
+                    .unwrap_or_default()
+            }
+        };
+        let header_avatar_el = if is_group {
+            render_group_avatar(
+                &self.store,
+                &avatar,
+                &title,
+                &header_member_avatars,
+                member_total,
+                avatar_sz,
+                pal.bg2,
+                pal,
+                cx,
+            )
+        } else {
+            render_avatar(
+                &self.store,
+                &avatar,
+                &title,
+                avatar_sz,
+                is_online,
+                pal,
+                cx,
+            )
+        };
+        let id_btn = div()
+            .id("chat-header-id")
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .min_w(px(0.0))
+            .flex_1()
+            .px(px(4.0))
+            .py(px(3.0))
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.hover_subtle))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                if is_group {
+                    let need_load = st_id.update(cx, |s, cx| {
+                        s.close_popovers();
+                        s.group_popup_open = true;
+                        cx.notify();
+                        s.group_info.id != tid_open || s.group_info.members.is_empty()
+                    });
+                    if need_load {
+                        social_actions::load_info_now(st_id.clone(), cx);
+                    }
+                } else if !tid_open.is_empty() {
+                    social_actions::open_thread_profile(st_id.clone(), tid_open.clone(), cx);
+                }
+            })
+            .child(header_avatar_el)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .truncate()
+                            .child(title),
+                    )
+                    .when(!sub.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(if typing {
+                                    pal.accent_fg
+                                } else if is_online {
+                                    if pal.is_dark { hex(0x8be8ae) } else { pal.green }
+                                } else {
+                                    pal.muted
+                                })
+                                .truncate()
+                                .child(sub),
+                        )
+                    }),
+            );
+
+        // Hàng nút thao tác bên phải header — đúng thứ tự & icon chuẩn 1:1 `main:src/ui/chat.rs`:
+        // Tìm kiếm -> Gọi thoại (1-1) -> Gọi video -> Menu (`•••`) -> Thông tin (`i`)
+        let mut actions = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .flex_shrink_0();
+
+        if loading_chat {
+            actions = actions.child(
+                div()
+                    .mr(px(4.0))
+                    .size(px(7.0))
+                    .rounded_full()
+                    .bg(pal.accent2),
+            );
+        }
+
+        // 0. Nút Mắt hiện/ẩn tin nhắn đã ẩn trong hội thoại (chỉ hiện khi hội thoại có tin ẩn)
+        let (hidden_in_chat, reveal_hidden) = {
+            let s = self.store.read(cx);
+            (
+                s.messages.iter().filter(|m| m.hidden).count(),
+                s.reveal_hidden_msgs,
+            )
+        };
+        if hidden_in_chat > 0 {
+            let st_eye = self.store.clone();
+            actions = actions.child(header_action_btn(
+                "chat-hdr-reveal-hidden",
+                if reveal_hidden {
+                    t(lang, "Che lại tin nhắn đã ẩn", "Hide hidden messages")
+                } else {
+                    t(lang, "Xem tin nhắn đã ẩn trong hội thoại", "Reveal hidden messages")
+                },
+                if reveal_hidden {
+                    IconKind::Eye
+                } else {
+                    IconKind::EyeOff
+                },
+                16.0,
+                reveal_hidden,
+                pal,
+                move |cx| {
+                    st_eye.update(cx, |s, cx| {
+                        s.reveal_hidden_msgs = !s.reveal_hidden_msgs;
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+
+        // 1. Tìm trong hội thoại (Ctrl+F)
+        let st_search = self.store.clone();
+        actions = actions.child(header_action_btn(
+            "chat-hdr-search",
+            t(lang, "Tìm kiếm tin nhắn (Ctrl+F)", "Search messages (Ctrl+F)"),
+            IconKind::Search,
+            16.0,
+            chat_search_open,
+            pal,
+            move |cx| {
+                st_search.update(cx, |s, cx| {
+                    s.chat_search_open = !s.chat_search_open;
+                    if !s.chat_search_open {
+                        s.chat_search_q.clear();
+                        s.chat_search_hits.clear();
+                        s.chat_search_idx = 0;
+                    }
+                    cx.notify();
+                });
+            },
+        ));
+
+        // 2. Gọi thoại & Gọi video (OA disabled; Group chỉ hiện Gọi video nhóm như `main`)
+        if is_oa || is_cloud {
+            actions = actions
+                .child(
+                    div()
+                        .id("chat-hdr-call-audio-dis")
+                        .size(px(34.0))
+                        .rounded(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.32)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(t(lang, "Không hỗ trợ gọi", "Calls unavailable"))
+                                .build(window, cx)
+                        })
+                        .child(icon(IconKind::Phone, 16.0, pal.muted)),
+                )
+                .child(
+                    div()
+                        .id("chat-hdr-call-video-dis")
+                        .size(px(34.0))
+                        .rounded(px(10.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.32)
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(t(lang, "Không hỗ trợ gọi video", "Video calls unavailable"))
+                                .build(window, cx)
+                        })
+                        .child(icon(IconKind::Video, 16.0, pal.muted)),
+                );
+        } else {
+            if !is_group {
+                let st_phone = self.store.clone();
+                actions = actions.child(header_action_btn(
+                    "chat-hdr-call-audio",
+                    t(lang, "Gọi thoại", "Voice call"),
+                    IconKind::Phone,
+                    16.0,
+                    false,
+                    pal,
+                    move |cx| {
+                        call_actions::start_call(st_phone.clone(), false, cx);
                     },
-                    onclick: {
-                        let pin_sender = first.sender.clone();
-                        let pin_title = title.clone();
-                        move |_| {
-                            let url_fb = pin_title
-                                .split_whitespace()
-                                .find(|w| w.starts_with("http://") || w.starts_with("https://"))
-                                .unwrap_or("")
-                                .to_string();
-                            let fb = crate::MsgPreviewModalState {
-                                title: t(lang, "Tin nhắn đã ghim", "Pinned message").to_string(),
-                                sender: pin_sender.clone(),
-                                body: pin_title.clone(),
-                                url: url_fb,
+                ));
+            }
+
+            let st_video = self.store.clone();
+            actions = actions.child(header_action_btn(
+                "chat-hdr-call-video",
+                if is_group {
+                    t(lang, "Gọi video nhóm", "Group video call")
+                } else {
+                    t(lang, "Gọi video", "Video call")
+                },
+                IconKind::Video,
+                16.0,
+                false,
+                pal,
+                move |cx| {
+                    call_actions::start_call(st_video.clone(), true, cx);
+                },
+            ));
+        }
+
+        // 3. Menu hội thoại (`•••` ngang chuẩn `main:src/ui/chat.rs:297`)
+        let st_menu = self.store.clone();
+        actions = actions.child(header_action_btn(
+            "chat-hdr-menu",
+            t(lang, "Tuỳ chọn hội thoại", "Conversation options"),
+            IconKind::MoreHoriz,
+            17.0,
+            chat_menu_open,
+            pal,
+            move |cx| {
+                st_menu.update(cx, |s, cx| {
+                    let next = !s.chat_menu;
+                    s.close_popovers();
+                    s.chat_menu = next;
+                    cx.notify();
+                });
+            },
+        ));
+
+        // 4. Bật/tắt Panel Thông tin
+        let st_info = self.store.clone();
+        actions = actions.child(header_action_btn(
+            "chat-hdr-info",
+            t(lang, "Thông tin hội thoại", "Conversation info"),
+            IconKind::Info,
+            16.0,
+            show_info,
+            pal,
+            move |cx| {
+                social_actions::toggle_info(st_info.clone(), cx);
+            },
+        ));
+
+        div()
+            .id("chat-header")
+            .h(px(58.0))
+            .w_full()
+            .flex_shrink_0()
+            .px(px(14.0))
+            .bg(pal.bg2)
+            .border_b_1()
+            .border_color(pal.line_soft)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(id_btn)
+            .child(actions)
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Thanh tìm kiếm trong hội thoại
+    // -----------------------------------------------------------------------
+
+    fn render_search_bar(&mut self, lang: Lang, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let (q, hits, idx) = {
+            let s = self.store.read(cx);
+            (
+                s.chat_search_q.clone(),
+                s.chat_search_hits.clone(),
+                s.chat_search_idx,
+            )
+        };
+        let total = hits.len();
+        let count_label = if q.trim().is_empty() {
+            String::new()
+        } else if total == 0 {
+            t(lang, "0 kết quả", "0 results").to_string()
+        } else {
+            format!("{} / {total}", idx.min(total - 1) + 1)
+        };
+
+        let st_prev = self.store.clone();
+        let st_next = self.store.clone();
+        let st_close = self.store.clone();
+        let show_list = self.search_list_open;
+
+        let mut bar = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(7.0))
+            .bg(pal.surface)
+            .border_b_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(icon(IconKind::Search, 14.5, pal.muted))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(Input::new(&self.chat_search_input).small().appearance(false)),
+            );
+
+        if !count_label.is_empty() {
+            bar = bar.child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if total == 0 { pal.danger } else { pal.muted })
+                    .whitespace_nowrap()
+                    .child(count_label),
+            );
+        }
+
+        bar = bar
+            .child(icon_btn(
+                "chat-srch-prev",
+                IconKind::ChevronUp,
+                14.5,
+                false,
+                pal,
+                move |_, cx| {
+                    if total > 0 {
+                        chat_actions::chat_search_step(st_prev.clone(), 1, cx);
+                    }
+                },
+            ))
+            .child(icon_btn(
+                "chat-srch-next",
+                IconKind::ChevronDown,
+                14.5,
+                false,
+                pal,
+                move |_, cx| {
+                    if total > 0 {
+                        chat_actions::chat_search_step(st_next.clone(), -1, cx);
+                    }
+                },
+            ));
+
+        if total > 1 {
+            bar = bar.child(
+                div()
+                    .id("chat-srch-list-toggle")
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .bg(if show_list {
+                        pal.accent_soft
+                    } else {
+                        pal.surface2
+                    })
+                    .border_1()
+                    .border_color(if show_list { pal.accent2 } else { pal.border })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if show_list { pal.accent_fg } else { pal.text2 })
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.search_list_open = !this.search_list_open;
+                        cx.notify();
+                    }))
+                    .child(t(lang, "Danh sách", "List")),
+            );
+        }
+
+        bar = bar.child(icon_btn(
+            "chat-srch-close",
+            IconKind::Close,
+            14.0,
+            false,
+            pal,
+            move |_, cx| {
+                st_close.update(cx, |s, cx| {
+                    s.chat_search_open = false;
+                    s.chat_search_q.clear();
+                    s.chat_search_hits.clear();
+                    s.chat_search_idx = 0;
+                    cx.notify();
+                });
+            },
+        ));
+
+        let mut wrap = div().w_full().flex().flex_col().child(bar);
+
+        if show_list && !hits.is_empty() {
+            let mut list_box = div()
+                .id("chat-search-hits-list")
+                .w_full()
+                .max_h(px(230.0))
+                .overflow_y_scroll()
+                .bg(pal.surface)
+                .border_b_1()
+                .border_color(pal.border_strong)
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+
+            for (hi, h) in hits.iter().take(8).enumerate() {
+                let mid = h.msg_id.clone();
+                let cid = h.cli_id.clone();
+                let ts = h.ts;
+                let who = if h.mine {
+                    t(lang, "Bạn", "You").to_string()
+                } else if h.sender.is_empty() {
+                    t(lang, "Người gửi", "Sender").to_string()
+                } else {
+                    h.sender.clone()
+                };
+                let when = fmt_rel_time(ts, lang);
+                let snippet: String = h.text.chars().take(96).collect();
+                let body_fb = h.text.clone();
+                let who_fb = who.clone();
+                let active_hit = hi == idx;
+
+                list_box = list_box.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!("srch-hit-{hi}-{ts}"))))
+                        .w_full()
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(if active_hit { pal.accent_soft } else { pal.surface2 })
+                        .border_1()
+                        .border_color(if active_hit { pal.accent2 } else { pal.border })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.search_list_open = false;
+                            this.store.update(cx, |s, cx| {
+                                s.chat_search_idx = hi;
+                                cx.notify();
+                            });
+                            let fb = MsgPreviewModalState {
+                                title: t(lang, "Tin nhắn", "Message").to_string(),
+                                sender: who_fb.clone(),
+                                body: body_fb.clone(),
+                                url: extract_first_url(&body_fb).unwrap_or_default(),
                                 ts,
+                                hint: t(
+                                    lang,
+                                    "Tin nhắn nằm ngoài trang lịch sử đã tải",
+                                    "Message is outside loaded history",
+                                )
+                                .to_string(),
+                                restore_item: None,
+                            };
+                            chat_actions::jump_to_with_preview(
+                                this.store.clone(),
+                                mid.clone(),
+                                cid.clone(),
+                                ts,
+                                Some(fb),
+                                cx,
+                            );
+                        }))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.accent_fg)
+                                        .child(who),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(pal.faint)
+                                        .child(when),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(pal.text2)
+                                .truncate()
+                                .child(snippet),
+                        ),
+                );
+            }
+            wrap = wrap.child(list_box);
+        }
+
+        wrap.into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Thanh tin nhắn đã ghim (`PinnedBar`)
+    // -----------------------------------------------------------------------
+
+    fn render_pinned_bar(
+        &mut self,
+        items: &[api::PinnedItem],
+        pinned_index: usize,
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> (AnyElement, Option<AnyElement>) {
+        let count = items.len();
+        let idx = pinned_index.min(count.saturating_sub(1));
+        let first = items.get(idx).cloned().unwrap_or_default();
+        let raw_title = if first.title.is_empty() {
+            if first.sender.is_empty() {
+                t(lang, "Tin nhắn đã ghim", "Pinned message").to_string()
+            } else {
+                first.sender.clone()
+            }
+        } else {
+            first.title.clone()
+        };
+        // Chuẩn hoá 1 dòng duy nhất (gộp xuống dòng '\n' như CSS `white-space: nowrap`) để không bao giờ vỡ chiều cao thanh ghim.
+        let one_line_title: String = raw_title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let kicker = if !first.sender.is_empty() {
+            format!("{} · {}", t(lang, "Tin ghim", "Pinned"), first.sender.trim())
+        } else {
+            t(lang, "Tin nhắn đã ghim", "Pinned message").to_string()
+        };
+
+        let st_jump = self.store.clone();
+        let st_ctx = self.store.clone();
+        let f_id = first.id.clone();
+        let f_mid = first.msg_id.clone();
+        let f_cid = first.cli_id.clone();
+        let f_ts = first.ts;
+        let f_sender = first.sender.clone();
+        let f_title = raw_title.clone();
+
+        let f_mid_ctx = f_mid.clone();
+        let f_cid_ctx = f_cid.clone();
+        let f_sender_ctx = f_sender.clone();
+        let f_title_ctx = f_title.clone();
+        let f_id_ctx = f_id.clone();
+
+        let main_btn = div()
+            .id("chat-pin-main")
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .px(px(2.0))
+            .py(px(1.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.hover_subtle))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let fb = MsgPreviewModalState {
+                    title: t(lang, "Tin nhắn đã ghim", "Pinned message").to_string(),
+                    sender: f_sender.clone(),
+                    body: f_title.clone(),
+                    url: extract_first_url(&f_title).unwrap_or_default(),
+                    ts: f_ts,
+                    hint: t(
+                        lang,
+                        "Tin ghim nằm trước mốc lịch sử đã đồng bộ trên máy",
+                        "Pinned message is older than locally synced history",
+                    )
+                    .to_string(),
+                    restore_item: None,
+                };
+                if !f_mid.is_empty() || !f_cid.is_empty() || f_ts > 0 {
+                    chat_actions::jump_to_with_preview(
+                        st_jump.clone(),
+                        f_mid.clone(),
+                        f_cid.clone(),
+                        f_ts,
+                        Some(fb),
+                        cx,
+                    );
+                } else {
+                    st_jump.update(cx, |s, cx| {
+                        s.msg_preview_modal = Some(fb);
+                        cx.notify();
+                    });
+                }
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                st_ctx.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.side_ctx = Some(SideCtxMenu {
+                        target: SideCtxTarget::Pinned {
+                            id: f_id_ctx.clone(),
+                            msg_id: f_mid_ctx.clone(),
+                            cli_id: f_cid_ctx.clone(),
+                            ts: f_ts,
+                            sender: f_sender_ctx.clone(),
+                            title: f_title_ctx.clone(),
+                        },
+                        x,
+                        y,
+                    });
+                    cx.notify();
+                });
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(IconKind::Pin, 13.0, pal.accent_fg)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent_fg)
+                            .child(kicker),
+                    )
+                    .child(
+                        div().w_full().flex().items_center().child(
+                            render_inline_preview_text(
+                                &self.store,
+                                &one_line_title,
+                                12.0,
+                                pal.text2,
+                                FontWeight::NORMAL,
+                                cx,
+                            ),
+                        ),
+                    ),
+            );
+
+        let mut right = div().flex().items_center().gap(px(3.0)).flex_shrink_0();
+        if count > 1 {
+            let st_p = self.store.clone();
+            let st_n = self.store.clone();
+            let is_exp = self.pinned_expanded;
+            let pill_bg = if is_exp {
+                hexa(0x0b7cff, if pal.is_dark { 0.26 } else { 0.18 })
+            } else {
+                pal.accent_soft
+            };
+            let pill_border = if is_exp {
+                hexa(0x3f9bff, 0.45)
+            } else {
+                hexa(0x0b7cff, 0.25)
+            };
+            right = right
+                .child(icon_btn(
+                    "chat-pin-prev",
+                    IconKind::ChevronLeft,
+                    14.0,
+                    false,
+                    pal,
+                    move |_, cx| {
+                        st_p.update(cx, |s, cx| {
+                            let cur = s.pinned_index.min(count.saturating_sub(1));
+                            s.pinned_index = if cur == 0 { count - 1 } else { cur - 1 };
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(
+                    div()
+                        .id("chat-pin-expand")
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(pill_border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .whitespace_nowrap()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hexa(0x0b7cff, 0.26)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.pinned_expanded = !this.pinned_expanded;
+                            cx.notify();
+                        }))
+                        .child(format!("+{count} {}", t(lang, "ghim", "pinned"))),
+                )
+                .child(icon_btn(
+                    "chat-pin-next",
+                    IconKind::ChevronRight,
+                    14.0,
+                    false,
+                    pal,
+                    move |_, cx| {
+                        st_n.update(cx, |s, cx| {
+                            let cur = s.pinned_index.min(count.saturating_sub(1));
+                            s.pinned_index = (cur + 1) % count;
+                            cx.notify();
+                        });
+                    },
+                ));
+        }
+
+        if !f_id.is_empty() {
+            let st_unpin = self.store.clone();
+            let topic_id = f_id;
+            right = right.child(icon_btn(
+                "chat-pin-unpin",
+                IconKind::Trash,
+                13.0,
+                false,
+                pal,
+                move |_, cx| {
+                    chat_actions::unpin_msg_now(st_unpin.clone(), topic_id.clone(), cx);
+                },
+            ));
+        }
+
+        let st_hide = self.store.clone();
+        right = right.child(icon_btn(
+            "chat-pin-hide",
+            IconKind::Close,
+            13.0,
+            false,
+            pal,
+            move |_, cx| {
+                st_hide.update(cx, |s, cx| {
+                    s.pinned_hidden = true;
+                    cx.notify();
+                });
+            },
+        ));
+
+        let bar = div()
+            .id("pinned-bar")
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(14.0))
+            .pr(px(12.0))
+            .py(px(6.0))
+            .bg(pal.pinned_bg)
+            .border_b_1()
+            .border_color(pal.line_soft)
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(main_btn)
+            .child(right)
+            .into_any_element();
+
+        // Dropdown nổi (`.pinned-drop` trong `main:assets/app.css:782`) đặt trên `stream_stage` để KHÔNG đẩy tin nhắn xuống.
+        let dropdown = if self.pinned_expanded && count > 1 {
+            let drop_bg = if pal.is_dark { hex(0x0d131f) } else { pal.surface };
+            let drop_border = if pal.is_dark {
+                hexa(0x94b2e0, 0.22)
+            } else {
+                pal.border_strong
+            };
+            let mut drop = div()
+                .id("pinned-expanded-list")
+                .absolute()
+                .top(px(4.0))
+                .left(px(12.0))
+                .right(px(12.0))
+                .occlude()
+                .max_h(px(260.0))
+                .overflow_y_scroll()
+                .bg(drop_bg)
+                .border_1()
+                .border_color(drop_border)
+                .rounded(px(12.0))
+                .shadow_lg()
+                .p(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+            for (i, p) in items.iter().enumerate() {
+                let mid = p.msg_id.clone();
+                let cid = p.cli_id.clone();
+                let pts = p.ts;
+                let psender = p.sender.clone();
+                let ptitle = if p.title.is_empty() {
+                    t(lang, "Tin nhắn đã ghim", "Pinned message").to_string()
+                } else {
+                    p.title.clone()
+                };
+                let ptitle_one_line: String =
+                    ptitle.split_whitespace().collect::<Vec<_>>().join(" ");
+                let active_row = i == idx;
+                let sub_line = if !p.sender.is_empty() {
+                    format!("{} · {}", p.sender, fmt_time(pts))
+                } else {
+                    fmt_time(pts)
+                };
+
+                drop = drop.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!("pin-drop-{i}"))))
+                        .w_full()
+                        .overflow_hidden()
+                        .px(px(9.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .bg(if active_row {
+                            pal.accent_soft
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(if active_row {
+                                pal.accent_soft
+                            } else {
+                                pal.hover_subtle
+                            })
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.pinned_expanded = false;
+                            this.store.update(cx, |s, cx| {
+                                s.pinned_index = i;
+                                cx.notify();
+                            });
+                            let fb = MsgPreviewModalState {
+                                title: t(lang, "Tin nhắn đã ghim", "Pinned message").to_string(),
+                                sender: psender.clone(),
+                                body: ptitle.clone(),
+                                url: extract_first_url(&ptitle).unwrap_or_default(),
+                                ts: pts,
                                 hint: t(
                                     lang,
                                     "Tin ghim nằm trước mốc lịch sử đã đồng bộ trên máy",
@@ -1011,1593 +1821,571 @@ fn PinnedBar(ui: Ui, items: Vec<api::PinnedItem>) -> Element {
                                 .to_string(),
                                 restore_item: None,
                             };
-                            if !msg_id.is_empty() || !cli_id.is_empty() || ts > 0 {
-                                crate::jump_to_with_preview(
-                                    ui,
-                                    msg_id.clone(),
-                                    cli_id.clone(),
-                                    ts,
-                                    Some(fb),
-                                );
-                            } else {
-                                let mut ui = ui;
-                                ui.msg_preview_modal.set(Some(fb));
-                            }
-                        }
-                    },
-                    span { class: "pin-ico", Icon { name: "pin".to_string(), size: 13 } }
-                    div { class: "pin-copy",
-                        span { class: "pin-kicker",
-                            if !first.sender.is_empty() {
-                                "{t(lang, \"Tin ghim\", \"Pinned\")} · {first.sender}"
-                            } else {
-                                "{t(lang, \"Tin nhắn đã ghim\", \"Pinned message\")}"
-                            }
-                        }
-                        span { class: "pin-title", "{title}" }
-                    }
-                }
-                if count > 1 {
-                    div { class: "pinned-nav",
-                        button {
-                            class: "icon-btn",
-                            title: t(lang, "Ghim trước", "Previous pin"),
-                            onclick: move |_| {
-                                let mut ui = ui;
-                                let cur = (*ui.pinned_index.read()).min(count.saturating_sub(1));
-                                ui.pinned_index.set(if cur == 0 { count - 1 } else { cur - 1 });
-                            },
-                            Icon { name: "chevron-left".to_string(), size: 14 }
-                        }
-                        button {
-                            class: if is_open { "pin-more-pill on" } else { "pin-more-pill" },
-                            title: t(lang, "Xem tất cả tin ghim", "View all pinned messages"),
-                            onclick: move |_| expanded.set(!is_open),
-                            "+{count} {t(lang, \"ghim\", \"pinned\")}"
-                        }
-                        button {
-                            class: "icon-btn",
-                            title: t(lang, "Ghim sau", "Next pin"),
-                            onclick: move |_| {
-                                let mut ui = ui;
-                                let cur = (*ui.pinned_index.read()).min(count.saturating_sub(1));
-                                ui.pinned_index.set((cur + 1) % count);
-                            },
-                            Icon { name: "chevron-right".to_string(), size: 14 }
-                        }
-                    }
-                }
-                if !first.id.is_empty() {
-                    button {
-                        class: "icon-btn",
-                        title: t(lang, "Bỏ ghim tin nhắn này", "Unpin this message"),
-                        onclick: {
-                            let topic_id = first.id.clone();
-                            move |_| crate::unpin_msg_now(ui, topic_id.clone())
-                        },
-                        Icon { name: "trash".to_string(), size: 13 }
-                    }
-                }
-                button {
-                    class: "icon-btn",
-                    title: t(lang, "Ẩn thanh ghim", "Hide pinned bar"),
-                    onclick: move |_| {
-                        let mut ui = ui;
-                        ui.pinned_hidden.set(true);
-                    },
-                    Icon { name: "close".to_string(), size: 14 }
-                }
+                            chat_actions::jump_to_with_preview(
+                                this.store.clone(),
+                                mid.clone(),
+                                cid.clone(),
+                                pts,
+                                Some(fb),
+                                cx,
+                            );
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .child(icon(IconKind::Pin, 12.5, pal.accent_fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .child(
+                                    div().w_full().flex().items_center().child(
+                                        render_inline_preview_text(
+                                            &self.store,
+                                            &ptitle_one_line,
+                                            12.5,
+                                            pal.text,
+                                            FontWeight::MEDIUM,
+                                            cx,
+                                        ),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.muted)
+                                        .child(sub_line),
+                                ),
+                        ),
+                );
             }
-            if is_open && count > 1 {
-                div { class: "pinned-drop",
-                    for (i, p) in items.iter().enumerate() {
-                        button {
-                            key: "pd-{i}",
-                            class: if i == idx { "pinned-drop-row on" } else { "pinned-drop-row" },
-                            oncontextmenu: {
-                                let pid = p.id.clone();
-                                let pmid = p.msg_id.clone();
-                                let pcid = p.cli_id.clone();
-                                let pts = p.ts;
-                                let psender = p.sender.clone();
-                                let ptitle = p.title.clone();
-                                move |ev| {
-                                    ev.prevent_default();
-                                    ev.stop_propagation();
-                                    let c = ev.client_coordinates();
-                                    let mut ui = ui;
-                                    ui.msg_menu.set(None);
-                                    ui.thread_menu.set(None);
-                                    ui.side_ctx.set(Some(crate::SideCtxMenu {
-                                        target: crate::SideCtxTarget::Pinned {
-                                            id: pid.clone(),
-                                            msg_id: pmid.clone(),
-                                            cli_id: pcid.clone(),
-                                            ts: pts,
-                                            sender: psender.clone(),
-                                            title: ptitle.clone(),
-                                        },
-                                        x: c.x,
-                                        y: c.y,
-                                    }));
-                                }
-                            },
-                            onclick: {
-                                let mid = p.msg_id.clone();
-                                let cid = p.cli_id.clone();
-                                let pts = p.ts;
-                                let psender = p.sender.clone();
-                                let ptitle = p.title.clone();
-                                move |_| {
-                                    let mut ui = ui;
-                                    ui.pinned_index.set(i);
-                                    expanded.set(false);
-                                    let url_fb = ptitle
-                                        .split_whitespace()
-                                        .find(|w| w.starts_with("http://") || w.starts_with("https://"))
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let fb = crate::MsgPreviewModalState {
-                                        title: t(lang, "Tin nhắn đã ghim", "Pinned message").to_string(),
-                                        sender: psender.clone(),
-                                        body: ptitle.clone(),
-                                        url: url_fb,
-                                        ts: pts,
-                                        hint: t(
-                                            lang,
-                                            "Tin ghim nằm trước mốc lịch sử đã đồng bộ trên máy",
-                                            "Pinned message is older than locally synced history",
-                                        )
-                                        .to_string(),
-                                        restore_item: None,
-                                    };
-                                    crate::jump_to_with_preview(ui, mid.clone(), cid.clone(), pts, Some(fb));
-                                }
-                            },
-                            span { class: "pin-ico", Icon { name: "pin".to_string(), size: 12 } }
-                            div { class: "pinned-drop-meta",
-                                div { class: "pinned-drop-title",
-                                    if p.title.is_empty() {
-                                        "{t(lang, \"Tin nhắn đã ghim\", \"Pinned message\")}"
-                                    } else {
-                                        "{p.title}"
-                                    }
-                                }
-                                div { class: "muted tiny",
-                                    if !p.sender.is_empty() { "{p.sender} · " }
-                                    "{clock(p.ts)}"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+            Some(drop.into_any_element())
+        } else {
+            None
+        };
 
-// ---------------------------------------------------------------------------
-// Hàng tin (đã gom nhóm bởi rows::build_rows)
-// ---------------------------------------------------------------------------
+        (bar, dropdown)
+    }
 
-/// Nút cuộn về tin mới nhất (tách riêng khỏi `ChatPane` để tránh re-render cả danh sách tin khi cuộn).
-#[component]
-fn ToBottomButton(ui: Ui, has_messages: bool) -> Element {
-    let lang = ui.lang();
-    let at_bottom = *ui.at_bottom.read();
-    let unread_below = *ui.unread_below.read();
-    if !has_messages || at_bottom {
-        return rsx! {};
-    }
-    let hint = t(lang, TIME_HINT, "Jump to latest messages");
-    rsx! {
-        button {
-            class: "to-bottom",
-            title: hint,
-            aria_label: hint,
-            onclick: move |_| {
-                let mut ui = ui;
-                crate::trim_messages_window_at_bottom(ui);
-                ui.at_bottom.set(true);
-                ui.unread_below.set(0);
-                let next = *ui.scroll_seq.read() + 1;
-                ui.scroll_seq.set(next);
-            },
-            if unread_below > 0 {
-                span { class: "to-bottom-badge",
-                    if unread_below > 99 { "99+" } else { "{unread_below}" }
-                }
-            }
-            Icon { name: "down".to_string(), size: 17 }
-        }
-    }
-}
+    // -----------------------------------------------------------------------
+    // Thanh Chọn nhiều tin nhắn (Multi-select Bottom Bar)
+    // -----------------------------------------------------------------------
 
-/// Hiệu ứng hạt tim / cảm xúc bay lên 120Hz GPU (tách riêng khỏi `MessageRow` để
-/// khi bắn tim chỉ re-render đúng lớp hiệu ứng, không diff lại nội dung bong bóng).
-#[component]
-fn HeartBurstLayer(ui: Ui, msg_id: String, cli_id: String) -> Element {
-    let bursts: Vec<(u64, String)> = ui
-        .heart_bursts
-        .read()
-        .iter()
-        .filter(|(_, k, _)| (!msg_id.is_empty() && k == &msg_id) || (!cli_id.is_empty() && k == &cli_id))
-        .map(|(s, _, ic)| (*s, ic.clone()))
-        .collect();
-    if bursts.is_empty() {
-        return rsx! {};
-    }
-    rsx! {
-        div { class: "react-burst-layer", aria_hidden: "true",
-            for (bseq, bicon) in bursts {
-                for (pi, &(bx, by, rot, delay)) in [
-                    (-22, -62, -16, 0),
-                    (0, -78, 4, 45),
-                    (24, -64, 18, 90),
-                    (-12, -48, -10, 130),
-                    (14, -54, 12, 170),
-                ]
+    fn render_multi_select_bar(&self, lang: Lang, pal: Palette, cx: &App) -> AnyElement {
+        let (count, can_recall) = {
+            let s = self.store.read(cx);
+            let cnt = s.selected_msgs.len();
+            let recall = s
+                .selected_msgs
                 .iter()
-                .enumerate() {
-                    span {
-                        key: "rb-{bseq}-{pi}",
-                        class: "react-burst-p",
-                        style: "--bx:{bx}px;--by:{by}px;--rot:{rot}deg;--bd:{delay}ms",
-                        ReactGlyph { code: bicon.clone(), size: 18 }
-                    }
-                }
-            }
-        }
-    }
-}
+                .any(|i| s.messages.get(*i).map(|m| m.mine).unwrap_or(false));
+            (cnt, recall)
+        };
 
-/// Tra index hiện tại của 1 tin nhắn trong `ui.messages` bằng `.peek()` (0 subscribe,
-/// chỉ chạy khi user click/mở menu — tránh truyền `idx` bị dịch chuyển làm re-render toàn bộ
-/// `MessageRow` cũ mỗi khi `load_older` nối thêm tin phía trên).
-fn resolve_msg_idx(ui: Ui, id: &str, cli_id: &str, ts: i64) -> Option<usize> {
-    let msgs = ui.messages.peek();
-    if !id.is_empty() {
-        if let Some(p) = msgs.iter().position(|x| x.id == id) {
-            return Some(p);
-        }
-    }
-    if !cli_id.is_empty() {
-        if let Some(p) = msgs.iter().position(|x| x.cli_id == cli_id) {
-            return Some(p);
-        }
-    }
-    msgs.iter().position(|x| x.ts == ts)
-}
-
-#[component]
-fn MessageRow(
-    ui: Ui,
-    row_key: String,
-    m: api::Message,
-    sticker_items: Vec<(i64, i64)>,
-    photo_run: Vec<api::Message>,
-    mine: bool,
-    system: bool,
-    show_avatar: bool,
-    show_sender: bool,
-    first_of_group: bool,
-    last_of_group: bool,
-    is_group: bool,
-    thread_avatar: String,
-    thread_name: String,
-    quick_code: String,
-    #[props(default = None)]
-    quick_icon_url: Option<String>,
-    #[props(default = false)]
-    flash: bool,
-) -> Element {
-    let lang = ui.lang();
-    let m_id = m.id.clone();
-    let m_cli = m.cli_id.clone();
-    let m_ts = m.ts;
-    let is_sticker = m.sticker.is_some()
-        || m.attachment
-            .as_ref()
-            .and_then(crate::ui::bubbles::sticker_url_hint)
-            .is_some();
-
-    let mut cls = String::from("msg");
-    if mine {
-        cls.push_str(" mine");
-    }
-    if is_sticker {
-        cls.push_str(" stk");
-    }
-    if m.pending {
-        cls.push_str(" pending");
-    }
-    if m.failed {
-        cls.push_str(" failed");
-    }
-    if m.hidden {
-        cls.push_str(" hidden-revealed");
-    }
-    if !first_of_group {
-        cls.push_str(" cont");
-    }
-    match (first_of_group, last_of_group) {
-        (true, true) => cls.push_str(" grp-single"),
-        (true, false) => cls.push_str(" grp-first"),
-        (false, false) => cls.push_str(" grp-mid"),
-        (false, true) => cls.push_str(" grp-last"),
-    }
-
-    let quote = if is_sticker { None } else { quote_of(&m) };
-    let time = clock(m.ts);
-    let sender_label = if !m.sender.is_empty() { m.sender.clone() } else { thread_name.clone() };
-    let is_rich = m.rich.as_ref().map(|r| r.renderable()).unwrap_or(false);
-    let is_poll = !is_sticker && poll_of(&m).is_some();
-    let is_zstyle_card = !is_sticker
-        && !is_poll
-        && m.rtf
-            .as_ref()
-            .is_some_and(|d| d.is_renderable() && d.card_bg.is_some());
-    let has_media = !is_sticker
-        && !is_rich
-        && !is_poll
-        && !is_zstyle_card
-        && m.attachment
-            .as_ref()
-            .map(|a| matches!(a.kind.as_str(), "image" | "gif" | "video"))
-            .unwrap_or(false);
-    let has_media_caption = if photo_run.len() > 1 {
-        photo_run.iter().any(|p| !api::photo_caption_of(p).is_empty())
-    } else {
-        !api::photo_caption_of(&m).is_empty()
-    };
-    let is_media_only = has_media && quote.is_none() && !has_media_caption;
-    let card_footer_label: Option<&'static str> = if is_sticker || has_media {
-        None
-    } else if is_poll {
-        Some(t(lang, "Bình chọn nhóm", "Group poll"))
-    } else if is_zstyle_card {
-        Some("ZStyle")
-    } else if is_rich {
-        let is_reminder_card = m.rich.as_ref().is_some_and(|r| {
-            r.blocks.iter().any(|b| match b {
-                zalo_app::rich::RichBlock::Button { action, .. } => {
-                    action.contains("calendar") || action.contains("reminder")
-                }
-                _ => false,
-            })
-        }) || m.text.to_lowercase().contains("nhắc hẹn");
-        if is_reminder_card {
-            Some(t(lang, "Nhắc hẹn", "Reminder"))
-        } else {
-            Some(t(lang, "Thông báo OA", "OA Notification"))
-        }
-    } else {
-        match m.attachment.as_ref().map(|a| a.kind.as_str()) {
-            Some("link") => Some(t(lang, "Liên kết", "Link")),
-            Some("call") => Some(t(lang, "Cuộc gọi", "Call")),
-            Some("file") => Some(t(lang, "Tệp đính kèm", "Attachment")),
-            Some("location") => Some(t(lang, "Vị trí", "Location")),
-            Some("contact") => Some(t(lang, "Danh thiếp", "Contact")),
-            Some("bank") => Some(t(lang, "Chuyển khoản", "Bank transfer")),
-            _ => None,
-        }
-    };
-    let is_recalled = m.kind == "chat.undo";
-    let is_card_bubble = !is_recalled && card_footer_label.is_some();
-    let mut bcls = if is_recalled {
-        String::from("bubble recalled")
-    } else if is_sticker {
-        String::from("bubble bare")
-    } else if is_media_only {
-        String::from("bubble media-only")
-    } else if has_media {
-        String::from("bubble has-media")
-    } else if is_card_bubble {
-        String::from("bubble card-bubble")
-    } else {
-        String::from("bubble")
-    };
-    if flash {
-        bcls.push_str(" flash");
-    }
-    let reaction_total: usize = m.reactions.iter().map(|r| r.count).sum();
-    let reaction_top: Vec<String> = m.reactions.iter().take(3).map(|r| r.icon.clone()).collect();
-
-    let open_ctx = {
-        let mut ui = ui;
-        let id = m_id.clone();
-        let cli = m_cli.clone();
-        move |e: MouseEvent| {
-            e.prevent_default();
-            e.stop_propagation();
-            let Some(body_idx) = resolve_msg_idx(ui, &id, &cli, m_ts) else {
-                return;
-            };
-            let p = e.client_coordinates();
-            ui.msg_menu.set(Some((body_idx, p.x, p.y)));
-            ui.menu_more.set(false);
-            ui.react_for.set(None);
-        }
-    };
-    let open_dots = {
-        let mut ui = ui;
-        let id = m_id.clone();
-        let cli = m_cli.clone();
-        move |e: MouseEvent| {
-            e.stop_propagation();
-            let Some(body_idx) = resolve_msg_idx(ui, &id, &cli, m_ts) else {
-                return;
-            };
-            let p = e.client_coordinates();
-            // Bấm lần nữa khi menu đã mở của CHÍNH tin này → đóng (như Zalo).
-            let already = matches!(*ui.msg_menu.read(), Some((i, _, _)) if i == body_idx);
-            if already {
-                ui.msg_menu.set(None);
-                ui.menu_more.set(false);
+        let sel_btn = |id: &'static str,
+                       kind: IconKind,
+                       label: &'static str,
+                       danger: bool,
+                       enabled: bool,
+                       on_click: Box<dyn Fn(&mut App)>| {
+            let fg = if !enabled {
+                pal.faint
+            } else if danger {
+                pal.danger
             } else {
-                // Mở ngay dưới nút ⋯ (pill hover), kẹp viewport trong menu.rs.
-                ui.msg_menu.set(Some((body_idx, p.x - 4.0, p.y + 22.0)));
-                ui.menu_more.set(false);
-                ui.react_for.set(None);
-            }
-        }
-    };
-    let open_react = {
-        let mut ui = ui;
-        let id = m_id.clone();
-        let cli = m_cli.clone();
-        move |e: MouseEvent| {
-            e.prevent_default();
-            e.stop_propagation();
-            let Some(body_idx) = resolve_msg_idx(ui, &id, &cli, m_ts) else {
-                return;
+                pal.text
             };
-            let p = e.client_coordinates();
-            let next = if *ui.react_for.read() == Some(body_idx) {
-                None
+            let bg = if danger && enabled {
+                hexa(0xf05d67, if pal.is_dark { 0.14 } else { 0.10 })
             } else {
-                ui.react_at.set((p.x, p.y));
-                ui.react_more_open.set(false);
-                Some(body_idx)
+                pal.surface2
             };
-            ui.react_for.set(next);
-            ui.msg_menu.set(None);
-        }
-    };
-
-    let is_greeting = m
-        .rich
-        .as_ref()
-        .is_some_and(|r| r.greeting.is_some());
-    if is_greeting {
-        if let Some(rich) = m.rich.clone() {
-            return rsx! {
-                div { class: "msg ecard-row", id: "msg-{row_key}", "data-ts": "{m_ts}", oncontextmenu: open_ctx,
-                    RichCard { ui, rich }
-                }
-            };
-        }
-    }
-
-    if system {
-        return rsx! {
-            div { class: "{cls} sys", id: "msg-{row_key}", "data-ts": "{m_ts}", oncontextmenu: open_ctx,
-                SystemNote { ui, m: m.clone() }
-            }
-        };
-    }
-
-    let is_poll = crate::ui::bubbles::poll_of(&m).is_some();
-    let in_select_mode = *ui.select_mode.read();
-    let is_selected = in_select_mode
-        && resolve_msg_idx(ui, &m_id, &m_cli, m_ts)
-            .is_some_and(|bi| ui.selected_msgs.read().contains(&bi));
-    let mut cls = if is_poll {
-        format!("{cls} poll-row")
-    } else {
-        cls
-    };
-    if in_select_mode {
-        cls.push_str(" select-mode");
-    }
-    if is_selected {
-        cls.push_str(" selected");
-    }
-    rsx! {
-        div { class: "{cls}", id: "msg-{row_key}", "data-ts": "{m_ts}",
-            // Chuột phải mở menu ở MỌI bề mặt hàng tin; KHÔNG gắn onmouseenter/onmouseleave
-            // IPC lên 150 dòng (dùng thuần CSS `:hover` để cuộn đạt tốc độ GPU tối đa!).
-            oncontextmenu: open_ctx.clone(),
-            onclick: {
-                let id = m_id.clone();
-                let cli = m_cli.clone();
-                move |e| {
-                    if *ui.select_mode.read() {
-                        e.stop_propagation();
-                        if let Some(bi) = resolve_msg_idx(ui, &id, &cli, m_ts) {
-                            crate::toggle_select_msg(ui, bi);
-                        }
-                    }
-                }
-            },
-            if in_select_mode {
-                span {
-                    class: if is_selected { "select-check on" } else { "select-check" },
-                    aria_hidden: "true",
-                    if is_selected {
-                        Icon { name: "check".to_string(), size: 11 }
-                    }
-                }
-            }
-            if !mine {
-                if show_avatar {
-                    SenderAvatar {
-                        ui,
-                        m: m.clone(),
-                        thread_avatar: thread_avatar.clone(),
-                        thread_name: thread_name.clone(),
-                        is_group,
-                    }
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(6.5))
+                .rounded(px(8.0))
+                .bg(bg)
+                .border_1()
+                .border_color(if danger && enabled {
+                    hexa(0xf05d67, 0.35)
                 } else {
-                    span { class: "av-spacer", aria_hidden: "true" }
-                }
-            }
-            div { class: "msg-col",
-                if !mine && show_sender {
-                    div { class: "msg-sender", "{sender_label}" }
-                }
-                div {
-                    class: "{bcls}",
-                    role: "group",
-                    aria_label: t(lang, "Tin nhắn", "Message"),
-                    oncontextmenu: open_ctx.clone(),
-                    onclick: {
-                        let id = m_id.clone();
-                        let cli = m_cli.clone();
-                        move |e| {
-                            if *ui.select_mode.read() {
-                                e.stop_propagation();
-                                if let Some(bi) = resolve_msg_idx(ui, &id, &cli, m_ts) {
-                                    crate::toggle_select_msg(ui, bi);
-                                }
-                                return;
-                            }
-                            let mut ui = ui;
-                            if ui.msg_menu.read().is_some() {
-                                ui.msg_menu.set(None);
-                                ui.menu_more.set(false);
-                                e.stop_propagation();
-                            }
-                        }
-                    },
-
-                    // Toolbar hiện bằng thuần CSS `.msg:hover` (0 IPC, 0 VDOM diff lúc cuộn).
-                    if !is_recalled && !in_select_mode {
-                    div { class: "hov",
-                        button {
-                            class: "hov-btn",
-                            title: t(lang, "Trả lời", "Reply"),
-                            aria_label: t(lang, "Trả lời", "Reply"),
-                            r#type: "button",
-                            onclick: {
-                                let id = m_id.clone();
-                                let cli = m_cli.clone();
-                                move |e| {
-                                    e.stop_propagation();
-                                    if let Some(bi) = resolve_msg_idx(ui, &id, &cli, m_ts) {
-                                        crate::reply_to_msg(ui, bi);
-                                    }
-                                }
-                            },
-                            svg { width: "15", height: "15", r#use { href: "#ch-reply" } }
-                        }
-                        button {
-                            class: "hov-btn",
-                            title: t(lang, "Chuyển tiếp", "Forward"),
-                            aria_label: t(lang, "Chuyển tiếp", "Forward"),
-                            r#type: "button",
-                            onclick: {
-                                let id = m_id.clone();
-                                let cli = m_cli.clone();
-                                move |e| {
-                                    e.stop_propagation();
-                                    let mut ui = ui;
-                                    if let Some(bi) = resolve_msg_idx(ui, &id, &cli, m_ts) {
-                                        ui.forward_for.set(Some(bi));
-                                    }
-                                }
-                            },
-                            svg { width: "15", height: "15", r#use { href: "#ch-fwd" } }
-                        }
-                        button {
-                            class: "hov-btn",
-                            title: t(lang, "Chọn cảm xúc mặc định để thả nhanh", "Choose default quick reaction"),
-                            aria_label: t(lang, "Chọn cảm xúc", "Choose reaction"),
-                            r#type: "button",
-                            onclick: open_react.clone(),
-                            svg { width: "15", height: "15", r#use { href: "#ch-smile" } }
-                        }
-                        button {
-                            class: "hov-btn",
-                            title: t(lang, "Tuỳ chọn tin nhắn (chuột phải cũng mở)", "Message options (right-click also opens)"),
-                            aria_label: t(lang, "Tuỳ chọn tin nhắn", "Message options"),
-                            aria_haspopup: "menu",
-                            r#type: "button",
-                            onclick: open_dots,
-                            svg { width: "15", height: "15", r#use { href: "#ch-more" } }
-                        }
-                    }
-                    }
-
-                    if is_card_bubble {
-                        div { class: "card-shell",
-                            if m.hidden {
-                                div { class: "hidden-msg-bar",
-                                    span { class: "hidden-msg-tag",
-                                        Icon { name: "eye".to_string(), size: 11 }
-                                        "{t(lang, \"Tin nhắn đã ẩn\", \"Hidden message\")}"
-                                    }
-                                    button {
-                                        class: "hidden-msg-unhide",
-                                        r#type: "button",
-                                        onclick: {
-                                            let id = m_id.clone();
-                                            let cli = m_cli.clone();
-                                            move |e| {
-                                                e.stop_propagation();
-                                                if let Some(bi) = resolve_msg_idx(ui, &id, &cli, m_ts) {
-                                                    crate::toggle_msg_hidden_now(ui, bi, false);
-                                                }
-                                            }
-                                        },
-                                        "{t(lang, \"Hiện lại\", \"Unhide\")}"
-                                    }
-                                }
-                            }
-                            div { class: "card-top",
-                                if let Some(q) = quote {
-                                    QuoteBubble { ui, quote: q }
-                                }
-                                {bubble_body(ui, &m, &sticker_items, &photo_run, is_group)}
-                            }
-                            div { class: "bmeta card-foot",
-                                span { class: "card-foot-label",
-                                    "{card_footer_label.unwrap_or_default()}"
-                                }
-                                span { class: "card-foot-meta",
-                                    if m.starred {
-                                        span {
-                                            class: "meta-star",
-                                            title: t(lang, "Đã đánh dấu", "Starred"),
-                                            aria_label: t(lang, "Đã đánh dấu", "Starred"),
-                                            Icon { name: "star".to_string(), size: 10 }
-                                        }
-                                    }
-                                    span { class: "btime", "{time}" }
-                                    if mine {
-                                        Tick { m: m.clone(), lang }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        if m.hidden {
-                            div { class: "hidden-msg-bar",
-                                span { class: "hidden-msg-tag",
-                                    Icon { name: "eye".to_string(), size: 11 }
-                                    "{t(lang, \"Tin nhắn đã ẩn\", \"Hidden message\")}"
-                                }
-                                button {
-                                    class: "hidden-msg-unhide",
-                                    r#type: "button",
-                                    onclick: {
-                                        let id = m_id.clone();
-                                        let cli = m_cli.clone();
-                                        move |e| {
-                                            e.stop_propagation();
-                                            if let Some(bi) = resolve_msg_idx(ui, &id, &cli, m_ts) {
-                                                crate::toggle_msg_hidden_now(ui, bi, false);
-                                            }
-                                        }
-                                    },
-                                    "{t(lang, \"Hiện lại\", \"Unhide\")}"
-                                }
-                            }
-                        }
-
-                        if let Some(q) = quote {
-                            QuoteBubble { ui, quote: q }
-                        }
-
-                        {bubble_body(ui, &m, &sticker_items, &photo_run, is_group)}
-
-                        div { class: "bmeta",
-                            if m.starred {
-                                span {
-                                    class: "meta-star",
-                                    title: t(lang, "Đã đánh dấu", "Starred"),
-                                    aria_label: t(lang, "Đã đánh dấu", "Starred"),
-                                    Icon { name: "star".to_string(), size: 10 }
-                                }
-                            }
-                            span { class: "btime", "{time}" }
-                            if mine {
-                                Tick { m: m.clone(), lang }
-                            }
-                        }
-                    }
-
-                    // Nút thả tim/cảm xúc nhanh góc dưới bong bóng (hiện bằng thuần CSS :hover):
-                    // - Click trái: thả/spam ngay +1 cảm xúc mặc định (KHÔNG bật popup khi rê chuột!)
-                    // - Chuột phải: mở bảng chọn cảm xúc khác để đặt mặc định spam hoặc gỡ.
-                    if !is_recalled {
-                    button {
-                        class: "quick-zone",
-                        r#type: "button",
-                        title: t(lang, "Click để thả nhanh (+1) · Chuột phải chọn cảm xúc mặc định khác", "Click to quick react (+1) · Right-click to choose default reaction"),
-                        aria_label: t(lang, "Thả cảm xúc nhanh", "Quick reaction"),
-                        onclick: {
-                            let id = m_id.clone();
-                            let cli = m_cli.clone();
-                            move |e| {
-                                e.stop_propagation();
-                                let mut ui = ui;
-                                ui.react_for.set(None);
-                                if let Some(bi) = resolve_msg_idx(ui, &id, &cli, m_ts) {
-                                    crate::spam_quick_reaction(ui, bi);
-                                }
-                            }
-                        },
-                        oncontextmenu: open_react.clone(),
-                        if let Some(qurl) = quick_icon_url.as_deref() {
-                            span {
-                                key: "qic-{quick_code}",
-                                class: "quick-ic",
-                                style: "background-image:url(\"{qurl}\")",
-                                aria_hidden: "true",
-                            }
-                        } else {
-                            ReactGlyph { code: quick_code.clone(), size: 16 }
-                        }
-                    }
-                    }
-
-                    HeartBurstLayer {
-                        ui,
-                        msg_id: m.id.clone(),
-                        cli_id: m.cli_id.clone(),
-                    }
-                }
-
-                if !m.reactions.is_empty() {
-                    div { class: "reactions",
-                        button {
-                            class: "reaction-pill",
-                            r#type: "button",
-                            title: if lang.is_en() {
-                                if reaction_total == 1 {
-                                    "1 reaction · click to view".to_string()
-                                } else {
-                                    format!("{reaction_total} reactions · click to view")
-                                }
-                            } else {
-                                format!("{reaction_total} lượt cảm xúc · bấm để xem")
-                            },
-                            onclick: {
-                                let id = m_id.clone();
-                                let cli = m_cli.clone();
-                                move |e| {
-                                    e.stop_propagation();
-                                    let mut ui = ui;
-                                    if let Some(bi) = resolve_msg_idx(ui, &id, &cli, m_ts) {
-                                        ui.react_detail.set(Some(bi));
-                                    }
-                                }
-                            },
-                            span { class: "pill-icons",
-                                for code in reaction_top {
-                                    span { class: "pill-ic", key: "{code}", ReactGlyph { code, size: 15 } }
-                                }
-                            }
-                            span { class: "reaction-count", "{reaction_total}" }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn reminder_of(m: &api::Message, lang: Lang) -> Option<crate::ReminderDetailState> {
-    let raw = m.raw.trim();
-    let v = serde_json::from_str::<serde_json::Value>(raw).ok();
-    let title_raw = v
-        .as_ref()
-        .and_then(|o| o.get("title").and_then(|x| x.as_str()))
-        .unwrap_or("");
-    let desc_raw = v
-        .as_ref()
-        .and_then(|o| o.get("description").and_then(|x| x.as_str()))
-        .unwrap_or("");
-    let href_raw = v
-        .as_ref()
-        .and_then(|o| o.get("href").and_then(|x| x.as_str()))
-        .unwrap_or("");
-    let is_rem_ecard = m.kind == "chat.ecard"
-        && (href_raw.contains("reminder")
-            || title_raw.contains('⏰')
-            || title_raw.to_lowercase().contains("nhắc hẹn")
-            || m.text.to_lowercase().contains("nhắc hẹn"));
-    let is_rem_webcontent = m.kind == "chat.webcontent"
-        && (raw.contains("templateId=11366") || raw.contains("templateId=10709"));
-    if !is_rem_ecard && !is_rem_webcontent {
-        return None;
-    }
-    if is_rem_webcontent {
-        let params = v
-            .as_ref()
-            .and_then(|o| o.get("params"))
-            .and_then(|p| match p {
-                serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s).ok(),
-                other => Some(other.clone()),
-            })
-            .unwrap_or(serde_json::Value::Null);
-        let hls = params
-            .pointer("/customMsg/highLightsV2")
-            .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default();
-        let is_new = raw.contains("templateId=11366");
-        let creator = if is_new {
-            hls.first()
-                .and_then(|h| h.get("dpn").and_then(|x| x.as_str()))
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        } else {
-            String::new()
-        };
-        let title_from_hl = hls
-            .iter()
-            .find(|h| {
-                let uid = h.get("uid").and_then(|x| x.as_i64()).unwrap_or(-1);
-                let ty = h.get("type").and_then(|x| x.as_i64()).unwrap_or(-1);
-                uid == 0 && ty == 0
-            })
-            .and_then(|h| h.get("dpn").and_then(|x| x.as_str()))
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let text_trim = m.text.trim();
-        let (title, due_text) = if let Some(t) = title_from_hl {
-            let due = text_trim
-                .split_once('–')
-                .or_else(|| text_trim.split_once(" - "))
-                .map(|(_, d)| d.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| clock(m.ts));
-            (t, due)
-        } else if let Some((l, r)) = text_trim.split_once('–') {
-            (
-                l.trim()
-                    .trim_start_matches("Nhắc hẹn:")
-                    .trim()
-                    .to_string(),
-                r.trim().to_string(),
-            )
-        } else {
-            (text_trim.to_string(), clock(m.ts))
-        };
-        let repeat_label = if is_new && !creator.is_empty() {
-            if lang.is_en() {
-                format!("{creator} created a reminder")
-            } else {
-                format!("{creator} đã tạo nhắc hẹn")
-            }
-        } else {
-            t(lang, "Nhắc hẹn", "Reminder").to_string()
-        };
-        let creator = if !creator.is_empty() {
-            creator
-        } else if m.mine {
-            t(lang, "Bạn", "You").to_string()
-        } else if !m.sender.trim().is_empty() {
-            m.sender.trim().to_string()
-        } else {
-            t(lang, "Thành viên", "Member").to_string()
-        };
-        return Some(crate::ReminderDetailState {
-            id: m.id.clone(),
-            title,
-            creator,
-            created_ts: m.ts,
-            due_text,
-            due_ts: m.ts,
-            repeat_label,
-        });
-    }
-    let clean_title = title_raw
-        .trim()
-        .trim_start_matches('⏰')
-        .trim()
-        .to_string();
-    let title = if !clean_title.is_empty() {
-        clean_title
-    } else {
-        m.text.trim().to_string()
-    };
-    let due_text = if !desc_raw.trim().is_empty() {
-        desc_raw.trim().to_string()
-    } else if m.text.trim() != title {
-        m.text.trim().to_string()
-    } else {
-        clock(m.ts)
-    };
-    let repeat_label = v
-        .as_ref()
-        .and_then(|o| o.get("repeat"))
-        .and_then(|x| x.as_i64())
-        .map(|r| match r {
-            1 => t(lang, "Nhắc theo ngày", "Daily"),
-            2 => t(lang, "Nhắc theo tuần", "Weekly"),
-            3 => t(lang, "Nhắc theo tháng", "Monthly"),
-            _ => t(lang, "Không lặp lại", "Does not repeat"),
-        })
-        .unwrap_or(t(lang, "Không lặp lại", "Does not repeat"))
-        .to_string();
-    let creator = if m.mine {
-        t(lang, "Bạn", "You").to_string()
-    } else if !m.sender.trim().is_empty() {
-        m.sender.trim().to_string()
-    } else {
-        t(lang, "Thành viên", "Member").to_string()
-    };
-    Some(crate::ReminderDetailState {
-        id: m.id.clone(),
-        title,
-        creator,
-        created_ts: m.ts,
-        due_text,
-        due_ts: m.ts,
-        repeat_label,
-    })
-}
-
-/// Nội dung bubble theo loại tin — sticker cluster / photo album / media / file / voice /
-/// location / call / link / text, thống nhất một đường render.
-fn bubble_body(
-    ui: Ui,
-    m: &api::Message,
-    sticker_items: &[(i64, i64)],
-    photo_run: &[api::Message],
-    is_group: bool,
-) -> Element {
-    let lang = ui.lang();
-    // Tin đã ẩn vẫn render bubble gốc kèm thanh "Tin nhắn đã ẩn / Hiện lại"
-    // ngay phía trên (chat.rs MessageRow) — chuẩn Zalo, không cần nút mắt riêng.
-    if let Some((id, cat)) = m.sticker {
-        let is_pack_owned = |cid: i64| -> bool {
-            cid <= 0
-                || ui.sticker_packs.read().iter().any(|p| p.id == cid)
-                || ui.saved_packs.read().iter().any(|p| p.id == cid)
-                || ui.owned_packs.read().contains(&cid)
-        };
-        if sticker_items.len() > 1 {
-            let size = if sticker_items.len() > 3 { 110 } else { 130 };
-            return rsx! {
-                div { class: "stkgrid",
-                    for (cell, (sid, scid)) in sticker_items.iter().copied().enumerate() {
-                        {
-                            let owned = is_pack_owned(scid);
-                            let tip = if scid > 0 && !owned {
-                                t(lang, "Nhấn để xem trước và tải bộ sticker", "Click to preview and download sticker pack")
-                            } else if scid > 0 {
-                                t(lang, "Nhấn để xem bộ sticker", "Click to view sticker pack")
-                            } else {
-                                "Sticker"
-                            };
-                            rsx! {
-                                span {
-                                    class: if scid > 0 { "stkcell clickable" } else { "stkcell" },
-                                    key: "{cell}-{sid}",
-                                    title: "{tip}",
-                                    onclick: move |e| {
-                                        if scid > 0 {
-                                            e.stop_propagation();
-                                            crate::open_sticker_pack_preview(ui, scid);
-                                        }
-                                    },
-                                    crate::ui::bubbles::AnimatedSticker {
-                                        id: sid,
-                                        size,
-                                        autoplay: is_fresh_sticker_ts(m.ts),
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-        }
-        let owned = is_pack_owned(cat);
-        let show_dl = cat > 0 && !owned;
-        let tip = if show_dl {
-            t(lang, "Nhấn để xem trước và tải bộ sticker", "Click to preview and download sticker pack")
-        } else if cat > 0 {
-            t(lang, "Nhấn để xem bộ sticker", "Click to view sticker pack")
-        } else {
-            "Sticker"
-        };
-        let autoplay = is_fresh_sticker_ts(m.ts);
-        return rsx! {
-            div { class: if m.mine { "stk-wrap mine" } else { "stk-wrap" },
-                span {
-                    class: if cat > 0 { "stk-hit clickable" } else { "stk-hit" },
-                    title: "{tip}",
-                    onclick: move |e| {
-                        if cat > 0 {
-                            e.stop_propagation();
-                            crate::open_sticker_pack_preview(ui, cat);
-                        }
-                    },
-                    crate::ui::bubbles::AnimatedSticker { id, size: 130, autoplay }
-                }
-                if show_dl {
-                    button {
-                        class: "stk-dl-btn",
-                        r#type: "button",
-                        title: t(lang, "Xem & tải bộ sticker này", "View & download this sticker pack"),
-                        aria_label: t(lang, "Tải bộ sticker", "Download sticker pack"),
-                        onclick: move |e| {
-                            e.stop_propagation();
-                            crate::open_sticker_pack_preview(ui, cat);
-                        },
-                        Icon { name: "download".to_string(), size: 15 }
-                    }
-                }
-            }
-        };
-    }
-
-    if photo_run.len() > 1 {
-        return rsx! {
-            PhotoGroupBubble { ui, photos: photo_run.to_vec() }
-        };
-    }
-
-    // Bình chọn nhóm (group.poll): hiển thị thẻ bình chọn tương tác.
-    if let Some(poll) = poll_of(m) {
-        return rsx! {
-            PollBubble { ui, initial: poll, msg: m.clone() }
-        };
-    }
-
-    // Thẻ nhắc hẹn (`chat.ecard` reminder / nhắc hẹn): hiển thị thẻ gọn, bấm mở popup "Chi tiết nhắc hẹn".
-    if let Some(rem) = reminder_of(m, lang) {
-        let rem_open = rem.clone();
-        return rsx! {
-            div {
-                class: "rem-bubble clickable",
-                title: t(lang, "Nhấn để xem chi tiết nhắc hẹn", "Click to view reminder details"),
-                onclick: move |e| {
-                    e.stop_propagation();
-                    let mut ui = ui;
-                    ui.reminder_detail.set(Some(rem_open.clone()));
-                },
-                div { class: "rem-bubble-ico",
-                    Icon { name: "clock".to_string(), size: 18 }
-                }
-                div { class: "rem-bubble-meta",
-                    div { class: "rem-bubble-kicker", "{t(lang, \"Nhắc hẹn\", \"Reminder\")}" }
-                    div { class: "rem-bubble-title", "{rem.title}" }
-                    if !rem.due_text.is_empty() {
-                        div { class: "rem-bubble-due", "{rem.due_text}" }
-                    }
-                }
-            }
-        };
-    }
-
-    // Tin định dạng RTF / ZStyle (`action: "rtf"` + `params.styles[]` / nền ZStyle).
-    if let Some(rtf) = m.rtf.as_ref().filter(|d| d.is_renderable()) {
-        return render_rtf_doc(ui, rtf, lang);
-    }
-
-    // OA/ZInstant phải thắng nhánh attachment/link cũ để hiển thị đủ banner,
-    // bullet, heading, CTA; text thuần vẫn đi xuống fallback. Model chỉ còn
-    // metadata OA (icon/broadcastId, nội dung nằm trong ZInstant HTML) →
-    // không renderable → rơi bubble text, tránh khung icon trống.
-    if let Some(rich) = m.rich.as_ref().filter(|r| r.renderable()) {
-        return rsx! {
-            RichCard { ui, rich: rich.clone() }
-        };
-    }
-
-    if let Some(a) = &m.attachment {
-        match a.kind.as_str() {
-            "image" | "gif" | "video" => {
-                // Sticker động gửi dạng GIF/ảnh (không có field `sticker`):
-                // render trần tuyệt đối như sticker thường, không khung media.
-                if let Some(surl) = crate::ui::bubbles::sticker_url_hint(a) {
-                    return rsx! {
-                        Img {
-                            src: surl,
-                            class: "sticker-img".to_string(),
-                            width: 130,
-                            fallback: String::new(),
-                        }
-                    };
-                }
-                let caption = api::photo_caption_of(m);
-                let dur_raw = crate::ui::bubbles::voice_duration(m);
-                let duration_secs = if dur_raw > 3600 { dur_raw / 1000 } else { dur_raw };
-                return rsx! {
-                    MediaBubble {
-                        ui,
-                        att: a.clone(),
-                        caption,
-                        dims: crate::ui::media::media_dims(&m.raw),
-                        duration_secs,
-                    }
-                };
-            }
-            "call" => {
-                return rsx! {
-                    CallBubble { ui, m: m.clone(), att: a.clone(), is_group }
-                };
-            }
-            "file" => {
-                return rsx! {
-                    FileBubble { ui, m: m.clone(), att: a.clone() }
-                };
-            }
-            "voice" => {
-                return rsx! {
-                    VoiceBubble { ui, m: m.clone(), att: a.clone() }
-                };
-            }
-            "location" => {
-                let (s_av, s_name) = if m.mine {
-                    let me = ui.me.read().clone();
-                    (me.avatar, if me.name.is_empty() { t(lang, "Bạn", "You").to_string() } else { me.name })
-                } else {
-                    let av = if is_group {
-                        ui.group_info
-                            .read()
-                            .members
-                            .iter()
-                            .find(|mem| {
-                                (!m.sender_uid.is_empty() && mem.uid == m.sender_uid)
-                                    || (!m.sender.is_empty() && mem.name == m.sender)
-                            })
-                            .map(|mem| mem.avatar.clone())
-                            .unwrap_or_default()
-                    } else {
-                        ui.active
-                            .read()
-                            .as_ref()
-                            .and_then(|tid| ui.threads.read().iter().find(|t| &t.id == tid).map(|t| t.avatar.clone()))
-                            .unwrap_or_default()
-                    };
-                    (av, m.sender.clone())
-                };
-                return rsx! {
-                    LocationBubble { ui, att: a.clone(), sender_avatar: s_av, sender_name: s_name }
-                };
-            }
-            "contact" => {
-                return rsx! {
-                    ContactBubble { ui, att: a.clone() }
-                };
-            }
-            "bank" => {
-                return rsx! {
-                    BankBubble { ui, data_url: a.url.clone() }
-                };
-            }
-            "link" => {
-                return rsx! {
-                    LinkBubble { ui, att: a.clone() }
-                };
-            }
-            _ => {}
-        }
-    }
-
-    if m.kind == "chat.undo" {
-        let orig = recalled_orig_text(m);
-        return rsx! {
-            RecalledBubble { lang, orig, reveal_all: false }
-        };
-    }
-
-    let text = if m.text.trim().is_empty() {
-        if m.kind.is_empty() {
-            t(lang, "[Tin nhắn]", "[Message]").to_string()
-        } else {
-            kind_fallback_text(&m.kind)
-        }
-    } else {
-        m.text.clone()
-    };
-    let big_emoji = api::emoji_only_count(&text).is_some();
-    let emoji_sz = if big_emoji { 38 } else { 22 };
-    let bank_info = if !big_emoji {
-        parse_bank_syntax(&text)
-    } else {
-        None
-    };
-    let decor_cls = if !big_emoji && bank_info.is_none() {
-        decor_class_of(&m.raw)
-    } else {
-        None
-    };
-    let text_cls = if big_emoji {
-        "msg-text emoji-big"
-    } else if let Some(dc) = decor_cls {
-        dc
-    } else {
-        "msg-text"
-    };
-    // Link https/meet trong tin text thuần: card preview có ảnh web (parselink
-    // 11285, cache), bấm mở ngoài (meet → mở họp). Chỉ áp cho tin không có
-    // attachment/rich (nhánh riêng đã return sớm phía trên).
-    let link_url = if m.attachment.is_none() {
-        crate::ui::rich::extract_first_url(&text)
-    } else {
-        None
-    };
-    rsx! {
-        div { class: "msg-text-wrap",
-            div { class: "{text_cls}",
-                if big_emoji {
-                    EmojiText { text, size: emoji_sz }
-                } else {
-                    MentionEmojiText { ui, text, mentions: m.mentions.clone(), size: emoji_sz }
-                }
-            }
-            if let Some(u) = link_url {
-                crate::ui::rich::LinkPreviewCard { ui, url: u }
-            }
-        }
-        if let Some(bank) = bank_info {
-            BankBubble { ui, info: Some(bank) }
-        }
-    }
-}
-
-/// Mở popup thông tin người dùng khi nhấn vào thẻ `@mention`.
-fn open_mention_profile(ui: Ui, uid: &str, label: &str) {
-    let uid = uid.trim();
-    if uid.is_empty() || uid == "-1" {
-        return;
-    }
-    let fallback_name = label.trim_start_matches('@').trim().to_string();
-    let member = ui
-        .group_info
-        .read()
-        .members
-        .iter()
-        .find(|mem| mem.uid == uid || (!mem.global.is_empty() && mem.global == uid))
-        .cloned()
-        .or_else(|| {
-            ui.threads
-                .read()
-                .iter()
-                .find(|th| !th.group && th.id == uid)
-                .map(|th| api::GroupMember {
-                    uid: uid.to_string(),
-                    name: if th.name.trim().is_empty() {
-                        fallback_name.clone()
-                    } else {
-                        th.name.clone()
-                    },
-                    avatar: th.avatar.clone(),
-                    ..Default::default()
+                    pal.border
                 })
-        })
-        .unwrap_or_else(|| api::GroupMember {
-            uid: uid.to_string(),
-            name: fallback_name,
-            ..Default::default()
-        });
-    crate::open_person_card(ui, member);
-}
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .when(!enabled, |el| el.opacity(0.45))
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            on_click(cx);
+                        })
+                })
+                .child(icon(kind, 13.5, fg))
+                .child(label)
+        };
 
-/// Render nội dung tin nhắn có hỗ trợ thẻ nhắc tên `@user` / `@All` dạng quote xanh
-/// (nhấn vào người dùng mở ngay popup thông tin) và vẫn giữ đầy đủ emoji sprite.
-#[component]
-pub fn MentionEmojiText(
-    ui: Ui,
-    text: String,
-    mentions: Vec<api::MentionSpan>,
-    #[props(default = 18)] size: u32,
-) -> Element {
-    // Fast-path: tin nhắn không có mention & không chứa `@` → tránh đọc signal `group_info`/`me`.
-    if mentions.is_empty() && !text.contains('@') {
-        return rsx! { EmojiText { text, size } };
+        let st_copy = self.store.clone();
+        let st_fwd = self.store.clone();
+        let st_rec = self.store.clone();
+        let st_del = self.store.clone();
+        let st_cancel = self.store.clone();
+
+        div()
+            .id("chat-select-bar")
+            .w_full()
+            .px(px(14.0))
+            .py(px(10.0))
+            .bg(pal.bg2)
+            .border_t_1()
+            .border_color(pal.border_strong)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded_full()
+                            .bg(pal.accent)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.accent_ink)
+                            .child(count.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .child(t(lang, "Đã chọn", "Selected")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(sel_btn(
+                        "sel-copy",
+                        IconKind::Copy,
+                        t(lang, "Sao chép", "Copy"),
+                        false,
+                        count > 0,
+                        Box::new(move |cx| chat_actions::copy_selected_msgs(st_copy.clone(), cx)),
+                    ))
+                    .child(sel_btn(
+                        "sel-fwd",
+                        IconKind::Forward,
+                        t(lang, "Chia sẻ", "Share"),
+                        false,
+                        count > 0,
+                        Box::new(move |cx| chat_actions::forward_selected_msgs(st_fwd.clone(), cx)),
+                    ))
+                    .child(sel_btn(
+                        "sel-recall",
+                        IconKind::Refresh,
+                        t(lang, "Thu hồi", "Recall"),
+                        true,
+                        can_recall,
+                        Box::new(move |cx| chat_actions::recall_selected_msgs(st_rec.clone(), cx)),
+                    ))
+                    .child(sel_btn(
+                        "sel-delete",
+                        IconKind::Trash,
+                        t(lang, "Xoá", "Delete"),
+                        true,
+                        count > 0,
+                        Box::new(move |cx| chat_actions::delete_selected_msgs(st_del.clone(), cx)),
+                    ))
+                    .child(
+                        div()
+                            .id("sel-cancel")
+                            .px(px(11.0))
+                            .py(px(6.5))
+                            .rounded(px(8.0))
+                            .bg(pal.surface3)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text2)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface2))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                chat_actions::exit_select_mode(st_cancel.clone(), cx);
+                            })
+                            .child(t(lang, "Huỷ", "Cancel")),
+                    ),
+            )
+            .into_any_element()
     }
 
-    let members = if mentions.is_empty() {
-        ui.group_info.read().members.clone()
+    // -----------------------------------------------------------------------
+    // Menu hội thoại thả xuống (`ChatMenu`)
+    // -----------------------------------------------------------------------
+
+    fn render_chat_menu(
+        &self,
+        thread: Option<&api::Thread>,
+        lang: Lang,
+        pal: Palette,
+    ) -> AnyElement {
+        let st_scrim = self.store.clone();
+        let mut menu = div()
+            .absolute()
+            .top(px(56.0))
+            .right(px(12.0))
+            .w(px(230.0))
+            .p(px(5.0))
+            .rounded(px(12.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        let menu_row = |id: &'static str,
+                        kind: IconKind,
+                        label: &'static str,
+                        on_click: Box<dyn Fn(&mut App)>| {
+            div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(8.0))
+                .rounded(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .text_size(px(13.0))
+                .text_color(pal.text)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface3))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_click(cx);
+                })
+                .child(icon(kind, 15.0, pal.text2))
+                .child(label)
+        };
+
+        if let Some(th) = thread {
+            let pinned = th.pinned;
+            let muted = th.muted;
+            let hidden = th.hidden;
+            let is_group = th.group;
+            let tid = th.id.clone();
+            let tname = th.name.clone();
+
+            let st_pin = self.store.clone();
+            menu = menu.child(menu_row(
+                "cmenu-pin",
+                if pinned { IconKind::PinOff } else { IconKind::Pin },
+                if pinned {
+                    t(lang, "Bỏ ghim hội thoại", "Unpin conversation")
+                } else {
+                    t(lang, "Ghim hội thoại", "Pin conversation")
+                },
+                Box::new(move |cx| {
+                    st_pin.update(cx, |s, cx| {
+                        s.chat_menu = false;
+                        cx.notify();
+                    });
+                    social_actions::conv_now(st_pin.clone(), "pin", !pinned, cx);
+                }),
+            ));
+
+            let st_mute = self.store.clone();
+            menu = menu.child(menu_row(
+                "cmenu-mute",
+                if muted { IconKind::Unmute } else { IconKind::Mute },
+                if muted {
+                    t(lang, "Bật thông báo", "Unmute notifications")
+                } else {
+                    t(lang, "Tắt thông báo", "Mute notifications")
+                },
+                Box::new(move |cx| {
+                    st_mute.update(cx, |s, cx| {
+                        s.chat_menu = false;
+                        cx.notify();
+                    });
+                    social_actions::conv_now(st_mute.clone(), "mute", !muted, cx);
+                }),
+            ));
+
+            let st_hide = self.store.clone();
+            let tid_hide = tid.clone();
+            menu = menu.child(menu_row(
+                "cmenu-hide",
+                if hidden { IconKind::Eye } else { IconKind::EyeOff },
+                if hidden {
+                    t(lang, "Bỏ ẩn hội thoại", "Unhide conversation")
+                } else {
+                    t(lang, "Ẩn hội thoại", "Hide conversation")
+                },
+                Box::new(move |cx| {
+                    st_hide.update(cx, |s, cx| {
+                        s.chat_menu = false;
+                        if !hidden {
+                            s.hide_conv_for = Some((tid_hide.clone(), tname.clone()));
+                        }
+                        cx.notify();
+                    });
+                    if hidden {
+                        social_actions::unhide_conv_now(st_hide.clone(), tid_hide.clone(), cx);
+                    }
+                }),
+            ));
+
+            if is_group {
+                let st_poll = self.store.clone();
+                menu = menu.child(menu_row(
+                    "cmenu-poll",
+                    IconKind::Poll,
+                    t(lang, "Tạo bình chọn", "Create poll"),
+                    Box::new(move |cx| {
+                        st_poll.update(cx, |s, cx| {
+                            s.chat_menu = false;
+                            s.poll_modal_open = true;
+                            cx.notify();
+                        });
+                    }),
+                ));
+            }
+
+            menu = menu.child(div().my(px(2.0)).h(px(1.0)).w_full().bg(pal.border));
+
+            let st_srch = self.store.clone();
+            menu = menu.child(menu_row(
+                "cmenu-search",
+                IconKind::Search,
+                t(lang, "Tìm trong hội thoại", "Search in chat"),
+                Box::new(move |cx| {
+                    st_srch.update(cx, |s, cx| {
+                        s.chat_menu = false;
+                        s.chat_search_open = true;
+                        cx.notify();
+                    });
+                }),
+            ));
+
+            let st_info = self.store.clone();
+            menu = menu.child(menu_row(
+                "cmenu-info",
+                IconKind::Info,
+                t(lang, "Thông tin hội thoại", "Conversation info"),
+                Box::new(move |cx| {
+                    st_info.update(cx, |s, cx| {
+                        s.chat_menu = false;
+                        cx.notify();
+                    });
+                    social_actions::toggle_info(st_info.clone(), cx);
+                }),
+            ));
+
+            let st_reload = self.store.clone();
+            menu = menu.child(menu_row(
+                "cmenu-refresh",
+                IconKind::Refresh,
+                t(lang, "Làm mới tin nhắn", "Refresh messages"),
+                Box::new(move |cx| {
+                    st_reload.update(cx, |s, cx| {
+                        s.chat_menu = false;
+                        cx.notify();
+                    });
+                    chat_actions::reload_chat(st_reload.clone(), tid.clone(), cx);
+                }),
+            ));
+        }
+
+        div()
+            .id("chat-menu-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                st_scrim.update(cx, |s, cx| {
+                    s.chat_menu = false;
+                    cx.notify();
+                });
+            })
+            .child(menu)
+            .into_any_element()
+    }
+}
+
+impl Render for ChatPaneView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_pane(div().into_any_element(), None, window, cx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Nút hành động chuẩn header (34×34 bo 10px, khớp `.chat-actions .icon-btn`)
+// ---------------------------------------------------------------------------
+
+fn header_action_btn(
+    id: &'static str,
+    tooltip: &'static str,
+    kind: IconKind,
+    icon_sz: f32,
+    active: bool,
+    pal: Palette,
+    on_click: impl Fn(&mut App) + 'static,
+) -> AnyElement {
+    let bg = if active {
+        pal.accent_soft
     } else {
-        Vec::new()
+        gpui::transparent_black()
     };
-    let segs = split_mentions(&text, &mentions, &members);
-    if !segs
-        .iter()
-        .any(|s| matches!(s, MentionSegment::Mention { .. }))
-    {
-        return rsx! { EmojiText { text, size } };
-    }
+    let hover_bg = if active {
+        pal.accent_soft
+    } else {
+        pal.hover_subtle
+    };
+    let fg = if active { pal.accent_fg } else { pal.muted };
+    div()
+        .id(id)
+        .size(px(34.0))
+        .rounded(px(10.0))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            on_click(cx);
+        })
+        .child(icon(kind, icon_sz, fg))
+        .into_any_element()
+}
 
-    let lang = ui.lang();
-    let my_uid = {
-        let u = ui.me.read().uid.clone();
-        if u.is_empty() {
-            ui.my_uid.read().clone()
-        } else {
-            u
-        }
+// ---------------------------------------------------------------------------
+// Màn hình trống khi chưa chọn hội thoại
+// ---------------------------------------------------------------------------
+
+fn render_empty_pane(
+    store: &Entity<AppStore>,
+    compact_layout: bool,
+    lang: Lang,
+    pal: Palette,
+) -> AnyElement {
+    let logo = media_cache::zalux_logo();
+    let logo_el: AnyElement = if let Some(img_arc) = logo {
+        div()
+            .size(px(64.0))
+            .rounded(px(16.0))
+            .overflow_hidden()
+            .bg(pal.surface2)
+            .shadow_md()
+            .child(
+                img(ImageSource::Render(img_arc))
+                    .size(px(64.0))
+                    .rounded(px(16.0))
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .size(px(64.0))
+            .rounded(px(16.0))
+            .bg(pal.accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .shadow_md()
+            .child(icon(IconKind::Chat, 30.0, hex(0xffffff)))
+            .into_any_element()
     };
 
-    rsx! {
-        for (i, seg) in segs.into_iter().enumerate() {
-            {
-                match seg {
-                    MentionSegment::Text(s) => rsx! {
-                        span { key: "mt-{i}",
-                            EmojiText { text: s, size }
-                        }
-                    },
-                    MentionSegment::Mention { text: label, uid, is_all } => {
-                        let is_me = !is_all && !uid.is_empty() && !my_uid.is_empty() && uid == my_uid;
-                        let clickable = !is_all && !uid.is_empty() && uid != "-1";
-                        let mut cls = String::from("mention-tag");
-                        if is_all {
-                            cls.push_str(" is-all");
-                        } else if is_me {
-                            cls.push_str(" is-me");
-                        }
-                        if clickable {
-                            cls.push_str(" clickable");
-                        }
-                        let tip = if clickable {
-                            t(lang, "Nhấn để xem thông tin người dùng", "Click to view user info")
-                        } else if is_all {
-                            t(lang, "Nhắc tất cả thành viên", "Mentions all members")
-                        } else {
-                            ""
-                        };
-                        let uid_click = uid.clone();
-                        let label_click = label.clone();
-                        let uid_key = uid;
-                        let label_key = label.clone();
-                        if clickable {
-                            rsx! {
-                                span {
-                                    key: "mm-{i}",
-                                    class: "{cls}",
-                                    role: "button",
-                                    tabindex: "0",
-                                    title: "{tip}",
-                                    onclick: move |e| {
-                                        e.stop_propagation();
-                                        open_mention_profile(ui, &uid_click, &label_click);
-                                    },
-                                    onkeydown: move |e| {
-                                        if matches!(e.key(), Key::Enter) {
-                                            e.prevent_default();
-                                            e.stop_propagation();
-                                            open_mention_profile(ui, &uid_key, &label_key);
-                                        }
-                                    },
-                                    "{label}"
-                                }
-                            }
-                        } else {
-                            rsx! {
-                                span {
-                                    key: "mm-{i}",
-                                    class: "{cls}",
-                                    title: "{tip}",
-                                    "{label}"
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Render an toàn tài liệu Zalo RTF / ZStyle (không dùng `innerHTML`).
-fn render_rtf_doc(ui: Ui, doc: &zalo_app::rtf::RtfDocument, lang: Lang) -> Element {
-    use zalo_app::rtf::RtfListKind;
-    let mut box_style = String::new();
-    let mut cls = String::from("msg-text rtf-doc");
-    if let Some(bg) = &doc.card_bg {
-        cls.push_str(" zstyle-card");
-        box_style.push_str(&format!("background:{bg};"));
-    }
-    if let Some(fg) = &doc.card_fg {
-        box_style.push_str(&format!("color:{fg};"));
-    }
-    let urgency_label = match doc.urgency {
-        1 => Some((t(lang, "Quan trọng", "Important"), "imp")),
-        2 => Some((t(lang, "Khẩn cấp", "Urgent"), "urg")),
-        _ => None,
-    };
-    let mut ord_idx = 0usize;
-    rsx! {
-        div { class: "{cls}", style: "{box_style}",
-            if let Some((lbl, kind)) = urgency_label {
-                span { class: "rtf-urgency {kind}", "{lbl}" }
-            }
-            for (li, line) in doc.lines.iter().enumerate() {
-                {
-                    let bullet = match line.list {
-                        RtfListKind::Unordered => {
-                            ord_idx = 0;
-                            Some("•".to_string())
-                        }
-                        RtfListKind::Ordered => {
-                            ord_idx += 1;
-                            Some(format!("{ord_idx}."))
-                        }
-                        RtfListKind::None => {
-                            ord_idx = 0;
-                            None
-                        }
-                    };
-                    let lstyle = if line.indent > 0 {
-                        format!("padding-left:{}px;", line.indent)
-                    } else {
-                        String::new()
-                    };
-                    rsx! {
-                        div { key: "rl-{li}", class: "rtf-line", style: "{lstyle}",
-                            if let Some(b) = bullet {
-                                span { class: "rtf-bullet", "{b}" }
-                            }
-                            span { class: "rtf-line-body",
-                                for (ri, run) in line.runs.iter().enumerate() {
-                                    {
-                                        let mut st = String::new();
-                                        if run.bold {
-                                            st.push_str("font-weight:700;");
-                                        }
-                                        if run.italic {
-                                            st.push_str("font-style:italic;");
-                                        }
-                                        if run.underline && run.strike {
-                                            st.push_str("text-decoration:underline line-through;");
-                                        } else if run.underline {
-                                            st.push_str("text-decoration:underline;");
-                                        } else if run.strike {
-                                            st.push_str("text-decoration:line-through;");
-                                        }
-                                        if let Some(c) = &run.color {
-                                            st.push_str(&format!("color:{c};"));
-                                        }
-                                        if let Some(bg) = &run.bg_color {
-                                            st.push_str(&format!("background:{bg};padding:0 3px;border-radius:4px;"));
-                                        }
-                                        if let Some(px) = run.font_size {
-                                            st.push_str(&format!("font-size:{px}px;"));
-                                        }
-                                        rsx! {
-                                            span { key: "rr-{ri}", style: "{st}",
-                                                MentionEmojiText { ui, text: run.text.clone(), mentions: Vec::new(), size: 18 }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Trích xuất nội dung gốc đã được lưu cục bộ trước khi tin nhắn bị thu hồi (`chat.undo`).
-pub(crate) fn recalled_orig_text(m: &api::Message) -> Option<String> {
-    if m.raw.trim().is_empty() {
-        return None;
-    }
-    let v: serde_json::Value = serde_json::from_str(&m.raw).ok()?;
-    let orig_text = v
-        .get("orig_text")
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    if !orig_text.is_empty() && orig_text != "Tin nhắn đã được thu hồi" {
-        return Some(orig_text.to_string());
-    }
-    let orig_type = v.get("orig_type").and_then(|x| x.as_str()).unwrap_or("");
-    let orig_content = v.get("orig_content").and_then(|x| x.as_str()).unwrap_or("");
-    if !orig_content.trim().is_empty() {
-        if let Ok(cv) = serde_json::from_str::<serde_json::Value>(orig_content) {
-            if let Some(t) = cv.get("title").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
-                return Some(t.trim().to_string());
-            }
-            if let Some(d) = cv.get("description").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
-                return Some(d.trim().to_string());
-            }
-        }
-    }
-    match orig_type {
-        "chat.photo" => Some(tr("[Ảnh đã thu hồi]", "[Recalled photo]").to_string()),
-        "chat.video.msg" => Some(tr("[Video đã thu hồi]", "[Recalled video]").to_string()),
-        "chat.voice" => Some(tr("[Tin nhắn thoại đã thu hồi]", "[Recalled voice message]").to_string()),
-        "chat.sticker" => Some(tr("[Sticker đã thu hồi]", "[Recalled sticker]").to_string()),
-        "share.file" => Some(tr("[Tệp đính kèm đã thu hồi]", "[Recalled attachment]").to_string()),
-        _ => None,
-    }
-}
-
-#[component]
-fn RecalledBubble(lang: Lang, orig: Option<String>, reveal_all: bool) -> Element {
-    let mut expanded = use_signal(|| false);
-    let shown = reveal_all || *expanded.read();
-    rsx! {
-        div { class: "msg-recalled-wrap",
-            div { class: "msg-recalled",
-                Icon { name: "undo".to_string(), size: 13 }
-                span { "{t(lang, \"Tin nhắn đã được thu hồi\", \"Message recalled\")}" }
-                if orig.is_some() && !reveal_all {
-                    button {
-                        class: "msg-recalled-toggle",
-                        r#type: "button",
-                        onclick: move |e| {
-                            e.stop_propagation();
-                            let next = !*expanded.read();
-                            expanded.set(next);
-                        },
-                        if *expanded.read() {
-                            "{t(lang, \"Ẩn gốc\", \"Hide original\")}"
-                        } else {
-                            "{t(lang, \"Xem gốc\", \"View original\")}"
-                        }
-                    }
-                }
-            }
-            if shown {
-                if let Some(orig_txt) = orig {
-                    div { class: "msg-recalled-orig",
-                        EmojiText { text: orig_txt, size: 18 }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Nhãn fallback cho tin không render nổi ở dạng nào — thay vì `[chat.ecard]`
-/// thô (lịch sử chào hỏi ban đầu hay dính), hiện nhãn đọc được theo ngôn ngữ.
-fn kind_fallback_text(kind: &str) -> String {
-    match kind {
-        "chat.ecard" => tr("Lời chào", "Greeting").to_string(),
-        "chat.webcontent" | "chat.webcontent.v2" | "webchat" => {
-            tr("Thẻ nội dung", "Content card").to_string()
-        }
-        "chat.list.action" | "msginfo.actionlist" => {
-            tr("Cập nhật hội thoại", "Conversation update").to_string()
-        }
-        other => format!("[{other}]"),
-    }
-}
-
-#[cfg(test)]
-mod link_tests {
-    use super::kind_fallback_text;
-
-    #[test]
-    fn fallback_kind_ke_doc_duoc() {
-        assert_eq!(kind_fallback_text("chat.ecard"), "Lời chào");
-        assert_eq!(kind_fallback_text("webchat"), "Thẻ nội dung");
-        assert_eq!(kind_fallback_text("chat.thing"), "[chat.thing]");
-    }
+    let st_open = store.clone();
+    div()
+        .id("chat-empty-pane")
+        .flex_1()
+        .min_w(px(0.0))
+        .h_full()
+        .bg(pal.chat_bg)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(12.0))
+        .p(px(24.0))
+        .child(logo_el)
+        .child(
+            div()
+                .text_size(px(18.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text)
+                .child(t(lang, "Chọn một hội thoại", "Select a conversation")),
+        )
+        .child(
+            div()
+                .text_size(px(13.5))
+                .text_color(pal.muted)
+                .child(t(lang, "Tin nhắn sẽ hiện ở đây.", "Messages will appear here.")),
+        )
+        .when(compact_layout, |el| {
+            el.child(
+                div()
+                    .id("chat-empty-open-list")
+                    .mt(px(4.0))
+                    .px(px(14.0))
+                    .py(px(8.0))
+                    .rounded_full()
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent_fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_open.update(cx, |s, cx| {
+                            s.compact_sidebar_open = true;
+                            s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::Chat, 14.0, pal.accent_fg))
+                    .child(t(lang, "Mở danh sách hội thoại", "Open conversations")),
+            )
+        })
+        .into_any_element()
 }

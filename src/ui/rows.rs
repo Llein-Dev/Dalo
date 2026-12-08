@@ -43,12 +43,12 @@ pub enum Row {
     },
 }
 
-/// Tin hệ thống: ghim/action/thu hồi… không bong bóng, không avatar.
+/// Tin hệ thống: ghim/bỏ ghim/nhắc hẹn/nhắc việc/kết bạn mới… căn giữa, không bong bóng, không avatar.
 /// Lưu ý: `chat.list.action` của OA (Báo Mới, Zalo OA, VinaPhone… với
 /// `attType: "l.a.header.only"`) có `m.rich` renderable và KHÔNG phải tin hệ
 /// thống — phải đi qua `RichCard` để hiển thị banner + tiêu đề + nút mở.
 pub fn is_system(m: &Message) -> bool {
-    if m.kind == "system" {
+    if m.kind == "system" || m.kind == "group.event" || m.kind.starts_with("action.") {
         return true;
     }
     if m.kind == "chat.list.action" {
@@ -58,20 +58,72 @@ pub fn is_system(m: &Message) -> bool {
         return !is_oa_card;
     }
     if m.kind == "chat.webcontent"
-        && (m.raw.contains("templateId=11397") || m.raw.contains("action.group.create.reminder"))
+        && (m.raw.contains("templateId=11397")
+            || m.raw.contains("action.group.create.reminder")
+            || m.raw.contains("action.group.edit.reminder")
+            || m.raw.contains("action.group.delete.reminder")
+            || m.raw.contains("action.task."))
     {
         return true;
     }
-    // text/webchat có content.action == msginfo.actionlist (theo bubbleKind
-    // reference) — kiểm tra thô trên payload JSON gốc để không parse lại.
-    m.attachment.is_none()
-        && m.sticker.is_none()
-        && m.raw.contains("msginfo.actionlist")
+    // Thông báo ghim / bỏ ghim / nhắc hẹn / nhắc việc / kết bạn mới trên Zalo:
+    // một số bản tin `webchat` / `chat.webcontent` không đính `msginfo.actionlist` mà chỉ có
+    // payload `{"title": "... đã ghim tin nhắn ...", ...}` (khiến `m.rich` khác `None` nhưng không có ảnh/link).
+    if m.attachment.is_none() && m.sticker.is_none() {
+        let is_media_rich_card = m.rich.as_ref().is_some_and(|r| {
+            r.renderable()
+                && r.source != zalo_app::rich::RichSource::ActionText
+                && (!r.banner.trim().is_empty() || !r.blocks.is_empty())
+        });
+        if !is_media_rich_card {
+            let txt = m.text.trim();
+            let low = txt.to_lowercase();
+            let is_pin_notice = low.contains("đã ghim tin nhắn")
+                || low.contains("đã bỏ ghim tin nhắn")
+                || low.contains("pinned a message")
+                || low.contains("unpinned a message");
+            let is_rem_or_task_notice = (m.kind == "chat.webcontent" || m.raw.contains("forceShowMsgInfo"))
+                && (low.contains("nhắc hẹn")
+                    || low.contains("nhắc việc")
+                    || low.contains("giao việc")
+                    || low.contains("công việc")
+                    || low.contains("reminder"));
+            if m.raw.contains("msginfo.actionlist")
+                || m.raw.contains("action.friend.")
+                || m.raw.contains("action.msg.pin")
+                || m.raw.contains("action.msg.unpin")
+                || is_pin_notice
+                || is_rem_or_task_notice
+                || txt.contains("đã trở thành bạn bè")
+                || txt.contains("are now friends")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// Khoá gom nhóm: cùng chiều gửi + cùng tên người gửi (groupKey reference).
+/// Khoá gom nhóm: cùng chiều gửi + ưu tiên khớp `sender_uid`, fallback `sender`.
+/// Không bao giờ gom 2 tin đến cùng có `sender` & `sender_uid` rỗng thành 1 người gửi!
 pub fn same_sender(a: &Message, b: &Message) -> bool {
-    a.mine == b.mine && a.sender == b.sender
+    if a.mine != b.mine {
+        return false;
+    }
+    if a.mine {
+        return true;
+    }
+    let ua = a.sender_uid.trim();
+    let ub = b.sender_uid.trim();
+    if !ua.is_empty() && !ub.is_empty() {
+        return ua == ub;
+    }
+    let sa = a.sender.trim();
+    let sb = b.sender.trim();
+    if sa.is_empty() || sb.is_empty() {
+        return false;
+    }
+    sa == sb
 }
 
 /// Cùng người gửi và cách nhau dưới 5 phút, cùng ngày.

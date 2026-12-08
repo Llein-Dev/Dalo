@@ -41,9 +41,9 @@ Section: net
 Priority: optional
 Architecture: ${DEB_ARCH}
 Maintainer: Zalux Contributors
-Depends: libwebkit2gtk-4.1-0, libgtk-3-0
-Recommends: libgtk-layer-shell0, ffmpeg
-Description: Lightweight native Rust desktop client for Zalo
+Depends: libvulkan1, libwayland-client0, libxkbcommon0
+Recommends: ffmpeg
+Description: Native GPU-accelerated Rust desktop client for Zalo (GPUI)
 EOF
     dpkg-deb --build --root-owner-group "$stage" "$DIST_DIR/zalux-r_${VERSION}_${DEB_ARCH}.deb"
     rm -rf "$stage"
@@ -66,12 +66,12 @@ Version:        ${VERSION}
 Release:        1%{?dist}
 Summary:        Lightweight native Rust desktop client for Zalo
 License:        MIT
-Requires:       gtk3, webkit2gtk4.1
-Recommends:     gtk-layer-shell, ffmpeg-free
+Requires:       vulkan-loader, libxkbcommon
+Recommends:     ffmpeg-free
 %global debug_package %{nil}
 
 %description
-Zalux Rush is a lightweight native Rust desktop client for Zalo built with Dioxus Desktop.
+Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI.
 
 %install
 install -Dm755 "$BIN" %{buildroot}/usr/bin/zalux-r

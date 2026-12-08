@@ -17,7 +17,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dioxus::logger::tracing::debug;
+use tracing::debug;
 use serde_json::Value;
 
 use super::window_state::{self, sanitize_file_name, ShellSettings};

@@ -156,7 +156,7 @@ pub fn ensure_installed() {
     }
     #[cfg(target_os = "linux")]
     {
-        use dioxus::logger::tracing::{debug, info};
+        use tracing::{debug, info};
 
         if std::env::var(OPT_OUT_ENV).is_ok_and(|v| !v.is_empty()) {
             debug!("[shell] appicon: tắt cài desktop entry ({OPT_OUT_ENV})");

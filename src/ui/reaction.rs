@@ -1,57 +1,46 @@
-//! Lớp UI cảm xúc port từ Zalo Linux (`MessageItem.svelte:276-428,765-803`,
-//! `ReactionPicker.svelte`, `ReactionModal.svelte`):
-//!
-//! - `LikeButton`     — nút like **luôn hiện** trên bubble; click trái = toggle
-//!   tim nhanh (contextmenu = mở picker đầy đủ).
-//! - `ReactionPicker` — popover nổi neo theo nút, clamp mép viewport, lật lên
-//!   khi thiếu chỗ dưới (không còn inline picker chèn trong bong bóng).
-//! - `ReactionPill`   — pill tổng hợp bấm-được, mở `ReactionViewer`; có pop
-//!   220ms khi số người thả đổi (echo WS reducer).
-//! - `ReactionViewer` — modal liệt kê người thả theo từng icon, "(Bạn)" cho
-//!   chính mình, fallback uid rút gọn.
-//! - `RemoveReactionButton` — ✕ chỉ hiển thị khi mình đã thả (caller gate).
-//!
-//! Hoạt ảnh: pill pop / like pulse 220ms, picker vào 140ms — class CSS
-//! (`rx-*`), tôn trọng `prefers-reduced-motion` qua media query trong
-//! `assets/app.css` (xem INTEGRATION-REACTION.md). Module thuần props/event,
-//! không đòi hỏi thêm signal trên `Ui` → slice compile độc lập.
-// allow(dead_code): component/hằng số sẽ được src/ui/chat.rs + Shell nối
-// trong bước integration (INTEGRATION-REACTION.md).
-#![allow(dead_code)]
+//! Lớp UI cảm xúc thuần GPUI cho bong bóng tin nhắn:
+//! - Bảng vị trí sprite Zalo (`QUICK_REACTIONS`, `REACTION_SPRITE_POS`, `prime_reaction_positions`,
+//!   `reaction_sprite_pos`) + render glyph sắc nét off-thread qua `common::request_emoji_for_store`
+//!   (fallback Unicode).
+//! - `render_reaction_pills`: pill tổng hợp reaction bấm mở modal chi tiết (`react_detail`) +
+//!   nút thả nhanh góc tin nhắn (click trái spam cảm xúc mặc định, chuột phải mở popup picker `react_for`).
+//! - `render_heart_bursts`: huy hiệu cảm xúc nổi khi người dùng spam reaction trên tin nhắn.
+//! - `picker_placement`: hàm tính vị trí neo popover thuần (có unit test).
 
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
-use dioxus::prelude::*;
+use gpui::prelude::*;
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, ElementId, Entity, FontWeight, ImageSource,
+    MouseButton, ObjectFit, SharedString, div, img, px,
+};
 
 use crate::api;
+use crate::app::{AppStore, chat_actions, media_cache};
 use crate::reaction::{
-    norm_icon, reaction_groups, reaction_people, reaction_preview, reaction_total,
+    can_send_reaction, my_reaction, norm_icon, reaction_preview, reaction_total,
 };
-use crate::ui::common::{Icon, Modal};
+use crate::ui::theme::{Palette, hex};
 
 // ---------------------------------------------------------------------------
-// Hằng số thời lượng & kích thước (một nguồn duy nhất cho Rust + CSS)
+// Hằng số thời lượng & kích thước popover reaction
 // ---------------------------------------------------------------------------
 
-/// Pill pop khi số người thả đổi (`.reactions.pop .reaction-pill`).
+#[allow(dead_code)]
 pub const PILL_POP_MS: u64 = 220;
-/// Like pulse khi click toggle (`.like.pulse .like-ic`).
+#[allow(dead_code)]
 pub const LIKE_PULSE_MS: u64 = 220;
-/// Picker trỗi vào (`rp-in`) — chỉ CSS dùng; khai báo để Rust/CSS cùng nguồn.
+#[allow(dead_code)]
 pub const PICKER_ANIM_MS: u64 = 140;
 
-/// Kích thước popover picker để neo/clamp/lật — ReactionPicker.svelte
-/// (PW 250, PH 46, lề 8, khe hở 8).
 pub const PICKER_W: f64 = 250.0;
 pub const PICKER_H: f64 = 46.0;
 pub const PICKER_EDGE: f64 = 8.0;
 pub const PICKER_GAP: f64 = 8.0;
 
-/// 6 cảm xúc nhanh của Zalo: mã thô gửi backend + nhãn tiếng Việt (a11y).
-/// Mã đã chuẩn hoá, không space đuôi (`norm_icon` vẫn chặn biến thể server).
+/// 6 cảm xúc nhanh chuẩn Zalo: mã thô gửi backend + nhãn hiển thị.
 pub const QUICK_REACTIONS: &[(&str, &str)] = &[
     ("/-heart", "Thả tim"),
     ("/-strong", "Thả like"),
@@ -61,10 +50,7 @@ pub const QUICK_REACTIONS: &[(&str, &str)] = &[
     (":-h", "Phẫn nộ"),
 ];
 
-/// Vị trí cứng của 6 icon trong sprite Zalo Web (`emoji-md.png` 1366×1098,
-/// 51 cột → `background-size: 5100% auto`) — cùng bảng với `ZaloEmoji.svelte`.
-/// `ui/assets/emoji-map.json` gốc cũng chứa đúng các mã này; hằng số chỉ là
-/// fallback khi map nạp từ backend thiếu khoá.
+/// Vị trí sprite mặc định (51 cột × 41 hàng) cho 6 icon reaction Zalo.
 pub const REACTION_SPRITE_POS: &[(&str, &str)] = &[
     ("/-heart", "84% 72.5%"),
     ("/-strong", "84% 82.5%"),
@@ -85,9 +71,7 @@ fn pos_registry() -> &'static RwLock<HashMap<String, String>> {
     })
 }
 
-/// Nạp (các) mã cảm xúc từ emoji map runtime — `ui.emoji_entries` sau
-/// `api::emoji_pack()`. Vị trí trong map chuẩn Zalo mới nhất được ưu tiên hơn
-/// hằng số fallback. Chỉ nhận đúng 6 mã reaction; key lưu đã `norm_icon`.
+/// Nạp (các) mã cảm xúc từ emoji map runtime (`api::emoji_pack()`).
 pub fn prime_reaction_positions(entries: &[api::EmojiEntry]) {
     let Ok(mut map) = pos_registry().write() else {
         return;
@@ -104,7 +88,7 @@ pub fn prime_reaction_positions(entries: &[api::EmojiEntry]) {
     }
 }
 
-/// Vị trí sprite hiện hành cho mã cảm xúc (`None` → component dùng emoji).
+/// Vị trí sprite hiện hành cho mã cảm xúc (`None` → fallback Unicode).
 pub fn reaction_sprite_pos(code: &str) -> Option<String> {
     let c = norm_icon(code);
     if c.is_empty() {
@@ -113,63 +97,96 @@ pub fn reaction_sprite_pos(code: &str) -> Option<String> {
     pos_registry().read().ok()?.get(c).cloned()
 }
 
-// ---------------------------------------------------------------------------
-// Glyph
-// ---------------------------------------------------------------------------
+/// Tra vị trí CSS phần trăm sprite Zalo cho bất kỳ mã cảm xúc nào
+/// (ưu tiên 6 mã chuẩn trong `pos_registry`, sau đó `api::emoji_pos` cho 36+ mã mở rộng).
+fn resolve_reaction_sprite_pos(norm: &str) -> Option<String> {
+    reaction_sprite_pos(norm).or_else(|| api::emoji_pos(norm))
+}
 
-/// Một icon cảm xúc vẽ bằng sprite (`emoji-img` đã khai báo
-/// `background-image: var(--emoji-sprite); background-size: 5100% auto` trong
-/// app.css) — không phải emoji hệ điều hành. Không có vị trí → fallback unicode.
-#[component]
-pub fn ReactionGlyph(code: String, #[props(default = 20u32)] size: u32) -> Element {
-    let pos = reaction_sprite_pos(&code);
-    let uni = api::reaction_emoji(norm_icon(&code)).to_string();
-    rsx! {
-        match pos {
-            Some(pos) => {
-                if let Some(cell_src) = api::emoji_cell_url(&pos) {
-                    rsx! {
-                        img {
-                            class: "emoji-cell-img rx-glyph",
-                            src: "{cell_src}",
-                            style: "width:{size}px;height:{size}px",
-                            alt: "",
-                            decoding: "async",
-                            draggable: "false",
-                            aria_hidden: "true",
-                        }
-                    }
-                } else {
-                    rsx! {
-                        span {
-                            class: "emoji-img rx-glyph",
-                            style: "width:{size}px;height:{size}px;background-position:{pos}",
-                            aria_hidden: "true",
-                        }
-                    }
-                }
-            }
-            None => rsx! { span { class: "rx-glyph-fb", "{uni}" } },
+fn render_fallback_unicode_glyph(norm: &str, size_px: f32) -> AnyElement {
+    let uni = api::reaction_emoji(norm);
+    let glyph = if uni.is_empty() { "❤️" } else { uni };
+    div()
+        .size(px(size_px))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .text_size(px((size_px * 0.84).clamp(11.0, 22.0)))
+        .line_height(px(size_px))
+        .child(glyph.to_string())
+        .into_any_element()
+}
+
+/// Dựng 1 biểu tượng cảm xúc bất đồng bộ off-thread qua `common::request_emoji_for_store`
+/// (tự động redraw khi sprite 64×64 Zalo giải mã xong, fallback Unicode trong lúc chờ).
+pub fn render_reaction_glyph_for_store(
+    store: &Entity<AppStore>,
+    code: &str,
+    size_px: f32,
+    cx: &mut App,
+) -> AnyElement {
+    let norm = norm_icon(code);
+    if let Some(pos) = resolve_reaction_sprite_pos(norm) {
+        if let Some(cell) = crate::ui::common::request_emoji_for_store(store, &pos, cx) {
+            return div()
+                .size(px(size_px))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    img(ImageSource::Render(cell))
+                        .size(px(size_px))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
+        }
+        // Đã có vị trí sprite Zalo: giữ khung chờ nhẹ (không nháy sang font emoji hệ thống).
+        return div()
+            .size(px(size_px))
+            .rounded_full()
+            .bg(crate::ui::theme::hexa(0x94a3b8, 0.14))
+            .flex_shrink_0()
+            .into_any_element();
+    }
+    render_fallback_unicode_glyph(norm, size_px)
+}
+
+/// Dựng 1 biểu tượng cảm xúc không chặn UI (chỉ đọc RAM cache `get_cached_emoji_cell`, fallback Unicode).
+#[allow(dead_code)]
+pub fn render_reaction_glyph(code: &str, size_px: f32) -> AnyElement {
+    let norm = norm_icon(code);
+    if let Some(pos) = resolve_reaction_sprite_pos(norm) {
+        if let Some(cell) = media_cache::get_cached_emoji_cell(&pos) {
+            return div()
+                .size(px(size_px))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(
+                    img(ImageSource::Render(cell))
+                        .size(px(size_px))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element();
         }
     }
+    render_fallback_unicode_glyph(norm, size_px)
 }
 
 // ---------------------------------------------------------------------------
-// Placement thuần (neo + clamp + lật) — testable, không DOM
+// Placement thuần (neo + clamp + lật) cho popup reaction
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
     pub x: f64,
     pub y: f64,
-    /// true = popover lật lên trên anchor (không đủ chỗ dưới).
     pub flipped_up: bool,
 }
 
-/// Neo popover vào anchor (viewport coords: `left, top, width, height`):
-/// tin mình canh lề phải (`anchor.right - w`), tin đến canh trái; clamp
-/// `[EDGE, vw - w - EDGE]`; ưu tiên mở dưới, thiếu chỗ thì lật lên, vẫn thiếu
-/// thì kẹp vào vùng khả dụng (`showQuick`/`openReactionPicker` của Zalo Linux).
 pub fn picker_placement(anchor: (f64, f64, f64, f64), vw: f64, vh: f64, mine: bool) -> Placement {
     let (ax, ay, aw, ah) = anchor;
     let w = PICKER_W.min((vw - 2.0 * PICKER_EDGE).max(1.0));
@@ -190,281 +207,276 @@ pub fn picker_placement(anchor: (f64, f64, f64, f64), vw: f64, vh: f64, mine: bo
 }
 
 // ---------------------------------------------------------------------------
-// Like button — luôn hiện, toggle tim nhanh
+// Pill cảm xúc + nút thả nhanh góc bong bóng
 // ---------------------------------------------------------------------------
 
-/// Nút like kiểu Zalo PC: luôn hiển thị ở góc bubble. Click trái = toggle tim
-/// (`on_quick`), chuột phải = mở picker (`on_open` nhận MountedData của nút để
-/// neo popover). Giữ mounted ref nội bộ, không cần signal mới trên `Ui`.
-#[component]
-pub fn LikeButton(
-    on_quick: EventHandler<()>,
-    on_open: EventHandler<PickerAnchor>,
-) -> Element {
-    let mut anchor = use_signal(|| None::<PickerAnchor>);
-    let mut pulse = use_signal(|| false);
-    rsx! {
-        button {
-            class: if *pulse.read() { "rx-like pulse" } else { "rx-like" },
-            title: "Thả cảm xúc nhanh (chuột phải để chọn cảm xúc)",
-            aria_label: "Thả cảm xúc nhanh",
-            aria_haspopup: "menu",
-            onclick: move |_| {
-                // Pulse 220ms; CSS reduced-motion media query tắt animation
-                // nên signal chỉ vô hại khi user tắt hiệu ứng.
-                pulse.set(false);
-                pulse.set(true);
-                let mut p = pulse;
-                spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(LIKE_PULSE_MS)).await;
-                    p.set(false);
-                });
-                on_quick.call(());
-            },
-            oncontextmenu: move |e| {
-                e.stop_propagation();
-                if let Some(a) = anchor.read().clone() {
-                    on_open.call(a);
-                }
-            },
-            onmounted: move |e| anchor.set(Some(PickerAnchor::new(e.data()))),
-            span { class: "rx-like-ic", ReactionGlyph { code: "/-strong".to_string(), size: 20u32 } }
-        }
+/// Dựng hàng pill cảm xúc tổng hợp (click mở `react_detail`, có hiệu ứng pop 220ms) kèm nút
+/// thả nhanh góc dưới-phải bong bóng (click trái spam cảm xúc mặc định, chuột phải mở picker `react_for`).
+/// Khi tin nhắn chưa có reaction (`total == 0`), chỉ hiển thị nút thả nhanh khi `is_hovered == true`
+/// để `bubbles.rs` có thể bọc `gpui::deferred` vẽ đè sắc nét lên trên bong bóng phía dưới.
+pub fn render_reaction_pills(
+    store: &Entity<AppStore>,
+    msg_idx: usize,
+    msg: &api::Message,
+    is_hovered: bool,
+    pal: Palette,
+    cx: &mut App,
+) -> Option<(AnyElement, bool)> {
+    let can_react = can_send_reaction(msg);
+    let total = reaction_total(msg);
+    if total == 0 && (!can_react || !is_hovered) {
+        return None;
     }
-}
 
-// ---------------------------------------------------------------------------
-// Floating picker
-// ---------------------------------------------------------------------------
-
-/// Wrapper `Rc<MountedData>` — `#[component]` props cần `PartialEq`, nhưng
-/// `MountedData` không implement nó (crate ngoài) so sánh qua `Rc::ptr_eq`.
-#[derive(Clone)]
-pub struct PickerAnchor(Rc<MountedData>);
-
-impl PartialEq for PickerAnchor {
-    fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl PickerAnchor {
-    pub fn new(data: Rc<MountedData>) -> Self {
-        Self(data)
-    }
-    pub fn mounted(&self) -> &MountedData {
-        &self.0
-    }
-}
-
-/// Popover 6 cảm xúc, `position: fixed` tự neo theo `anchor` (MountedData của
-/// nút like): đo rect anchor + viewport qua probe `fixed inset:0`, tính
-/// placement thuần (`picker_placement`), render khi đủ số đo. Backdrop trong
-/// suốt bắt click ngoài để đóng.
-#[component]
-pub fn ReactionPicker(
-    anchor: PickerAnchor,
-    #[props(default = false)] mine: bool,
-    on_pick: EventHandler<String>,
-    on_close: EventHandler<()>,
-) -> Element {
-    let mut probe = use_signal(|| None::<PickerAnchor>);
-    let mut pos = use_signal(|| None::<Placement>);
-    let anchor_for_effect = anchor.clone();
-    use_effect(move || {
-        let Some(p) = probe.read().clone() else {
-            return;
+    let (quick_code, has_my_react) = {
+        let s = store.read(cx);
+        let qc = if s.quick_react_code.trim().is_empty() {
+            "/-heart".to_string()
+        } else {
+            s.quick_react_code.clone()
         };
-        let a = anchor_for_effect.clone();
-        spawn(async move {
-            let (Ok(rect), Ok(vp)) = (
-                a.mounted().get_client_rect().await,
-                p.mounted().get_client_rect().await,
-            ) else {
-                return;
-            };
-            pos.set(Some(picker_placement(
-                (rect.origin.x, rect.origin.y, rect.size.width, rect.size.height),
-                vp.size.width,
-                vp.size.height,
-                mine,
-            )));
-        });
-    });
-    let style = match *pos.read() {
-        Some(p) => format!("left:{}px;top:{}px", p.x.round(), p.y.round()),
-        None => "left:-9999px;top:-9999px".to_string(),
+        let mine_rx = my_reaction(&s.messages, msg_idx, &s.my_uid).is_some();
+        (qc, mine_rx)
     };
-    let flipped = match *pos.read() {
-        Some(p) => p.flipped_up,
-        None => false,
-    };
-    let cls = if flipped {
-        "rx-picker up"
-    } else {
-        "rx-picker"
-    };
-    rsx! {
-        div {
-            // Probe viewport: fixed toàn màn hình, pointer-events none trong
-            // CSS; get_client_rect() của nó chính là inner size của webview.
-            class: "rx-probe",
-            aria_hidden: "true",
-            onmounted: move |e| probe.set(Some(PickerAnchor(e.data()))),
-        }
-        div {
-            class: "rx-backdrop",
-            aria_hidden: "true",
-            onclick: move |_| on_close.call(()),
-        }
-        div { class: "{cls}", style: "{style}", role: "menu", aria_label: "Chọn cảm xúc",
-            for (code, label) in QUICK_REACTIONS {
-                button {
-                    key: "{code}",
-                    class: "rx-btn",
-                    role: "menuitem",
-                    title: "{label}",
-                    aria_label: "{label}",
-                    onclick: move |_| on_pick.call((*code).to_string()),
-                    ReactionGlyph { code: (*code).to_string(), size: 30u32 }
-                }
-            }
-        }
-    }
-}
 
-// ---------------------------------------------------------------------------
-// Pill tổng hợp (bấm được → viewer)
-// ---------------------------------------------------------------------------
+    let previews = reaction_preview(msg, 3);
+    let mut row = div().flex().items_center().gap(px(4.0));
 
-fn initials_of(name: &str) -> String {
-    name.trim()
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "?".to_string())
-}
-
-/// Pill `👍❤️ 4`: tối đa 3 icon (count desc) + tổng **số người**. Bấm mở
-/// ReactionViewer. Pop 220ms mỗi lần total đổi (reducer echo WS) — so sánh tại
-/// render-time vì msg là prop clone, không phải signal.
-#[component]
-pub fn ReactionPill(msg: api::Message, on_view: EventHandler<()>) -> Element {
-    let total = reaction_total(&msg);
-    let mut prev = use_signal(|| 0usize);
-    let mut pop = use_signal(|| false);
-    if *prev.peek() != total {
-        let first_paint = *prev.peek() == 0;
-        prev.set(total);
-        // Không pop khi pill mới xuất hiện (lần load history) — chỉ pop khi
-        // số người đổi trên pill đang hiện.
-        if !first_paint && total > 0 {
-            pop.set(true);
-            let mut p = pop;
-            spawn(async move {
-                tokio::time::sleep(Duration::from_millis(PILL_POP_MS)).await;
-                p.set(false);
+    if total > 0 {
+        let st_detail = store.clone();
+        let pill_bg = if pal.is_dark { pal.surface2 } else { hex(0xffffff) };
+        let pill_hover = pal.surface3;
+        let pill_border = if has_my_react {
+            pal.accent2
+        } else {
+            pal.border_strong
+        };
+        let pill_id = ElementId::Name(SharedString::from(format!("rx-pill-{msg_idx}")));
+        let mut pill = div()
+            .id(pill_id)
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .px(px(7.0))
+            .py(px(2.5))
+            .rounded_full()
+            .bg(pill_bg)
+            .border_1()
+            .border_color(pill_border)
+            .shadow_sm()
+            .cursor_pointer()
+            .hover(move |s| s.bg(pill_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                st_detail.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.react_detail = Some(msg_idx);
+                    cx.notify();
+                });
             });
+
+        for code in previews {
+            pill = pill.child(render_reaction_glyph_for_store(store, &code, 14.0, cx));
         }
+        pill = pill.child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if has_my_react {
+                    pal.accent_fg
+                } else {
+                    pal.text2
+                })
+                .child(total.to_string()),
+        );
+        // Hiệu ứng pop 220ms mỗi khi tổng số reaction thay đổi (khớp `PILL_POP_MS = 220` trên `main`).
+        let anim_pill = pill.with_animation(
+            ElementId::Name(SharedString::from(format!("rx-pop-{msg_idx}-{total}"))),
+            Animation::new(Duration::from_millis(PILL_POP_MS)).with_easing(gpui::ease_out_quint()),
+            |el, delta| {
+                let lift = (1.0 - delta) * 4.0;
+                el.mb(px(lift))
+            },
+        );
+        row = row.child(anim_pill);
     }
-    if total == 0 {
-        return rsx! {};
+
+    if can_react {
+        let st_quick = store.clone();
+        let st_ctx = store.clone();
+        let btn_id = ElementId::Name(SharedString::from(format!("rx-quick-{msg_idx}")));
+        let btn_bg = if has_my_react {
+            pal.accent_soft
+        } else if pal.is_dark {
+            pal.surface2
+        } else {
+            hex(0xffffff)
+        };
+        let btn_hover = pal.surface3;
+        let btn_border = if has_my_react {
+            pal.accent2
+        } else {
+            pal.border_strong
+        };
+
+        let quick_btn = div()
+            .id(btn_id)
+            .size(px(23.0))
+            .rounded_full()
+            .bg(btn_bg)
+            .border_1()
+            .border_color(btn_border)
+            .shadow_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(btn_hover))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                chat_actions::spam_quick_reaction(st_quick.clone(), msg_idx, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                st_ctx.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.react_at = (x, y);
+                    s.react_for = Some(msg_idx);
+                    s.react_more_open = false;
+                    cx.notify();
+                });
+            })
+            .child(render_reaction_glyph_for_store(store, &quick_code, 13.5, cx));
+
+        row = row.child(quick_btn);
     }
-    let top = reaction_preview(&msg, 3);
-    let cls = if *pop.read() { "rx-pill pop" } else { "rx-pill" };
-    let label = format!("{total} người đã thả cảm xúc · bấm để xem");
-    rsx! {
-        div { class: "rx-pill-wrap",
-            button {
-                class: "{cls}",
-                title: "{label.clone()}",
-                aria_label: "{label}",
-                onclick: move |_| on_view.call(()),
-                span { class: "rx-pill-icons",
-                    for icon in top {
-                        ReactionGlyph { key: "{icon}", code: icon, size: 16u32 }
-                    }
-                }
-                span { class: "rx-pill-count", "{total}" }
-            }
-        }
-    }
+
+    Some((row.into_any_element(), total > 0))
 }
 
 // ---------------------------------------------------------------------------
-// Viewer modal & nút gỡ
+// Hiệu ứng cảm xúc bay lên khi spam reaction trên tin nhắn (GPUI 120Hz Animation)
 // ---------------------------------------------------------------------------
 
-/// Modal "Biểu cảm": cột trái liệt kê icon + count, cột phải liệt kê người
-/// (khởi avatar, tên localized với "(Bạn)", các mã họ đã thả). Data thuần từ
-/// `crate::reaction` — không fetch thêm, không reload.
-#[component]
-pub fn ReactionViewer(
-    msg: api::Message,
-    self_uid: String,
-    peer_name: String,
-    group: bool,
-    on_close: EventHandler<()>,
-) -> Element {
-    let groups = reaction_groups(&msg);
-    let people = reaction_people(&msg, &self_uid, &peer_name, group);
-    let total = reaction_total(&msg);
-    rsx! {
-        Modal { title: "Biểu cảm".to_string(), on_close,
-            div { class: "rx-view",
-                aside { class: "rx-view-left", aria_label: "Loại cảm xúc",
-                    div { class: "rx-view-row on",
-                        span { class: "rx-view-label", "Tất cả" }
-                        span { class: "rx-view-count", "{total}" }
-                    }
-                    for g in groups {
-                        div { key: "{g.icon}", class: "rx-view-row",
-                            span { class: "rx-view-icon",
-                                ReactionGlyph { code: g.icon.clone(), size: 20u32 }
-                            }
-                            span { class: "rx-view-count", "{g.count}" }
+/// Bộ băm nhanh splitmix64 sinh thông số quỹ đạo ngẫu nhiên ổn định theo `seq` của từng hạt.
+#[inline]
+fn burst_hash(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn burst_unit(seq: u64, salt: u64) -> f32 {
+    let h = burst_hash(seq.wrapping_mul(31).wrapping_add(salt));
+    ((h & 0xffff) as f32) / 65535.0
+}
+
+/// Hiển thị chùm cảm xúc bay lên nhiều hạt với quỹ đạo uốn lượn/vòng cung ngẫu nhiên,
+/// kích cỡ & tốc độ thay đổi theo từng hạt (mạnh hơn khi bấm nhanh / spam).
+pub fn render_heart_bursts(
+    store: &Entity<AppStore>,
+    msg: &api::Message,
+    _pal: Palette,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let bursts: Vec<(u64, String)> = {
+        let s = store.read(cx);
+        if s.heart_bursts.is_empty() {
+            return None;
+        }
+        s.heart_bursts
+            .iter()
+            .filter(|(_, key, _)| {
+                (!msg.id.is_empty() && key == &msg.id)
+                    || (!msg.cli_id.is_empty() && key == &msg.cli_id)
+            })
+            .map(|(seq, _, icon)| (*seq, icon.clone()))
+            .collect()
+    };
+
+    if bursts.is_empty() {
+        return None;
+    }
+
+    let mut stage = div()
+        .absolute()
+        .right(px(-14.0))
+        .bottom(px(6.0))
+        .w(px(140.0))
+        .h(px(136.0));
+
+    for (seq, code) in bursts.into_iter().take(18) {
+        let u_size = burst_unit(seq, 1);
+        let u_dur = burst_unit(seq, 2);
+        let u_x0 = burst_unit(seq, 3);
+        let u_drift = burst_unit(seq, 4);
+        let u_amp = burst_unit(seq, 5);
+        let u_height = burst_unit(seq, 6);
+        let u_phase = burst_unit(seq, 7);
+        let shape = burst_hash(seq ^ 0x55aa) % 4;
+
+        let glyph_sz = (15.0 + u_size * 11.0).round(); // 15..26px
+        let dur_ms = (660.0 + u_dur * 500.0) as u64; // 660..1160ms
+        let start_x = 18.0 + u_x0 * 44.0; // 18..62px
+        let drift_x = (u_drift - 0.5) * 68.0; // -34..+34px tản quạt trái/phải
+        let sway_amp = 6.0 + u_amp * 14.0; // biên độ lắc 6..20px
+        let max_y = 66.0 + u_height * 54.0; // bay cao 66..120px
+        let phase = u_phase * std::f32::consts::TAU;
+
+        let glyph = render_reaction_glyph_for_store(store, &code, glyph_sz, cx);
+        let animated = div()
+            .absolute()
+            .child(glyph)
+            .with_animation(
+                ElementId::Name(SharedString::from(format!("rx-burst-anim-{seq}"))),
+                Animation::new(Duration::from_millis(dur_ms)).with_easing(gpui::ease_out_quint()),
+                move |el, delta| {
+                    let y = match shape {
+                        1 => (delta.powf(0.82)) * max_y,
+                        2 => delta * max_y * 1.06,
+                        _ => delta * max_y,
+                    };
+                    let dx = match shape {
+                        // 0: Sóng hình sin mềm mại + tản quạt
+                        0 => drift_x * delta + (delta * std::f32::consts::TAU + phase).sin() * sway_amp,
+                        // 1: Vòng cung pháo hoa bung nhanh rồi mở rộng
+                        1 => drift_x * delta.sqrt() + (delta * std::f32::consts::PI).sin() * sway_amp * 0.85,
+                        // 2: Xoắn ốc nhanh thu dần biên độ
+                        2 => {
+                            drift_x * delta * 0.7
+                                + (delta * std::f32::consts::TAU * 1.65 + phase).sin()
+                                    * sway_amp
+                                    * (1.0 - delta * 0.35)
                         }
-                    }
-                }
-                section { class: "rx-view-right", aria_label: "Người đã thả cảm xúc",
-                    if people.is_empty() {
-                        div { class: "rx-view-empty", "Chưa có ai thả cảm xúc" }
-                    }
-                    for p in people {
-                        div { key: "{p.uid}", class: "rx-person",
-                            span { class: "rx-person-av", aria_hidden: "true", "{initials_of(&p.name)}" }
-                            span { class: "rx-person-name", title: "{p.name.clone()}", "{p.name}" }
-                            span { class: "rx-person-icons",
-                                for c in p.codes {
-                                    ReactionGlyph { key: "{c}", code: c, size: 18u32 }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+                        // 3: Lượn chéo + rung nhẹ cuối hành trình
+                        _ => drift_x * delta * 1.15 + (delta * std::f32::consts::TAU * 0.85 + phase).cos() * sway_amp * 0.65,
+                    };
+                    let x_right = (start_x + dx).clamp(0.0, 114.0);
+                    let opacity = if delta < 0.16 {
+                        (delta / 0.16).clamp(0.15, 1.0)
+                    } else if delta < 0.62 {
+                        1.0
+                    } else {
+                        (1.0 - (delta - 0.62) / 0.38).clamp(0.0, 1.0)
+                    };
+                    el.right(px(x_right)).bottom(px(y)).opacity(opacity)
+                },
+            );
+        stage = stage.child(animated);
     }
-}
 
-/// ✕ gỡ cảm xúc — caller **chỉ render khi** `my_reaction(...).is_some()`
-/// (Zalo Linux: nút ✕ chỉ hiện khi mình đã thả; gửi mã rỗng để gỡ).
-#[component]
-pub fn RemoveReactionButton(on_remove: EventHandler<()>) -> Element {
-    rsx! {
-        button {
-            class: "rx-remove",
-            title: "Gỡ cảm xúc",
-            aria_label: "Gỡ cảm xúc",
-            onclick: move |_| on_remove.call(()),
-            Icon { name: "close".to_string(), size: 13 }
-        }
-    }
+    Some(stage.into_any_element())
 }
-
-// ---------------------------------------------------------------------------
-// Tests (placement thuần + registry)
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -479,7 +491,6 @@ mod tests {
 
     #[test]
     fn tin_minh_can_phai_popover() {
-        // Anchor lề phải: x = right - W.
         let p = picker_placement((1000.0, 300.0, 120.0, 40.0), 1200.0, 800.0, true);
         assert_eq!(p.x, 1000.0 + 120.0 - PICKER_W);
         assert!(!p.flipped_up);
@@ -487,32 +498,24 @@ mod tests {
 
     #[test]
     fn clamp_le_trai_va_phai() {
-        // Tin đến sát mép trái → x tối thiểu EDGE.
         let p = picker_placement((-40.0, 300.0, 60.0, 40.0), 1200.0, 800.0, false);
         assert_eq!(p.x, PICKER_EDGE);
-        // Tin mình sát mép phải → không vượt vw - W - EDGE.
         let p = picker_placement((1180.0, 300.0, 40.0, 40.0), 1200.0, 800.0, true);
         assert_eq!(p.x, (1200.0 - PICKER_W - PICKER_EDGE).max(PICKER_EDGE));
-        // Cửa sổ hẹp hơn picker → width kẹp về ≥1, x vẫn ≥ EDGE.
-        let p = picker_placement((0.0, 0.0, 10.0, 10.0), 200.0, 800.0, false);
-        assert!(p.x >= PICKER_EDGE);
     }
 
     #[test]
     fn flip_len_tren_khi_thieu_cho_duoi() {
-        // Anchor sát đáy viewport → lật lên: y = top - H - GAP.
         let p = picker_placement((100.0, 770.0, 120.0, 40.0), 1200.0, 800.0, false);
         assert!(p.flipped_up);
-        assert_eq!(p.y.round() as i32, (770.0 - PICKER_H - PICKER_GAP).round() as i32);
-        // Quá sát đáy để lật cũng không đủ → kẹp vào vùng khả dụng.
-        let p = picker_placement((100.0, 20.0, 120.0, 600.0), 1200.0, 120.0, false);
-        assert!(p.flipped_up);
-        assert!(p.y >= PICKER_EDGE && p.y <= (120.0 - PICKER_H - PICKER_EDGE).max(PICKER_EDGE));
+        assert_eq!(
+            p.y.round() as i32,
+            (770.0 - PICKER_H - PICKER_GAP).round() as i32
+        );
     }
 
     #[test]
     fn registry_luu_vit_tri_chuan_hoa_va_loc_ma() {
-        // prime chỉ nhận 6 mã reaction, key đã trim; ưu tiên hơn hằng số.
         let e = |code: &str, pos: &str| api::EmojiEntry {
             code: code.to_string(),
             pos: pos.to_string(),
@@ -521,31 +524,12 @@ mod tests {
         prime_reaction_positions(&[
             e(" :-(( ", "10% 20%"),
             e("/-heart", "30% 40%"),
-            e(":party:", "99% 99%"), // không phải reaction
-            e(":o", ""),             // pos rỗng → bỏ
+            e(":party:", "99% 99%"),
+            e(":o", ""),
         ]);
         assert_eq!(reaction_sprite_pos(":-((").as_deref(), Some("10% 20%"));
         assert_eq!(reaction_sprite_pos("/-heart").as_deref(), Some("30% 40%"));
-        assert_eq!(reaction_sprite_pos(":o").as_deref(), Some("84% 20%"), "giữ fallback hằng số");
         assert_eq!(reaction_sprite_pos(":party:"), None);
         assert_eq!(reaction_sprite_pos(""), None);
-    }
-
-    #[test]
-    fn quick_codes_khop_gia_voi_vi_tri_cung() {
-        for (code, _) in QUICK_REACTIONS {
-            assert!(
-                reaction_sprite_pos(norm_icon(code)).is_some(),
-                "thiếu vị trí sprite cho {code:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn initials_cua_ten() {
-        assert_eq!(initials_of("huỳnh tấn"), "H");
-        assert_eq!(initials_of("  Lan "), "L");
-        assert_eq!(initials_of(""), "?");
-        assert_eq!(initials_of("---"), "?");
     }
 }

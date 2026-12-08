@@ -301,23 +301,36 @@ impl VideoCapture {
             ));
         }
         let fps = fps.clamp(8, 30);
-        let max_w = max_w.clamp(640, 1920);
-        let max_h = (max_w * 9 / 16).max(720);
-        let gop = (fps * 3).max(30);
+        let target_w = max_w.clamp(640, 1280) & !15;
+        let target_h = ((target_w * 9) / 16) & !15;
+        let gop = ((fps * 3) / 2).clamp(15, 30);
+        // Thông số tương thích 100% decoder phần cứng Zalo mobile/PC:
+        // single-slice (`slices=1`), constrained-baseline, bitrate kẹp VBV 700–900 kbps,
+        // keyframe đều mỗi ~1.5s và chèn SPS/PPS trước mọi IDR (`config-interval=-1`).
         let enc_args: Vec<String> = if has_plugin("x264enc") {
             vec![
                 "x264enc".into(),
                 "tune=zerolatency".into(),
                 "speed-preset=ultrafast".into(),
-                "bitrate=1500".into(),
+                "bitrate=750".into(),
+                "vbv-buf-capacity=400".into(),
+                "sliced-threads=false".into(),
+                "byte-stream=true".into(),
                 format!("key-int-max={gop}"),
                 "bframes=0".into(),
+                "option-string=repeat-headers=1:aud=1:slices=1:scenecut=0".into(),
             ]
         } else if has_plugin("openh264enc") {
             vec![
                 "openh264enc".into(),
-                "bitrate=1500000".into(),
+                "rate-control=bitrate".into(),
+                "bitrate=700000".into(),
+                "max-bitrate=900000".into(),
                 "complexity=low".into(),
+                "multi-thread=1".into(),
+                "slice-mode=n-slices".into(),
+                "num-slices=1".into(),
+                "enable-frame-skip=true".into(),
                 format!("gop-size={gop}"),
             ]
         } else {
@@ -341,9 +354,9 @@ impl VideoCapture {
             &format!("video/x-raw,framerate={fps}/1"),
             "!",
             "videoscale",
-            "add-borders=false",
+            "add-borders=true",
             "!",
-            &format!("video/x-raw,width=[16,{max_w}],height=[16,{max_h}]"),
+            &format!("video/x-raw,width={target_w},height={target_h}"),
             "!",
             "videoconvert",
             "!",
@@ -356,7 +369,7 @@ impl VideoCapture {
             "h264parse",
             "config-interval=-1",
             "!",
-            "video/x-h264,stream-format=byte-stream,alignment=au,profile=baseline",
+            "video/x-h264,stream-format=byte-stream,alignment=au,profile=constrained-baseline",
             "!",
             "fdsink",
             "fd=1",

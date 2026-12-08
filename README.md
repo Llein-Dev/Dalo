@@ -1,6 +1,6 @@
 # zalux-r
 
-Zalo desktop client cho Linux, viết bằng **Dioxus 0.7 + WebKitGTK**.
+Zalo desktop client cho Linux (và đa nền tảng), viết 100% bằng **GPUI (Rust GPU UI)** — không WebView, không GTK/WebKitGTK.
 Backend `zalo-core` + `zalo-media` + `zalo-app` được vendor sẵn trong `crates/`,
 không cần repo Zalo Linux để build hoặc chạy.
 
@@ -12,9 +12,7 @@ Giao diện tối, gọn, title bar native của OS, 3 pane: hội thoại, chat
 cargo run
 ```
 
-Cửa sổ native (webkit2gtk 4.1). Không cần `dx` khi dev.
-App dùng title bar native của OS (qua `GTK_CSD=0` + bỏ GTK HeaderBar của tao),
-nên thanh tiêu đề mảnh và theo theme KWin/GNOME.
+Cửa sổ GPU native (Wayland/X11 + Vulkan, 120Hz, 1 tiến trình duy nhất ~60–80 MB PSS, hỗ trợ bộ gõ tiếng Việt `fcitx5` Wayland). App dùng thanh tiêu đề native của OS (`WindowDecorations::Server`), tự ăn theo theme KWin/GNOME.
 
 Cửa sổ đăng nhập là dạng dọc 400x640 (QR full-bleed, không card bao ngoài).
 Sau khi đăng nhập, cửa sổ tự mở rộng 1180x780. Khi hẹp, panel thông tin tự ẩn;
@@ -23,7 +21,7 @@ dưới 760px sidebar thu gọn. Chiều cao thấp (<620px) giảm padding và 
 ## Cấu trúc
 
 ```
-src/                  UI Dioxus (main.rs, api.rs, ui/*)
+src/                  UI GPUI (main.rs, api.rs, app/*, ui/*, system/*)
 crates/zalo-core/     protocol: login, crypto, HTTP envelope, WS, sync-v2, call
 crates/zalo-media/    Opus, H.264 (ffmpeg/v4l2), thiết bị âm thanh
 crates/zalo-app/      AppCore, WS realtime, sync, call 1-1, video, gọi nhóm
@@ -41,17 +39,17 @@ từ sidebar → `SystemManager::set_unread`):
 | Mặt | Cơ chế | Nơi hiện |
 | --- | --- | --- |
 | Icon dock/taskbar/app | `com.canonical.Unity.LauncherEntry.Update` trên session DBus (`src/system/dock_badge.rs`) — payload `{count: int64, count-visible: bool}` từ `application://zalux-r.desktop`, path `/com/canonical/unity/launcherentry/<pid>` | GNOME (Dash-to-Dock, Ubuntu Dock, Dash-to-Panel), KDE Plasma taskbar, Plank, Latte, COSMIC — **X11 lẫn Wayland** |
-| Tray | bake pixel badge 32 px vào AppIndicator icon (`src/system/tray.rs`) | GNOME + extension appindicator, KDE, Xfce… |
+| Tray | bake pixel badge 32 px vào StatusNotifierItem DBus thuần (`ksni`, không GTK — `src/system/tray.rs`) | GNOME + extension appindicator, KDE, Xfce… |
 | Icon cửa sổ | bake pixel badge 64 px (`win.setIcon` của Electron) | taskbar/alt-tab X11; trên Wayland shell lấy icon từ desktop entry nên mặt này vô hình |
 
-Realtime: `use_effect` trên signal `ui.threads` gọi `set_unread` mỗi khi danh
+Realtime: `RootShell` quan sát `Entity<AppStore>` gọi `SystemManager::set_unread` mỗi khi danh
 sách hội thoại đổi; publisher dock badge đọc static chung mỗi 400 ms và chỉ
 emit khi số đổi (không stale). Dock (Dash-to-Dock/Ubuntu Dock) restart → thread
 resync nghe `NameOwnerChanged` của `com.canonical.Unity` và re-emit ngay.
 
 Để dock gắn badge đúng icon app, app phải có identity: `src/system/appicon.rs`
 cài user-scope `$XDG_DATA_HOME/applications/zalux-r.desktop` (id + `StartupWMClass=zalux-r`
-trùng WM_CLASS/app_id GTK từ tên binary) + icon hicolor 256 px, idempotent,
+trùng app_id Wayland/WM_CLASS "zalux-r" của cửa sổ GPUI) + icon hicolor 256 px, idempotent,
 không đè file người khác. Tắt: `ZALUX_NO_DESKTOP_INSTALL=1`. Không có identity
 thì GNOME coi cửa sổ là app `window:<n>` và không match được badge.
 
@@ -115,12 +113,12 @@ cargo test -p zalo-app
 | Thành viên nhóm, đổi tên nhóm | Hoạt động (`group/getmg-v2`, `group/updateinfo`) |
 | Bình chọn nhóm | Hoạt động (`group_poll` 12080..12089: tạo/vote/chi tiết/thêm lựa chọn/khoá) |
 | Ghi chú nhóm | Chưa có API |
-| Thông báo desktop / tray / badge dock | Hoạt động (`src/system/`: notification DBus + AppIndicator tray bake + Unity LauncherEntry dock badge) |
+| Thông báo desktop / tray / badge dock | Hoạt động (`src/system/`: notification DBus + ksni DBus SNI tray bake + Unity LauncherEntry dock badge) |
 | Ẩn hội thoại + mật mã 4 chữ số | Ẩn server (`hiddenconvers`) + mật mã cục bộ (salt+hash SQLite); hội thoại ẩn có mật mã tìm được qua search |
 | Multi-select | Bản gốc cũng chưa có API (đã bỏ khỏi menu) |
 
 `call_engine`/`sync` trong `zalo-app` không phụ thuộc Tauri: trạng thái và event đi qua
-`AppCore` (`emit("call-state")`, `emit("sync-progress")`), nên dùng chung cho Dioxus lẫn sidecar.
+`AppCore` (`emit("call-state")`, `emit("sync-progress")`), nên dùng chung cho GPUI lẫn sidecar.
 
 ## Ghi chú
 

@@ -7,8 +7,8 @@
   <project_license>MIT</project_license>
   <description>
     <p>
-      Zalux Rush is a lightweight, high-refresh native Rust desktop client for Zalo
-      built on Dioxus Desktop, featuring 1-1 and group audio/video calls, full sync-v2
+      Zalux Rush is a native 120Hz GPU-accelerated Rust desktop client for Zalo
+      built on GPUI, featuring 1-1 and group audio/video calls, full sync-v2
       history synchronization, ZStyle/RTF rendering, interactive group polls, and
       floating incoming call alerts.
     </p>

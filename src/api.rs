@@ -432,6 +432,26 @@ fn sticker_sprite_cache() -> &'static Mutex<StickerSpriteCache> {
     STICKER_SPRITE_CACHE.get_or_init(|| Mutex::new(StickerSpriteCache::new()))
 }
 
+/// Tải trực tiếp bytes dải sprite sticker động (`sprite?eid={id}&size=130`) không qua base64.
+pub async fn sticker_sprite_raw_bytes(id: i64) -> Option<(Vec<u8>, u32)> {
+    if id <= 0 {
+        return None;
+    }
+    let lease = img_lock(&format!("stk-sprite:{id}"));
+    let _guard = lease.lock.lock().await;
+    let (path, w, h) = core().sticker_sprite_raw(id).await.ok()?;
+    let frames = if h > 0 {
+        ((w as f64) / (h as f64)).round().max(1.0) as u32
+    } else {
+        1
+    };
+    if frames < 2 {
+        return None;
+    }
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    Some((bytes, frames))
+}
+
 /// Tải và cache thông tin sprite sticker động (mỗi `id` chỉ probe 1 lần trong giới hạn cache).
 pub async fn sticker_sprite_meta(id: i64) -> Option<StickerSpriteMeta> {
     if id <= 0 {
@@ -1079,7 +1099,7 @@ pub fn message_from_row(v: &Value) -> Message {
     let kind = str_of(v, "msg_type");
     let content = str_of(v, "content");
     let c = parse_jsonish(&content);
-    let text = str_of(v, "text");
+    let mut text = str_of(v, "text");
     let mut attachment: Option<Attachment> = None;
     let mut sticker: Option<(i64, i64)> = None;
 
@@ -1117,13 +1137,57 @@ pub fn message_from_row(v: &Value) -> Message {
     match kind.as_str() {
         "chat.photo" | "chat.doodle" | "chat.gif" | "chat.video.msg" | "chat.video" => {
             let thumb = str_of(&c, "thumb");
-            let mut href = str_of(&c, "href");
-            if href.is_empty() {
-                href = str_of(&c, "hdUrl");
-            }
-            if href.is_empty() {
-                href = str_of(&c, "rawUrl");
-            }
+            let is_photo = matches!(kind.as_str(), "chat.photo" | "chat.doodle");
+            let params_obj: Option<Value> = match c.get("params") {
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s).ok(),
+                Some(v @ Value::Object(_)) => Some(v.clone()),
+                _ => None,
+            };
+            let pick_http = |v: Option<&Value>, k: &str| -> String {
+                v.and_then(|o| o.get(k))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                    .unwrap_or("")
+                    .to_string()
+            };
+            // Với ảnh (`chat.photo`/`chat.doodle`): ưu tiên URL HD gốc (`hdUrl` / `params.hd` /
+            // `oriUrl` / `rawUrl`) trước `href` để Lightbox & Tải về luôn nhận ảnh sắc nét nhất
+            // (tránh tải nhầm bản nén `f20-zpc` khi đã có bản HD `b-f11-zpc`).
+            let mut href = if is_photo {
+                let mut best = pick_http(Some(&c), "hdUrl");
+                if best.is_empty() {
+                    best = pick_http(params_obj.as_ref(), "hd");
+                }
+                if best.is_empty() {
+                    best = pick_http(params_obj.as_ref(), "hdUrl");
+                }
+                if best.is_empty() {
+                    best = pick_http(Some(&c), "oriUrl");
+                }
+                if best.is_empty() {
+                    best = pick_http(params_obj.as_ref(), "oriUrl");
+                }
+                if best.is_empty() {
+                    best = pick_http(Some(&c), "rawUrl");
+                }
+                if best.is_empty() {
+                    best = pick_http(params_obj.as_ref(), "rawUrl");
+                }
+                if best.is_empty() {
+                    best = str_of(&c, "href");
+                }
+                best
+            } else {
+                let mut h = str_of(&c, "href");
+                if h.is_empty() {
+                    h = str_of(&c, "hdUrl");
+                }
+                if h.is_empty() {
+                    h = str_of(&c, "rawUrl");
+                }
+                h
+            };
             if href.is_empty() && content.starts_with("http") {
                 href = content.clone();
             }
@@ -1379,21 +1443,34 @@ pub fn message_from_row(v: &Value) -> Message {
                 let thumb = str_of(&c, "thumb");
                 let href = str_of(&c, "href");
                 if !href.is_empty() || !thumb.is_empty() {
+                    let user_msg_title = str_of(&c, "title");
+                    let media_title = str_of(&params, "mediaTitle");
+                    let desc = str_of(&c, "description");
+                    let src_host = str_of(&params, "src");
+                    // Với `recommened.link`: `content.title` là NỘI DUNG TIN NHẮN người dùng gõ
+                    // (kèm @mention, URL, xuống dòng `\n`), còn `params.mediaTitle` là TIÊU ĐỀ thẻ link.
+                    if action.eq_ignore_ascii_case("recommened.link") && !user_msg_title.is_empty() {
+                        text = user_msg_title.clone();
+                    }
+                    let card_title = if !media_title.is_empty() {
+                        media_title
+                    } else if !user_msg_title.is_empty() && user_msg_title != text {
+                        user_msg_title
+                    } else if !src_host.is_empty() {
+                        src_host
+                    } else if !text.is_empty() {
+                        text.clone()
+                    } else {
+                        href.clone()
+                    };
                     attachment = Some(Attachment {
                         kind: "link".into(),
                         url: href,
                         thumb,
                         href: String::new(),
-                        title: {
-                            let t = str_of(&c, "title");
-                            if t.is_empty() {
-                                text.clone()
-                            } else {
-                                t
-                            }
-                        },
+                        title: card_title,
                         size: 0,
-                        detail: str_of(&c, "description"),
+                        detail: desc,
                     });
                 }
             }
@@ -1525,6 +1602,12 @@ pub fn message_from_event(v: &Value) -> Message {
         "from": v.get("from").cloned().unwrap_or(json!("them")),
         "text": v.get("text").cloned().unwrap_or(json!("")),
         "sender": v.get("sender").cloned().unwrap_or(json!("")),
+        "senderUid": v
+            .get("senderUid")
+            .or_else(|| v.get("sender_uid"))
+            .or_else(|| v.get("uidFrom"))
+            .cloned()
+            .unwrap_or(json!("")),
         "ts": v.get("ts").cloned().unwrap_or(json!(0)),
         "msg_type": v.get("msg_type").cloned().unwrap_or(json!("")),
         "content": v.get("content").cloned().unwrap_or(json!("")),
@@ -1834,7 +1917,7 @@ pub fn prewarm_older(tid: String, before_ts: i64) {
             return;
         }
     }
-    tokio::task::spawn_blocking(move || {
+    crate::app::tokio_rt().spawn_blocking(move || {
         let Ok(vals) = core().history_local(&tid, Some(before_ts), None, OLDER_PAGE_LIMIT as u32) else {
             return;
         };
@@ -1854,7 +1937,7 @@ pub fn prewarm_top_threads(tids: Vec<String>) {
     if tids.is_empty() {
         return;
     }
-    tokio::task::spawn_blocking(move || {
+    crate::app::tokio_rt().spawn_blocking(move || {
         for tid in tids.into_iter().take(6) {
             if tid.is_empty() {
                 continue;
@@ -2073,15 +2156,22 @@ pub async fn send_text_styled(
 }
 
 pub async fn mark_seen(tid: &str) -> Result<(), String> {
-    let tid = tid.to_string();
     let cfg = crate::system::window_state::settings();
+    if cfg.hide_delivered && cfg.hide_seen {
+        tracing::debug!("[privacy] blocked deliveredv2 + seenv2 for thread={tid}");
+        return Ok(());
+    }
+    let tid = tid.to_string();
     tokio::spawn(async move {
         if !cfg.hide_delivered {
             core().mark_delivered(&tid, &[]).await.ok();
+        } else {
+            tracing::debug!("[privacy] blocked deliveredv2 for thread={tid}");
         }
         if !cfg.hide_seen {
             core().mark_seen(&tid, &[]).await.map(|_| ())
         } else {
+            tracing::debug!("[privacy] blocked seenv2 for thread={tid}");
             Ok(())
         }
     })
@@ -2093,6 +2183,7 @@ pub async fn mark_seen(tid: &str) -> Result<(), String> {
 /// (tôn trọng cài đặt Riêng tư `hide_delivered`).
 pub async fn mark_delivered_bg(tid: &str) {
     if crate::system::window_state::settings().hide_delivered {
+        tracing::debug!("[privacy] blocked background deliveredv2 for thread={tid}");
         return;
     }
     let _ = core().mark_delivered(tid, &[]).await;
@@ -2892,10 +2983,170 @@ pub struct HiddenMsgItem {
     pub mine: bool,
     pub hidden: bool,
     pub trashed: bool,
+    pub recalled: bool,
     pub msg_type: String,
+    pub orig_type: String,
     pub file_title: String,
     pub file_url: String,
     pub file_size: i64,
+    pub media_url: String,
+    pub media_thumb: String,
+    pub media_is_video: bool,
+}
+
+fn extract_captured_payload(
+    msg_type: &str,
+    raw_text: &str,
+    content: &str,
+) -> (String, String, String, String, i64, String, String, bool) {
+    let mut text = raw_text.trim().to_string();
+    let mut orig_type = String::new();
+    let mut file_title = String::new();
+    let mut file_url = String::new();
+    let mut file_size = 0i64;
+    let mut media_url = String::new();
+    let mut media_thumb = String::new();
+    let mut media_is_video = false;
+
+    let parse_inner = |cv: &Value,
+                       effective_type: &str,
+                       text: &mut String,
+                       file_title: &mut String,
+                       file_url: &mut String,
+                       file_size: &mut i64,
+                       media_url: &mut String,
+                       media_thumb: &mut String,
+                       media_is_video: &mut bool| {
+        let t_txt = str_of(cv, "text");
+        if !t_txt.trim().is_empty() && t_txt.trim() != "Tin nhắn đã được thu hồi" {
+            *text = t_txt.trim().to_string();
+        }
+        let href = str_of(cv, "href");
+        let title = str_of(cv, "title");
+        let desc = str_of(cv, "description");
+        let thumb = str_of(cv, "thumb");
+        let params_raw = str_of(cv, "params");
+        let params_v = serde_json::from_str::<Value>(&params_raw).ok();
+
+        let is_file = effective_type == "share.file"
+            || effective_type == "chat.file"
+            || (!href.is_empty() && href.contains("dlfl.vn"));
+        let is_video = effective_type == "chat.video.msg"
+            || href.to_ascii_lowercase().contains(".mp4")
+            || href.contains("video");
+        let is_photo = effective_type == "chat.photo"
+            || effective_type == "chat.gif"
+            || (!href.is_empty() && !is_file && !is_video && (href.contains("zdn.vn") || !thumb.is_empty()));
+
+        if is_file && !href.is_empty() {
+            *file_url = href.clone();
+            *file_title = if title.trim().is_empty() {
+                "Tệp đính kèm".to_string()
+            } else {
+                title.trim().to_string()
+            };
+            if let Some(pv) = params_v.as_ref() {
+                *file_size = num_of(pv, "fileSize");
+            }
+        } else if is_video && (!href.is_empty() || !thumb.is_empty()) {
+            *media_is_video = true;
+            *media_url = if !href.is_empty() { href.clone() } else { thumb.clone() };
+            *media_thumb = thumb.clone();
+        } else if is_photo && (!href.is_empty() || !thumb.is_empty()) {
+            let hd = params_v
+                .as_ref()
+                .map(|pv| {
+                    for k in ["hd", "hdUrl", "oriUrl", "rawUrl"] {
+                        let u = str_of(pv, k);
+                        if !u.is_empty() {
+                            return u;
+                        }
+                    }
+                    String::new()
+                })
+                .unwrap_or_default();
+            *media_url = if !hd.is_empty() {
+                hd
+            } else if !href.is_empty() {
+                href.clone()
+            } else {
+                thumb.clone()
+            };
+            *media_thumb = if !thumb.is_empty() {
+                thumb.clone()
+            } else {
+                media_url.clone()
+            };
+        }
+
+        if text.is_empty() || text == "Tin nhắn đã được thu hồi" {
+            if !title.trim().is_empty() {
+                *text = title.trim().to_string();
+            } else if !desc.trim().is_empty() {
+                *text = desc.trim().to_string();
+            }
+        }
+    };
+
+    if let Ok(cv) = serde_json::from_str::<Value>(content) {
+        let ot = str_of(&cv, "orig_text");
+        if !ot.trim().is_empty() && ot.trim() != "Tin nhắn đã được thu hồi" {
+            text = ot.trim().to_string();
+        }
+        orig_type = str_of(&cv, "orig_type");
+        let orig_content = str_of(&cv, "orig_content");
+        if !orig_content.trim().is_empty() {
+            if let Ok(ocv) = serde_json::from_str::<Value>(&orig_content) {
+                let eff = if !orig_type.is_empty() {
+                    orig_type.as_str()
+                } else {
+                    msg_type
+                };
+                parse_inner(
+                    &ocv,
+                    eff,
+                    &mut text,
+                    &mut file_title,
+                    &mut file_url,
+                    &mut file_size,
+                    &mut media_url,
+                    &mut media_thumb,
+                    &mut media_is_video,
+                );
+            }
+        }
+        let eff_top = if !orig_type.is_empty() {
+            orig_type.as_str()
+        } else {
+            msg_type
+        };
+        parse_inner(
+            &cv,
+            eff_top,
+            &mut text,
+            &mut file_title,
+            &mut file_url,
+            &mut file_size,
+            &mut media_url,
+            &mut media_thumb,
+            &mut media_is_video,
+        );
+    }
+
+    if text == "Tin nhắn đã được thu hồi" {
+        text.clear();
+    }
+
+    (
+        text,
+        orig_type,
+        file_title,
+        file_url,
+        file_size,
+        media_url,
+        media_thumb,
+        media_is_video,
+    )
 }
 
 pub fn set_message_hidden(
@@ -2924,77 +3175,175 @@ pub fn set_message_trashed(
         .map(|_| ())
 }
 
+pub use zalo_app::db::ThreadInteractionStat;
+
+fn parse_hidden_msg_item(v: Value) -> Option<HiddenMsgItem> {
+    let msg_type = str_of(&v, "msg_type");
+    let content = str_of(&v, "content");
+    let raw_text = str_of(&v, "text");
+    let hidden = bool_of(&v, "hidden");
+    let trashed = bool_of(&v, "trashed");
+    let recalled = bool_of(&v, "recalled") || msg_type == "chat.undo" || msg_type == "recall";
+    let (
+        text,
+        orig_type,
+        file_title,
+        file_url,
+        file_size,
+        media_url,
+        media_thumb,
+        media_is_video,
+    ) = extract_captured_payload(&msg_type, &raw_text, &content);
+
+    if recalled
+        && !trashed
+        && !hidden
+        && text.is_empty()
+        && file_url.is_empty()
+        && media_url.is_empty()
+        && orig_type.is_empty()
+    {
+        return None;
+    }
+
+    let msg_id = {
+        let a = str_of(&v, "msg_id");
+        if !a.is_empty() { a } else { str_of(&v, "msgId") }
+    };
+    let cli_id = {
+        let a = str_of(&v, "cli_msg_id");
+        if !a.is_empty() { a } else { str_of(&v, "cliMsgId") }
+    };
+    let mine = bool_of(&v, "mine") || str_of(&v, "from") == "me";
+    Some(HiddenMsgItem {
+        thread_id: str_of(&v, "thread_id"),
+        msg_id,
+        cli_id,
+        sender: str_of(&v, "sender"),
+        text,
+        ts: num_of(&v, "ts"),
+        mine,
+        hidden,
+        trashed,
+        recalled,
+        msg_type,
+        orig_type,
+        file_title,
+        file_url,
+        file_size,
+        media_url,
+        media_thumb,
+        media_is_video,
+    })
+}
+
 pub fn hidden_or_trashed_messages(limit: usize) -> Vec<HiddenMsgItem> {
     core()
         .hidden_or_trashed_messages(limit)
         .into_iter()
-        .map(|v| {
-            let msg_type = str_of(&v, "msg_type");
-            let content = str_of(&v, "content");
-            let mut file_title = String::new();
-            let mut file_url = String::new();
-            let mut file_size = 0i64;
-            if let Ok(cv) = serde_json::from_str::<Value>(&content) {
-                let href = str_of(&cv, "href");
-                let title = str_of(&cv, "title");
-                let is_file = msg_type == "share.file"
-                    || msg_type == "chat.file"
-                    || (!href.is_empty() && href.contains("dlfl.vn"));
-                if is_file && !href.is_empty() {
-                    file_url = href;
-                    file_title = if title.is_empty() {
-                        "Tệp đính kèm".to_string()
-                    } else {
-                        title
-                    };
-                    if let Ok(pv) = serde_json::from_str::<Value>(&str_of(&cv, "params")) {
-                        file_size = num_of(&pv, "fileSize");
-                    }
-                }
-            }
-            let msg_id = {
-                let a = str_of(&v, "msg_id");
-                if !a.is_empty() { a } else { str_of(&v, "msgId") }
-            };
-            let cli_id = {
-                let a = str_of(&v, "cli_msg_id");
-                if !a.is_empty() { a } else { str_of(&v, "cliMsgId") }
-            };
-            let mine = bool_of(&v, "mine") || str_of(&v, "from") == "me";
-            HiddenMsgItem {
-                thread_id: str_of(&v, "thread_id"),
-                msg_id,
-                cli_id,
-                sender: str_of(&v, "sender"),
-                text: str_of(&v, "text"),
-                ts: num_of(&v, "ts"),
-                mine,
-                hidden: bool_of(&v, "hidden"),
-                trashed: bool_of(&v, "trashed"),
-                msg_type,
-                file_title,
-                file_url,
-                file_size,
-            }
-        })
+        .filter_map(parse_hidden_msg_item)
         .collect()
 }
 
-/// Lưu media Zalo (ảnh/video/tệp/sticker) về `<data_dir>/downloads` — backend
-/// tự chặn host lạ (chỉ CDN `.zdn.vn`/`.zadn.vn`, https). Trả đường dẫn đã lưu.
-pub async fn save_media(url: &str, name_hint: &str) -> Result<String, String> {
+pub fn recalled_messages_page(before_ts: Option<i64>, limit: usize) -> (Vec<HiddenMsgItem>, usize) {
+    let (rows, total) = core().recalled_messages_page(before_ts, limit);
+    let items = rows.into_iter().filter_map(parse_hidden_msg_item).collect();
+    (items, total)
+}
+
+pub fn thread_interaction_stats() -> HashMap<String, ThreadInteractionStat> {
+    core()
+        .thread_interaction_stats()
+        .into_iter()
+        .map(|s| (s.thread_id.clone(), s))
+        .collect()
+}
+
+/// Lưu media Zalo vào kho quản lý theo tài khoản & hội thoại (`accounts/<uid>/files/<tid>/<key>/<name>`),
+/// hỗ trợ tải streaming không giới hạn 32MB.
+pub async fn save_media_for_thread(
+    thread_id: &str,
+    msg_id: &str,
+    kind: &str,
+    url: &str,
+    name_hint: &str,
+) -> Result<String, String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("Tin nhắn không có link để lưu".into());
     }
-    let path = core().save_original(url, name_hint).await?;
+    let path = core()
+        .save_for_thread(thread_id, msg_id, kind, url, name_hint)
+        .await?;
     Ok(path.to_string_lossy().to_string())
 }
 
-/// File đã từng tải về máy (trong `downloads/`) theo (title, href) —
-/// bubble tệp dùng để mở trực tiếp file local thay vì tải lại link remote.
+/// Giữ chữ ký cũ tương thích mọi caller: lưu vào kho tài khoản hiện tại.
+pub async fn save_media(url: &str, name_hint: &str) -> Result<String, String> {
+    save_media_for_thread("", "", "", url, name_hint).await
+}
+
+/// Xuất (Save As) media/tệp ra đường dẫn do người dùng chọn (ưu tiên copy từ kho tài khoản nếu đã tải).
+pub async fn export_media_to_path(
+    thread_id: &str,
+    url: &str,
+    dest_path: &std::path::Path,
+) -> Result<String, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("Tin nhắn không có link để tải".into());
+    }
+    let path = core()
+        .export_media_to_path(thread_id, url, dest_path)
+        .await?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+/// Đề xuất tên tệp không trùng (`ten (1).ext`, `ten (2).ext`…) trong thư mục tải xuống mặc định.
+pub fn next_download_file_name(dir: &std::path::Path, desired_name: &str) -> String {
+    zalo_app::media::next_available_download_path(dir, desired_name)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| desired_name.to_string())
+}
+
+/// File đã từng tải về máy trong kho tài khoản (`local_files`, fallback `downloads/` cũ).
 pub async fn lookup_saved_file(title: &str, href: &str) -> Option<String> {
     core().saved_file(title, href)
+}
+
+/// Thống kê dung lượng sử dụng của tài khoản hiện tại + dung lượng ổ đĩa.
+pub fn storage_summary() -> zalo_app::media::AccountStorageSummary {
+    core().storage_summary()
+}
+
+/// Dọn dữ liệu tệp/ảnh cục bộ của các hội thoại đã chọn (TUYỆT ĐỐI không xoá tin nhắn DB).
+pub fn clear_account_storage(
+    thread_ids: &[String],
+    scope: &str,
+    clear_thumbs: bool,
+    clear_legacy: bool,
+) -> (usize, u64) {
+    core().clear_account_storage(thread_ids, scope, clear_thumbs, clear_legacy)
+}
+
+/// Bảo trì nền mặc định 1 lần (không chặn UI, không cần người dùng bấm nút):
+/// - Chuyển các tệp cũ trong `downloads/` vào đúng thư mục riêng từng hội thoại `accounts/<uid>/files/<tid>/`.
+/// - Nâng cấp index gọn, dọn telemetry `propertyExt` vô nghĩa và `VACUUM` DB.
+pub fn run_background_storage_maintenance() {
+    let c = core();
+    let moved = c.migrate_legacy_downloads();
+    if moved > 0 {
+        tracing::info!("[storage] đã chuyển {moved} tệp cũ vào thư mục riêng theo hội thoại");
+    }
+    if let Some((before, after)) = c.db.optimize_storage_if_needed() {
+        tracing::info!(
+            "[db] tối ưu dung lượng nền hoàn tất: {:.1} MB → {:.1} MB (giảm {:.1} MB)",
+            before as f64 / 1_048_576.0,
+            after as f64 / 1_048_576.0,
+            before.saturating_sub(after) as f64 / 1_048_576.0
+        );
+    }
 }
 
 /// Link preview (endpoint 11285 `/api/message/parselink`) cho URL trong tin
@@ -3063,6 +3412,12 @@ pub async fn toggle_thread_label(tid: &str, is_group: bool, label_id: i64) -> Re
     }
     let prefix = if is_group { "g" } else { "u" };
     let key = format!("{prefix}{tid}");
+    // Chuẩn Zalo Web (`zdb.label`): nhóm dùng tiền tố `"g{tid}"`, 1-1 dùng `"{tid}"`.
+    let push_key = if is_group {
+        format!("g{tid}")
+    } else {
+        tid.to_string()
+    };
     for lb in state.labels.iter_mut() {
         if lb.id == label_id {
             if let Some(pos) = lb
@@ -3072,18 +3427,27 @@ pub async fn toggle_thread_label(tid: &str, is_group: bool, label_id: i64) -> Re
             {
                 lb.conversations.remove(pos);
             } else {
-                lb.conversations.push(tid.to_string());
+                lb.conversations.push(push_key.clone());
             }
         }
     }
+    save_conversation_labels(state.labels).await
+}
+
+/// Lưu toàn bộ danh sách thẻ phân loại (`convlabel/update`) lên server Zalo (thêm / đổi tên / đổi màu / xoá).
+pub async fn save_conversation_labels(labels: Vec<ConvLabel>) -> Result<LabelState, String> {
+    let mut state = cached_labels();
+    state.labels = labels;
     let arr: Vec<Value> = state
         .labels
         .iter()
-        .map(|lb| {
+        .enumerate()
+        .map(|(offset, lb)| {
             json!({
                 "id": lb.id,
                 "text": lb.text,
                 "color": lb.color,
+                "offset": offset,
                 "conversations": lb.conversations,
             })
         })
@@ -5113,6 +5477,23 @@ pub fn emoji_sprite_bytes() -> Option<(&'static str, Vec<u8>)> {
     (!bytes.is_empty()).then_some((meta.mime, bytes))
 }
 
+/// Giải mã chuỗi `pos` dạng CSS phần trăm (`"12.00% 45.00%"`) thành `(col, row)` trên
+/// lưới `EMOJI_SPRITE_META` và trả byte PNG 64×64 của ô emoji (dùng trực tiếp cho GPUI).
+pub fn emoji_cell_png_for_pos(pos: &str) -> Option<Vec<u8>> {
+    let meta = EMOJI_SPRITE_META.get()?;
+    if meta.cols == 0 || meta.rows == 0 {
+        return None;
+    }
+    let (xp, yp) = parse_pos_pct(pos)?;
+    let col = ((xp / 100.0) * (meta.cols.saturating_sub(1) as f64))
+        .round()
+        .clamp(0.0, meta.cols.saturating_sub(1) as f64) as u32;
+    let row = ((yp / 100.0) * (meta.rows.saturating_sub(1) as f64))
+        .round()
+        .clamp(0.0, meta.rows.saturating_sub(1) as f64) as u32;
+    emoji_cell_png(col, row)
+}
+
 /// URL ảnh PNG 64×64 của từng ô emoji đơn lẻ (`/zasset/ecell/<col>_<row>.png`),
 /// giúp tránh hoàn toàn lỗi WebKitGTK/Cairo thrash bộ nhớ đệm khi scale cả tấm
 /// sprite 3264×2624 ở nhiều kích thước khác nhau (15px reaction vs 18-20px text).
@@ -5203,8 +5584,10 @@ pub fn thumbs_dir() -> Option<std::path::PathBuf> {
     zalo_app::default_data_dir().ok().map(|d| d.join("thumbs"))
 }
 
-/// Lấy byte ảnh thumbnail (avatar/ảnh) từ cache đĩa hoặc tải qua `AppCore::photo_thumb`.
-pub async fn photo_thumb_bytes(url: &str, width: u32) -> Option<Vec<u8>> {
+/// Lấy byte ảnh gốc tối ưu tốc độ (zero re-encode) từ cache đĩa hoặc tải qua `AppCore::photo_raw`.
+/// Tham số `_width` giữ nguyên chữ ký tương thích; việc scale theo cỡ đích do `media_cache` thực hiện
+/// 1 lượt duy nhất trong RAM (và giữ 100% độ phân giải gốc khi `width == 0`).
+pub async fn photo_thumb_bytes(url: &str, _width: u32) -> Option<Vec<u8>> {
     let url = url.trim();
     if url.is_empty() || url.split('?').next().unwrap_or(url).ends_with("/default") {
         return None;
@@ -5221,8 +5604,7 @@ pub async fn photo_thumb_bytes(url: &str, width: u32) -> Option<Vec<u8>> {
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return None;
     }
-    let path = core().photo_thumb(url, width).await.ok()?;
-    tokio::fs::read(path).await.ok()
+    core().photo_raw(url).await.ok()
 }
 
 pub fn send2me_id() -> Option<String> {
@@ -5502,47 +5884,6 @@ pub async fn emoji_pack() -> EmojiPack {
                     .or_insert_with(|| e.pos.clone());
             }
         }
-        // Ưu tiên bộ sprite emoticon bản địa của Zalo (hàng 82%–84%) cho các biểu cảm quen thuộc
-        // để hiển thị đồng nhất với Zalo PC/Mobile thay vì icon Unicode nhỏ lạc bộ.
-        const ZALO_NATIVE_SPRITES: &[(&str, &str)] = &[
-            ("😂", ":))"),
-            ("😄", ":D"),
-            ("🙂", ":)"),
-            ("😆", ":>"),
-            ("😉", ";-)"),
-            ("😎", "B-)"),
-            ("😭", ":-(("),
-            ("😢", ":')"),
-            ("🙁", ":("),
-            ("😮", ":o"),
-            ("😛", ":P"),
-            ("😘", ":*"),
-            ("😳", ":$"),
-            ("😡", ":-h"),
-            ("❤", "/-heart"),
-            ("❤️", "/-heart"),
-            ("💔", "/-break"),
-            ("😍", "/-showlove"),
-            ("👍", "/-strong"),
-            ("👎", "/-weak"),
-            ("👌", "/-ok"),
-            ("✌", "/-v"),
-            ("✌️", "/-v"),
-            ("🙏", "/-thanks"),
-            ("👊", "/-punch"),
-            ("🌹", "/-rose"),
-            ("🥀", "/-fade"),
-            ("🍺", "/-beer"),
-            ("☕", "/-coffee"),
-            ("🎂", "/-cake"),
-            ("🎁", "/-bd"),
-            ("💣", "/-bome"),
-            ("💩", "/-shit"),
-            ("⚡", "/-li"),
-            ("🤝", "/-share"),
-            ("👋", ":-bye"),
-            ("👏", ":handclap"),
-        ];
         for &(uni, zalo_code) in ZALO_NATIVE_SPRITES {
             if let Some(pos) = emoji_lookup(&map, zalo_code) {
                 map.insert(uni.to_string(), pos.clone());
@@ -5557,8 +5898,193 @@ pub async fn emoji_pack() -> EmojiPack {
     pack
 }
 
+/// Ưu tiên bộ sprite emoticon bản địa của Zalo (hàng 82%–84%) cho các biểu cảm quen thuộc
+/// để hiển thị đồng nhất với Zalo PC/Mobile thay vì icon Unicode nhỏ lạc bộ.
+const ZALO_NATIVE_SPRITES: &[(&str, &str)] = &[
+    ("😂", ":))"),
+    ("😄", ":D"),
+    ("🙂", ":)"),
+    ("😆", ":>"),
+    ("😉", ";-)"),
+    ("😎", "B-)"),
+    ("🤑", "$-)"),
+    ("😭", ":-(("),
+    ("😢", ":')"),
+    ("🙁", ":("),
+    ("😣", ":~"),
+    ("😮", ":o"),
+    ("😲", ";o"),
+    ("😛", ":P"),
+    ("😜", ";p"),
+    ("😗", ":3"),
+    ("😘", ":*"),
+    ("😳", ":$"),
+    ("😐", ":|"),
+    ("😏", ":v"),
+    ("😶", ":x"),
+    ("😴", ":z"),
+    ("😪", "|-)"),
+    ("😋", ":b"),
+    ("😬", ":!"),
+    ("😤", ":q"),
+    ("😖", ":t"),
+    ("😓", ":l"),
+    ("🤪", ":-r"),
+    ("😒", ":-<"),
+    ("😵", ":-f"),
+    ("😡", ":-h"),
+    ("😫", "&-("),
+    ("😠", "p-("),
+    ("😑", ":--|"),
+    ("🤔", ";?"),
+    ("😱", ";!"),
+    ("😰", ";s"),
+    ("🤐", ";x"),
+    ("😕", ";-/"),
+    ("🙄", "--b"),
+    ("😅", ":wipe"),
+    ("🤭", ":-dig"),
+    ("❤", "/-heart"),
+    ("❤️", "/-heart"),
+    ("💔", "/-break"),
+    ("😍", "/-showlove"),
+    ("🥰", "/-loveu"),
+    ("👍", "/-strong"),
+    ("👎", "/-weak"),
+    ("👌", "/-ok"),
+    ("✌", "/-v"),
+    ("✌️", "/-v"),
+    ("🙏", "/-thanks"),
+    ("👊", "/-punch"),
+    ("🙅", "/-no"),
+    ("🌹", "/-rose"),
+    ("🥀", "/-fade"),
+    ("🍺", "/-beer"),
+    ("☕", "/-coffee"),
+    ("🎂", "/-cake"),
+    ("🎁", "/-bd"),
+    ("💣", "/-bome"),
+    ("💩", "/-shit"),
+    ("🚩", "/-flag"),
+    ("⚡", "/-li"),
+    ("🤝", "/-share"),
+    ("🙇", "_()_"),
+    ("👋", ":-bye"),
+    ("👏", ":handclap"),
+];
+
+fn map_candidates() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        out.push(cwd.join("ui/assets/emoji-map.json"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            out.push(d.join("ui/assets/emoji-map.json"));
+            if let Some(p) = d.parent() {
+                out.push(p.join("share/zalux-r/ui/assets/emoji-map.json"));
+                out.push(p.join("ui/assets/emoji-map.json"));
+            }
+        }
+    }
+    out.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/assets/emoji-map.json"));
+    if let Ok(d) = zalo_app::default_data_dir() {
+        out.push(d.join("emoji-map.json"));
+    }
+    out
+}
+
 pub fn emoji_loaded() -> bool {
     EMOJI_PACK.get().is_some()
+}
+
+/// Dữ liệu nguồn đồng bộ cho trình sinh font màu `sbix` `"Zalo Emoji"`:
+/// trả `(đường_dẫn_sprite, cols, rows, vec<(codepoint_u32, col, row)>)` đã ưu tiên sẵn
+/// toàn bộ `ZALO_NATIVE_SPRITES` (`:D`→😄, `:)`→🙂, `:))`→😂, `/-heart`→❤…).
+pub fn zalo_emoji_font_source() -> Option<(std::path::PathBuf, u32, u32, Vec<(u32, u32, u32)>)> {
+    let (sprite_path, cols, rows, owned_map) =
+        if let (Some(meta), Some(map)) = (EMOJI_SPRITE_META.get(), EMOJI_MAP.get()) {
+            (meta.path.clone(), meta.cols, meta.rows, map.clone())
+        } else {
+            let raw_map = map_candidates()
+                .into_iter()
+                .find_map(|p| std::fs::read_to_string(p).ok())?;
+            let Value::Object(obj) = serde_json::from_str::<Value>(&raw_map).ok()? else {
+                return None;
+            };
+            let mut entries = Vec::with_capacity(obj.len());
+            let mut map: HashMap<String, String> = HashMap::with_capacity(obj.len() + 96);
+            for (i, (code, pos)) in obj.into_iter().enumerate() {
+                if let Some(pos_str) = pos.as_str() {
+                    map.insert(code.clone(), pos_str.to_string());
+                    if code.contains('\u{fe0f}') {
+                        let stripped = code.replace('\u{fe0f}', "");
+                        map.entry(stripped).or_insert_with(|| pos_str.to_string());
+                    }
+                    entries.push(EmojiEntry {
+                        code,
+                        pos: pos_str.to_string(),
+                        index: i + 1,
+                    });
+                }
+            }
+            for &(uni, zalo_code) in ZALO_NATIVE_SPRITES {
+                if let Some(pos) = emoji_lookup(&map, zalo_code) {
+                    map.insert(uni.to_string(), pos.clone());
+                    if !uni.contains('\u{fe0f}') {
+                        map.insert(format!("{uni}\u{fe0f}"), pos);
+                    }
+                }
+            }
+            let mut cand_paths = Vec::new();
+            let mut candidates = Vec::new();
+            for path in sprite_candidates() {
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let mime = if path.extension().and_then(|e| e.to_str()) == Some("webp") {
+                    "image/webp"
+                } else {
+                    "image/png"
+                };
+                cand_paths.push(path);
+                candidates.push((mime.to_string(), bytes));
+            }
+            let (best_i, _, _) = pick_sprite_asset(&candidates)?;
+            let (cols, rows) = sprite_grid(&entries);
+            (cand_paths[best_i].clone(), cols as u32, rows as u32, map)
+        };
+
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let mut by_cp: HashMap<u32, (u32, u32)> = HashMap::with_capacity(owned_map.len());
+    for (key, pos) in &owned_map {
+        let stripped = key.replace('\u{fe0f}', "");
+        let mut chars = stripped.chars();
+        let Some(ch) = chars.next() else {
+            continue;
+        };
+        if chars.next().is_some() || ch.is_ascii() {
+            continue;
+        }
+        let Some((xp, yp)) = parse_pos_pct(pos) else {
+            continue;
+        };
+        let col = ((xp / 100.0) * (cols.saturating_sub(1) as f64))
+            .round()
+            .clamp(0.0, cols.saturating_sub(1) as f64) as u32;
+        let row = ((yp / 100.0) * (rows.saturating_sub(1) as f64))
+            .round()
+            .clamp(0.0, rows.saturating_sub(1) as f64) as u32;
+        by_cp.insert(ch as u32, (col, row));
+    }
+    let mut list: Vec<(u32, u32, u32)> = by_cp
+        .into_iter()
+        .map(|(cp, (c, r))| (cp, c, r))
+        .collect();
+    list.sort_unstable_by_key(|&(cp, _, _)| cp);
+    Some((sprite_path, cols, rows, list))
 }
 
 /// Mã ẩn không hiển thị trong lưới emoji (bản legacy Zalo).
@@ -5998,13 +6524,19 @@ fn release_img_lock(key: &str, lock: &std::sync::Arc<tokio::sync::Mutex<()>>) {
     }
 }
 
-/// Bucket cỡ ảnh: mọi request ≤ 560px (bubble/grid/strip/sticker/avatar) dùng
-/// chung một bản thumb, request lớn hơn (lightbox 1400) một bản full. Cache
-/// key theo `url#bucket` để lightbox không dính ảnh bubble-cỡ nhỏ và hai nơi
-/// cùng cỡ không tải lại.
+/// Bucket cỡ ảnh tách biệt hoàn toàn để ảnh preview trong bubble KHÔNG BAO GIỜ ghi đè
+/// ảnh gốc sắc nét trong Lightbox (kể cả khi `thumb == href` trên CDN `photo-stal-*`):
+/// - `0`         → `"orig"` (độ phân giải gốc 100%, dùng cho Lightbox)
+/// - `1..=560`   → `"s"`    (avatar, sticker, filmstrip, grid nhỏ)
+/// - `561..=1080`→ `"m"`    (ảnh preview trong chat bubble, vd 720 / 960px)
+/// - `> 1080`    → `"l"`    (cỡ lớn có giới hạn chiều ngang)
 pub fn img_bucket(width: u32) -> &'static str {
-    if width <= 560 {
+    if width == 0 {
+        "orig"
+    } else if width <= 560 {
         "s"
+    } else if width <= 1080 {
+        "m"
     } else {
         "l"
     }
@@ -7013,19 +7545,45 @@ mod tests {
 
     #[test]
     fn img_bucket_va_cache_key_tach_thumb_full() {
-        // ≤560px (bubble/grid/strip/sticker/avatar) chung bucket "s";
-        // lightbox 1400 bucket "l" — cùng URL không ghi đè kết quả của nhau.
+        // 0 → "orig" (Lightbox gốc); ≤560 → "s" (avatar/sticker/grid);
+        // 561..=1080 → "m" (bubble preview 720/960); >1080 → "l" — không bao giờ trộn cache!
+        assert_eq!(img_bucket(0), "orig");
         assert_eq!(img_bucket(56), "s");
         assert_eq!(img_bucket(130), "s");
         assert_eq!(img_bucket(560), "s");
-        assert_eq!(img_bucket(561), "l");
+        assert_eq!(img_bucket(561), "m");
+        assert_eq!(img_bucket(720), "m");
+        assert_eq!(img_bucket(960), "m");
+        assert_eq!(img_bucket(1080), "m");
         assert_eq!(img_bucket(1400), "l");
+        assert_eq!(img_cache_key("https://z/a.jxl", 0), "https://z/a.jxl#orig");
         assert_eq!(img_cache_key("https://z/a.jxl", 560), "https://z/a.jxl#s");
+        assert_eq!(img_cache_key("https://z/a.jxl", 960), "https://z/a.jxl#m");
         assert_eq!(img_cache_key("https://z/a.jxl", 1400), "https://z/a.jxl#l");
+        // Bubble preview (720/960) và Lightbox (0 / 1600) PHẢI khác khoá!
+        assert_ne!(img_cache_key("https://z/a.jpg", 720), img_cache_key("https://z/a.jpg", 0));
+        assert_ne!(img_cache_key("https://z/a.jpg", 960), img_cache_key("https://z/a.jpg", 0));
+        assert_ne!(img_cache_key("https://z/a.jpg", 720), img_cache_key("https://z/a.jpg", 1600));
         // Hai Img cùng URL nhưng khác cỡ → 2 khoá riêng, không trộn cache.
         assert_ne!(img_cache_key("https://z/a.jxl", 320), img_cache_key("https://z/a.jxl", 1400));
         // Cùng cỡ → cùng khoá (dedupe in-flight).
         assert_eq!(img_cache_key("https://z/a.jxl", 320), img_cache_key("https://z/a.jxl", 320));
+    }
+
+    #[test]
+    fn photo_attachment_prefers_params_hd_over_compressed_href() {
+        let m = message_from_row(&serde_json::json!({
+            "msg_type": "chat.photo",
+            "text": "[Ảnh]",
+            "content": serde_json::json!({
+                "href": "https://f20-zpc.zdn.vn/1/normal.jpg",
+                "thumb": "https://t-f20-zpc.zdn.vn/1/thumb.jpg",
+                "params": "{\"hd\":\"https://b-f11-zpc.zdn.vn/1/hd.jpg\",\"width\":1915,\"height\":592}"
+            }).to_string()
+        }));
+        let att = m.attachment.expect("attachment");
+        assert_eq!(att.href, "https://b-f11-zpc.zdn.vn/1/hd.jpg");
+        assert_eq!(att.thumb, "https://t-f20-zpc.zdn.vn/1/thumb.jpg");
     }
 
     #[tokio::test]

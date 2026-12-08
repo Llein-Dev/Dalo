@@ -2,34 +2,38 @@
 name = "zalux-r"
 version = "1.0.0"
 edition = "2021"
-description = "Zalux Rush - lightweight native Zalo desktop client (Dioxus + zalo-core/zalo-app)"
+description = "Zalux Rush - native desktop client for Zalo"
 license = "MIT"
 authors = ["Zalux Contributors"]
 repository = "https://github.com/todo-laterx/zalux-r"
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }
-dioxus = { version = "0.7", features = ["desktop", "logger"] }
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["wayland", "x11"] }
+gpui-component = { version = "0.13.0", default-features = false, features = ["gpui-pre"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 time = { version = "0.3", features = ["local-offset", "formatting", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zalo-core = { path = "crates/zalo-core" }
 zalo-app = { path = "crates/zalo-app" }
-# Decode RGBA cho badge "nướng" vào tray icon. image + png đã được
-# dioxus-desktop build sẵn trong graph — thêm trực tiếp không tốn compile.
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 futures-lite = "2"
+arboard = "3"
+open = "5"
+smallvec = "1"
+anyhow = "1"
+cpal = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.18"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
-# Badge dock qua Unity LauncherEntry (src/system/dock_badge.rs). zbus 6 đã có
-# sẵn trong graph qua notify-rust (feature set trùng → không compile thêm).
 zbus = { version = "6", default-features = false, features = ["proxy", "default-rt"] }
-webkit2gtk = { version = "=2.0.1", features = ["v2_38"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = "0.17"
@@ -40,11 +44,11 @@ name = "zalux-r"
 maintainer = "Zalux Contributors"
 section = "net"
 priority = "optional"
-depends = "$auto, libwebkit2gtk-4.1-0, libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1"
-recommends = "libgtk-layer-shell0, ffmpeg"
+depends = "$auto, libvulkan1, libwayland-client0, libxkbcommon0"
+recommends = "ffmpeg"
 extended-description = """\
-Zalux Rush is a lightweight native Rust desktop client for Zalo built with Dioxus Desktop, \
-supporting full-refresh GPU acceleration, 1-1 & group audio/video calls, sync-v2 history, \
+Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
+supporting native 120Hz rendering, 1-1 & group audio/video calls, sync-v2 history, \
 ZStyle/RTF messages, interactive polls, and floating incoming call alerts."""
 assets = [
     ["target/release/zalux-r", "usr/bin/zalux-r", "755"],
@@ -62,20 +66,20 @@ assets = [
 ]
 
 [package.metadata.generate-rpm.requires]
-gtk3 = "*"
-"webkit2gtk4.1" = "*"
+vulkan-loader = "*"
+libxkbcommon = "*"
 
 [package.metadata.generate-rpm.recommends]
-gtk-layer-shell = "*"
 ffmpeg-free = "*"
 
 [profile.dev]
-opt-level = 1
+opt-level = 2
 
 [profile.dev.package."*"]
-opt-level = 2
+opt-level = 3
 
 [profile.release]
 strip = true
-opt-level = "z"
-lto = true
+opt-level = 3
+lto = "thin"
+codegen-units = 1

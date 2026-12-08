@@ -823,7 +823,8 @@ impl MediaTransport {
                     self.ssrc_relay
                 ));
             }
-            self.send_both(ty, rtp, roc, "video", true)?;
+            let noseq = self.video_noseq.load(Ordering::Relaxed);
+            self.send_both(ty, rtp, roc, "video", noseq)?;
             self.tx_video_pkts.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
@@ -1377,6 +1378,42 @@ mod tests {
         assert_eq!(n2, 5 + 12);
         assert_eq!(buf[0], TYPE_VIDEO_RTCP);
         assert_eq!(&buf[5..7], &[0x81, 206]);
+    }
+
+    #[test]
+    fn one_to_one_video_uses_standard_srtp_and_group_uses_noseq() {
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay_sock
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+
+        let mut client = RelayClient::bind().unwrap();
+        client.set_stream_id([0x11, 0x22, 0x33, 0x44]);
+        client.set_server(relay_addr);
+        let transport =
+            MediaTransport::new(Arc::new(client), relay_addr, TEST_KEY, 1001, 1001).unwrap();
+        let key = SrtpKey::from_session_blob(TEST_KEY).unwrap();
+        let sample_au = [0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1f, 0, 0, 0, 1, 0x65, 0x88, 0x84];
+
+        // 1:1 call (video_noseq = false): PHẢI dùng SRTP chuẩn (unprotect có HMAC-SHA1-80).
+        transport.send_video_annexb_at_us(&sample_au, true, Some(1000)).unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = relay_sock.recv_from(&mut buf).unwrap();
+        assert_eq!(buf[0], TYPE_VIDEO);
+        let rtp = key.unprotect(&buf[5..n], 0).expect("1:1 video must use standard SRTP");
+        assert_eq!(rtp[1] & 0x7f, PT_H264_PARAM);
+
+        // Group call (enable_video_noseq): dùng srtpNoSeq để Zavi SFU giải được.
+        transport.enable_video_noseq();
+        transport.enable_group_stream_types();
+        transport.send_video_annexb_at_us(&sample_au, true, Some(40_000)).unwrap();
+        let (n2, _) = relay_sock.recv_from(&mut buf).unwrap();
+        assert_eq!(buf[0], 0x0e);
+        let rtp2 = key
+            .unprotect_noseq(&buf[5..n2], 0)
+            .expect("group video must use srtpNoSeq");
+        assert_eq!(rtp2[1] & 0x7f, PT_H264_PARAM);
     }
 
     #[test]

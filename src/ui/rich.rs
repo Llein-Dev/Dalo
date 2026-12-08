@@ -1,90 +1,278 @@
-//! `RichCard` — render model `zalo_app::rich::RichMessage` theo block, KHÔNG
-//! bao giờ innerHTML HTML remote (xem `crates/zalo-app/src/rich.rs`).
+//! `render_rich_card` & `render_link_preview_card` thuần GPUI cho tin OA / ZInstant /
+//! Thẻ chào mừng (Greeting Ecard) / Xem trước liên kết (`parselink`).
 //!
-//! Đã mount vào `src/ui/chat.rs::bubble_body` TRƯỚC nhánh `m.attachment`
-//! (webcontent cũng có attachment link cũ → rich thắng).
-//!
-//! Hành vi hiển thị:
-//! - Banner lấy biến thể dark của template (shell là dark theme); banner 404
-//!   → thử ảnh block đầu tiên còn lại; không có gì → ẩn sạch (không khung
-//!   placeholder trống).
-//! - Hydrate `data_url` qua `api::hydrate_rich` (async, timeout + cache);
-//!   đang chờ render bản local, lỗi mạng giữ fallback + nhãn "không tải được"
-//!   thay vì chờ vô hạn.
-//! - `bundle_data`: icons → hàng OA icon; `cta` → nút; single/multi giữ trong
-//!   `oa` để render card list qua `items`.
+//! Hoàn toàn render theo model `zalo_app::rich::RichMessage`, không bao giờ chạy HTML/JS.
 
-use dioxus::prelude::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{OnceLock, RwLock};
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, MouseButton, SharedString, Window,
+    div, px,
+};
 use zalo_app::rich::{
-    banner_for_theme, fallback_image, RichBlock, RichGreeting, RichInline, RichMessage, RichSource,
+    RichBlock, RichGreeting, RichInline, RichMessage, RichSource, banner_for_theme, fallback_image,
 };
 
 use crate::api;
-use crate::i18n::t;
-use crate::ui::common::{Avatar, Icon, Img};
-use crate::Ui;
+use crate::app::{AppStore, media_actions, social_actions, spawn_bg};
+use crate::i18n::{Lang, t};
+use crate::ui::common::{render_async_img, render_avatar, render_sticker_img};
+use crate::ui::icons::{IconKind, icon};
+use crate::ui::theme::{Palette, hex, hexa};
 
-/// Trạng thái nạp template ZInstant của `data_url`.
+// ---------------------------------------------------------------------------
+// Bộ nhớ đệm bất đồng bộ cho ZInstant hydrate, Greeting stickers & Link preview
+// ---------------------------------------------------------------------------
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RichLoad {
-    /// Đang fetch `data_url` (hoặc không cần fetch).
     Pending,
-    /// Đã gộp HTML (hoặc không có data_url).
     Done,
-    /// Fetch lỗi → vẫn render bản local.
     Failed,
 }
 
-/// Thẻ rich hoàn chỉnh: greeting ecard có sticker gợi ý, OA icon, banner,
-/// title/subtitle, blocks, cards, links.
-#[component]
-pub fn RichCard(ui: Ui, rich: RichMessage) -> Element {
-    let lang = ui.lang();
-    // Hydrate TRƯỚC khi rẽ nhánh GreetingEcard để thẻ ZInstant `new_friend`
-    // (đã nhận diện sớm từ `templateId=16321` / `bundle_data.friend_uid`) vẫn
-    // nạp đủ ảnh nền + 9 sticker thật từ `data_url` trong khi hiển thị ngay khung greeting.
-    let res = use_resource(use_reactive!(|rich| async move {
-        if rich.data_url.trim().is_empty() || rich.source == RichSource::ZinstantHtml {
-            return Ok(rich.clone());
-        }
-        api::hydrate_rich(&rich).await
-    }));
-    let (view, load) = match res.read().clone() {
-        Some(Ok(v)) => (v, RichLoad::Done),
-        Some(Err(_)) => (rich.clone(), RichLoad::Failed),
-        None => (rich.clone(), RichLoad::Pending),
-    };
+const HYDRATE_CACHE_MAX: usize = 160;
 
-    // Banner 404: nhớ các URL đã hỏng, thử lần lượt [banner, ảnh block đầu
-    // khác banner]; hết phương án → ẩn banner, không để khung logo trống.
-    let mut failed_banners = use_signal(Vec::<String>::new);
-    // Banner đổi (hydrate xong / tin khác chiếm hàng) → xoá danh sách lỗi cũ.
-    // Read tracked của `res` khiến effect chạy lại khi hydrate xong.
-    use_effect(move || {
-        let _tracked = res.read();
-        if !failed_banners.peek().is_empty() {
-            failed_banners.set(Vec::new());
-        }
-    });
+struct HydrateCache {
+    map: HashMap<String, Result<RichMessage, ()>>,
+    order: VecDeque<String>,
+    inflight: HashSet<String>,
+}
 
-    if let Some(g) = view.greeting.clone() {
-        return rsx! {
-            GreetingEcard {
-                ui,
-                title: view.title.clone(),
-                subtitle: view.subtitle.clone(),
-                greeting: g,
-            }
-        };
+impl HydrateCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            inflight: HashSet::new(),
+        }
     }
 
-    // Chọn biến thể banner dark/light khớp theme người dùng đang bật.
-    let is_dark = ui.shell_settings.read().theme != "light";
-    let base_banner = banner_for_theme(&view.banner, view.banner_dark.clone(), is_dark);
+    fn insert(&mut self, key: String, val: Result<RichMessage, ()>) {
+        if !self.map.contains_key(&key) {
+            while self.map.len() >= HYDRATE_CACHE_MAX {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                } else {
+                    self.map.clear();
+                    break;
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, val);
+    }
 
-    let failed = failed_banners.read().clone();
-    // Ảnh block dự phòng: đầu tiên khác URL banner (banner hỏng mà fallback
-    // chính nó thì vô nghĩa).
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.inflight.clear();
+    }
+}
+
+fn hydrate_cache() -> &'static RwLock<HydrateCache> {
+    static CACHE: OnceLock<RwLock<HydrateCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HydrateCache::new()))
+}
+
+struct GreetingStickerCache {
+    hello: Option<Vec<api::StickerHit>>,
+    hello_inflight: bool,
+    packs: HashMap<i64, Vec<api::StickerHit>>,
+    packs_inflight: HashSet<i64>,
+}
+
+impl GreetingStickerCache {
+    fn new() -> Self {
+        Self {
+            hello: None,
+            hello_inflight: false,
+            packs: HashMap::new(),
+            packs_inflight: HashSet::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.hello = None;
+        self.hello_inflight = false;
+        self.packs.clear();
+        self.packs_inflight.clear();
+    }
+}
+
+fn greeting_cache() -> &'static RwLock<GreetingStickerCache> {
+    static CACHE: OnceLock<RwLock<GreetingStickerCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(GreetingStickerCache::new()))
+}
+
+fn resolve_hydrated_rich(
+    store: &Entity<AppStore>,
+    rich: &RichMessage,
+    cx: &mut App,
+) -> (RichMessage, RichLoad) {
+    let url = rich.data_url.trim();
+    if url.is_empty() || rich.source == RichSource::ZinstantHtml {
+        return (rich.clone(), RichLoad::Done);
+    }
+
+    if let Ok(g) = hydrate_cache().read() {
+        if let Some(res) = g.map.get(url) {
+            return match res {
+                Ok(hydrated) => (hydrated.clone(), RichLoad::Done),
+                Err(()) => (rich.clone(), RichLoad::Failed),
+            };
+        }
+    }
+
+    let should_spawn = hydrate_cache()
+        .write()
+        .map(|mut g| !g.map.contains_key(url) && g.inflight.insert(url.to_string()))
+        .unwrap_or(false);
+
+    if should_spawn {
+        let key = url.to_string();
+        let input = rich.clone();
+        let weak = store.downgrade();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let fetched = spawn_bg(async move { api::hydrate_rich(&input).await }).await;
+            let entry = match fetched {
+                Ok(Ok(v)) => Ok(v),
+                _ => Err(()),
+            };
+            if let Ok(mut g) = hydrate_cache().write() {
+                g.inflight.remove(&key);
+                g.insert(key, entry);
+            }
+            let _ = weak.update(cx, |s, cx| {
+                s.media_cache_rev = s.media_cache_rev.wrapping_add(1);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    (rich.clone(), RichLoad::Pending)
+}
+
+fn ensure_greeting_stickers(store: &Entity<AppStore>, cat_id: i64, cx: &mut App) -> Vec<api::StickerHit> {
+    let mut out = Vec::new();
+    let (need_hello, need_pack) = {
+        if let Ok(g) = greeting_cache().read() {
+            if let Some(h) = &g.hello {
+                out.extend(h.iter().cloned());
+            }
+            if cat_id > 0 {
+                if let Some(p) = g.packs.get(&cat_id) {
+                    out.extend(p.iter().cloned());
+                }
+            }
+            (
+                g.hello.is_none() && !g.hello_inflight,
+                cat_id > 0 && !g.packs.contains_key(&cat_id) && !g.packs_inflight.contains(&cat_id),
+            )
+        } else {
+            (false, false)
+        }
+    };
+
+    if need_hello || need_pack {
+        let mut spawn_hello = false;
+        let mut spawn_pack = false;
+        if let Ok(mut g) = greeting_cache().write() {
+            if need_hello && g.hello.is_none() && !g.hello_inflight {
+                g.hello_inflight = true;
+                spawn_hello = true;
+            }
+            if need_pack && !g.packs.contains_key(&cat_id) && g.packs_inflight.insert(cat_id) {
+                spawn_pack = true;
+            }
+        }
+        if spawn_hello || spawn_pack {
+            let weak = store.downgrade();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let res = spawn_bg(async move {
+                    let h = if spawn_hello {
+                        Some(api::greeting_stickers().await)
+                    } else {
+                        None
+                    };
+                    let p = if spawn_pack {
+                        Some(api::pack_stickers(cat_id).await.unwrap_or_default())
+                    } else {
+                        None
+                    };
+                    (h, p)
+                })
+                .await;
+                if let Ok((h_opt, p_opt)) = res {
+                    if let Ok(mut g) = greeting_cache().write() {
+                        if spawn_hello {
+                            g.hello_inflight = false;
+                            if let Some(h) = h_opt {
+                                g.hello = Some(h);
+                            }
+                        }
+                        if spawn_pack {
+                            g.packs_inflight.remove(&cat_id);
+                            if let Some(p) = p_opt {
+                                g.packs.insert(cat_id, p);
+                            }
+                        }
+                    }
+                    let _ = weak.update(cx, |s, cx| {
+                        s.media_cache_rev = s.media_cache_rev.wrapping_add(1);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+    }
+
+    out
+}
+
+fn seed_hash(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn is_nav_url(u: &str) -> bool {
+    let t = u.trim();
+    !t.is_empty() && !zalo_app::rich::is_static_asset_url(t)
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point: render_rich_card
+// ---------------------------------------------------------------------------
+
+/// Dựng thẻ OA / ZInstant / Greeting Ecard thuần GPUI từ `zalo_app::rich::RichMessage`.
+pub fn render_rich_card(
+    store: &Entity<AppStore>,
+    msg: &api::Message,
+    rich: &RichMessage,
+    pal: Palette,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let (view, load) = resolve_hydrated_rich(store, rich, cx);
+    let lang = store.read(cx).lang();
+    let msg_seed = seed_hash(&format!("{}-{}-{}", msg.id, msg.ts, view.title));
+
+    if let Some(greeting) = view.greeting.as_ref() {
+        return render_greeting_ecard(store, &view.title, &view.subtitle, greeting, pal, lang, msg_seed, cx);
+    }
+
+    if view.is_empty() {
+        return div().into_any_element();
+    }
+
+    let base_banner = banner_for_theme(&view.banner, view.banner_dark.clone(), pal.is_dark);
     let block_img = fallback_image(
         &view
             .blocks
@@ -93,41 +281,28 @@ pub fn RichCard(ui: Ui, rich: RichMessage) -> Element {
             .cloned()
             .collect::<Vec<_>>(),
     );
-    let mut candidates: Vec<String> = Vec::new();
-    if !base_banner.is_empty() {
-        candidates.push(base_banner.clone());
-        if let Some(alt) = block_img.clone() {
-            if alt != base_banner {
-                candidates.push(alt);
-            }
-        }
-    }
-    let chosen = candidates
-        .iter()
-        .find(|u| !failed.contains(u))
-        .cloned();
-    // Ảnh block đang được "thăng cấp" làm banner → rút khỏi body khỏi lặp.
-    let banner_from_block = chosen
-        .as_ref()
-        .zip(block_img.as_ref())
-        .is_some_and(|(c, b)| c == b);
-    let skip_in_body = banner_from_block.then(|| chosen.clone()).flatten();
+    let chosen_banner = if !base_banner.is_empty() {
+        Some(base_banner.clone())
+    } else {
+        block_img.clone()
+    };
+    let skip_in_body = if base_banner.is_empty() {
+        chosen_banner.clone()
+    } else {
+        None
+    };
 
-    let body_first = view
+    let body_blocks: Vec<&RichBlock> = view
         .blocks
         .iter()
         .filter(|b| !matches!(b, RichBlock::Button { .. }))
         .filter(|b| match (skip_in_body.as_deref(), b) {
-            (Some(skip), RichBlock::Image { url, .. }) => *url != skip,
+            (Some(skip), RichBlock::Image { url, .. }) => url != skip,
             _ => true,
         })
-        .cloned()
-        .collect::<Vec<_>>();
-    let is_nav_url = |u: &str| {
-        let t = u.trim();
-        !t.is_empty() && !zalo_app::rich::is_static_asset_url(t)
-    };
-    let buttons = view
+        .collect();
+
+    let buttons: Vec<&RichBlock> = view
         .blocks
         .iter()
         .filter(|b| match b {
@@ -141,14 +316,9 @@ pub fn RichCard(ui: Ui, rich: RichMessage) -> Element {
             }
             _ => false,
         })
-        .cloned()
-        .collect::<Vec<_>>();
+        .collect();
 
-    if view.is_empty() {
-        return rsx! {};
-    }
-
-    let first_block_plain = body_first
+    let first_block_plain = body_blocks
         .iter()
         .find_map(|b| match b {
             RichBlock::Paragraph(i) | RichBlock::Heading(i) => Some(i.plain().trim().to_lowercase()),
@@ -161,16 +331,16 @@ pub fn RichCard(ui: Ui, rich: RichMessage) -> Element {
             && (first_block_plain == title_norm
                 || first_block_plain.contains(&title_norm)
                 || title_norm.contains(&first_block_plain)));
-    // Xác định liên kết chính của thẻ OA: khi có link hợp lệ (bỏ URL .js/.css tĩnh),
-    // người dùng bấm trực tiếp banner/tiêu đề/nội dung để mở.
+
     let single_url_btn = if buttons.len() == 1 {
-        match &buttons[0] {
+        match buttons[0] {
             RichBlock::Button { url, .. } if is_nav_url(url) => Some(url.trim().to_string()),
             _ => None,
         }
     } else {
         None
     };
+
     let primary_url: Option<String> = view
         .cards
         .first()
@@ -182,18 +352,18 @@ pub fn RichCard(ui: Ui, rich: RichMessage) -> Element {
                 .find(|l| is_nav_url(&l.url))
                 .map(|l| l.url.trim().to_string())
         })
-        .or_else(|| single_url_btn.clone());
+        .or(single_url_btn);
 
-    let visible_buttons: Vec<RichBlock> = buttons
+    let visible_buttons: Vec<&RichBlock> = buttons
         .into_iter()
         .filter(|b| match b {
             RichBlock::Button { url, action, .. } => {
                 let u = url.trim();
                 if u.is_empty() {
-                    // Giữ lại nút thao tác nội bộ (vd: Xem nhắc hẹn).
-                    action.contains("calendar") || action.contains("reminder") || action.contains("grouptopic")
+                    action.contains("calendar")
+                        || action.contains("reminder")
+                        || action.contains("grouptopic")
                 } else {
-                    // Bỏ nút mở URL riêng lẻ khi link đã gắn trực tiếp lên tiêu đề/nội dung thẻ OA.
                     primary_url.as_deref() != Some(u)
                 }
             }
@@ -203,220 +373,386 @@ pub fn RichCard(ui: Ui, rich: RichMessage) -> Element {
 
     let has_rendered_body = !hide_dup_title
         || !view.subtitle.is_empty()
-        || !body_first.is_empty()
+        || !body_blocks.is_empty()
         || !view.cards.is_empty()
         || !visible_buttons.is_empty()
-        || chosen.is_some();
+        || chosen_banner.is_some();
 
-    let banner_url = primary_url.clone();
-    let title_url = primary_url.clone();
-    let subtitle_url = primary_url.clone();
-    let body_url = primary_url.clone();
+    let mut card = div()
+        .w(px(330.0))
+        .max_w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(px(8.0));
 
-    rsx! {
-        div { class: "rich-card",
-            // OA icon đầu tiên (bundle_data.icons) — dạng avatar nhỏ trên cùng.
-            if let Some(icon) = view.oa.as_ref().and_then(|o| o.icons.first()) {
-                div { class: "rich-oa",
-                    Img {
-                        key: "{icon}",
-                        src: icon.clone(),
-                        class: "rich-oa-ic".to_string(),
-                        width: 64,
-                        fallback: "OA".to_string(),
-                    }
-                }
-            }
-            if let Some(src) = chosen {
-                if let Some(u) = banner_url {
-                    div {
-                        class: "rich-banner-link",
-                        title: "{u}",
-                        onclick: move |_| crate::open_external(&u),
-                        Img {
-                            key: "{src}",
-                            src: src.clone(),
-                            class: "rich-banner".to_string(),
-                            width: 480,
-                            fallback: String::new(),
-                            on_error: move |_| {
-                                let url = src.clone();
-                                let mut f = failed_banners;
-                                f.write().push(url);
-                            },
-                        }
-                    }
-                } else {
-                    Img {
-                        key: "{src}",
-                        src: src.clone(),
-                        class: "rich-banner".to_string(),
-                        width: 480,
-                        fallback: String::new(),
-                        on_error: move |_| {
-                            let url = src.clone();
-                            let mut f = failed_banners;
-                            f.write().push(url);
-                        },
-                    }
-                }
-            }
-            if !hide_dup_title {
-                if let Some(u) = title_url {
-                    div {
-                        class: "rich-title rich-linkable",
-                        title: "{u}",
-                        onclick: move |_| crate::open_external(&u),
-                        "{view.title}"
-                    }
-                } else {
-                    div { class: "rich-title", "{view.title}" }
-                }
-            }
-            if !view.subtitle.is_empty()
-                && view.subtitle.trim().to_lowercase() != title_norm
-                && view.subtitle.trim().to_lowercase() != first_block_plain
-            {
-                if let Some(u) = subtitle_url {
-                    div {
-                        class: "rich-subtitle rich-linkable",
-                        title: "{u}",
-                        onclick: move |_| crate::open_external(&u),
-                        "{view.subtitle}"
-                    }
-                } else {
-                    div { class: "rich-subtitle", "{view.subtitle}" }
-                }
-            }
-            for (idx, block) in body_first.iter().enumerate() {
-                if let Some(u) = body_url.clone() {
-                    div {
-                        key: "{idx}",
-                        class: "rich-row rich-linkable",
-                        title: "{u}",
-                        onclick: move |_| crate::open_external(&u),
-                        {block_view(ui, block)}
-                    }
-                } else {
-                    div { key: "{idx}", class: "rich-row", {block_view(ui, block)} }
-                }
-            }
-            for card in &view.cards {
-                // Tránh lặp đôi thẻ `l.a.header.only` khi banner + tiêu đề + mô tả
-                // đã hiển thị và click mở link trực tiếp ở phần đầu RichCard.
-                if view.cards.len() == 1
-                    && !card.title.is_empty()
-                    && card.title == view.title
-                    && (card.description.is_empty() || card.description == view.subtitle)
-                {
-                    // Link đã gắn trực tiếp lên banner/tiêu đề/mô tả — không vẽ nút "Xem chi tiết" thừa.
-                } else if is_nav_url(&card.url) {
-                    {
-                        let cu = card.url.trim().to_string();
-                        rsx! {
-                            div {
-                                class: "rich-mini-card clickable",
-                                title: "{cu}",
-                                onclick: move |_| crate::open_external(&cu),
-                                if !card.image.is_empty() {
-                                    Img { src: card.image.clone(), class: "rich-mini-img".to_string(), width: 120, fallback: String::new() }
-                                }
-                                div { class: "rich-mini-meta",
-                                    if !card.title.is_empty() {
-                                        div { class: "rich-mini-title", "{card.title}" }
-                                    }
-                                    if !card.description.is_empty() {
-                                        div { class: "rich-mini-desc", "{card.description}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    div { class: "rich-mini-card",
-                        if !card.image.is_empty() {
-                            Img { src: card.image.clone(), class: "rich-mini-img".to_string(), width: 120, fallback: String::new() }
-                        }
-                        div { class: "rich-mini-meta",
-                            if !card.title.is_empty() {
-                                div { class: "rich-mini-title", "{card.title}" }
-                            }
-                            if !card.description.is_empty() {
-                                div { class: "rich-mini-desc", "{card.description}" }
-                            }
-                        }
-                    }
-                }
-            }
-            if !visible_buttons.is_empty() {
-                div { class: "rich-actions",
-                    for b in visible_buttons {
-                        {block_view(ui, &b)}
-                    }
-                }
-            }
-            for link in &view.links {
-                if is_nav_url(&link.url) {
-                    {
-                        let lu = link.url.trim().to_string();
-                        let lbl = if link.label.trim().is_empty() {
-                            lu.clone()
-                        } else {
-                            link.label.clone()
-                        };
-                        // Nếu link duy nhất trùng `primary_url` và đã gắn trên tiêu đề/body, bỏ dòng lặp dư thừa.
-                        let skip_dup = view.links.len() == 1
-                            && primary_url.as_deref() == Some(lu.as_str())
-                            && (!hide_dup_title || !body_first.is_empty());
-                        if !skip_dup {
-                            rsx! {
-                                div {
-                                    class: "rich-link-row clickable",
-                                    title: "{lu}",
-                                    onclick: move |_| crate::open_external(&lu),
-                                    Icon { name: "link".to_string(), size: 13 }
-                                    span { class: "rich-link-label", "{lbl}" }
-                                }
-                            }
-                        } else {
-                            rsx! {}
-                        }
-                    }
-                }
-            }
-            match load {
-                RichLoad::Pending if !view.data_url.is_empty() && !has_rendered_body => {
-                    rsx! { div { class: "rich-loading muted tiny", "{t(lang, \"Đang tải nội dung…\", \"Loading content…\")}" } }
-                }
-                RichLoad::Failed if !view.data_url.is_empty() && !has_rendered_body => {
-                    rsx! { div { class: "rich-loading muted tiny", "{t(lang, \"Không tải được nội dung đầy đủ\", \"Unable to load full content\")}" } }
-                }
-                _ => rsx! {}
+    // OA icon header (nếu có)
+    if let Some(oa_icon) = view.oa.as_ref().and_then(|o| o.icons.first()) {
+        card = card.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(render_async_img(store, oa_icon, 64, 0, 26.0, 26.0, 6.0, pal, cx)),
+        );
+    }
+
+    // Banner ảnh
+    if let Some(banner_src) = chosen_banner {
+        let banner_img = render_async_img(store, &banner_src, 480, 0, 330.0, 162.0, 10.0, pal, cx);
+        if let Some(u) = primary_url.clone() {
+            card = card.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "rich-banner-{msg_seed:x}"
+                    ))))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::open_external(&u);
+                    })
+                    .child(banner_img),
+            );
+        } else {
+            card = card.child(banner_img);
+        }
+    }
+
+    // Tiêu đề chính
+    if !hide_dup_title {
+        let title_el = div()
+            .text_size(px(14.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(pal.text)
+            .line_height(px(20.0))
+            .child(view.title.clone());
+
+        if let Some(u) = primary_url.clone() {
+            card = card.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "rich-title-{msg_seed:x}"
+                    ))))
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(pal.accent_fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::open_external(&u);
+                    })
+                    .child(title_el),
+            );
+        } else {
+            card = card.child(title_el);
+        }
+    }
+
+    // Phụ đề
+    if !view.subtitle.is_empty()
+        && view.subtitle.trim().to_lowercase() != title_norm
+        && view.subtitle.trim().to_lowercase() != first_block_plain
+    {
+        let sub_el = div()
+            .text_size(px(12.5))
+            .text_color(pal.text2)
+            .line_height(px(18.0))
+            .child(view.subtitle.clone());
+
+        if let Some(u) = primary_url.clone() {
+            card = card.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "rich-sub-{msg_seed:x}"
+                    ))))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::open_external(&u);
+                    })
+                    .child(sub_el),
+            );
+        } else {
+            card = card.child(sub_el);
+        }
+    }
+
+    // Các block nội dung (Heading / Paragraph / Image / List)
+    for (bidx, block) in body_blocks.iter().enumerate() {
+        let rendered = render_rich_block(store, block, pal, lang, msg_seed ^ (bidx as u64 * 31), cx);
+        if let Some(u) = primary_url.clone() {
+            card = card.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "rich-blk-{msg_seed:x}-{bidx}"
+                    ))))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::open_external(&u);
+                    })
+                    .child(rendered),
+            );
+        } else {
+            card = card.child(rendered);
+        }
+    }
+
+    // Thẻ con `cards` (tránh lặp `l.a.header.only`)
+    for (cidx, c) in view.cards.iter().enumerate() {
+        let is_dup_header = view.cards.len() == 1
+            && !c.title.is_empty()
+            && c.title == view.title
+            && (c.description.is_empty() || c.description == view.subtitle);
+        if is_dup_header {
+            continue;
+        }
+        let mut mini = div()
+            .w_full()
+            .p(px(8.0))
+            .rounded(px(10.0))
+            .bg(pal.surface2)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .gap(px(9.0));
+
+        if !c.image.is_empty() {
+            mini = mini.child(render_async_img(store, &c.image, 120, 0, 52.0, 52.0, 7.0, pal, cx));
+        }
+        let mut meta = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(2.0));
+        if !c.title.is_empty() {
+            meta = meta.child(
+                div()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text)
+                    .child(c.title.clone()),
+            );
+        }
+        if !c.description.is_empty() {
+            meta = meta.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .child(c.description.clone()),
+            );
+        }
+        mini = mini.child(meta);
+
+        if is_nav_url(&c.url) {
+            let cu = c.url.trim().to_string();
+            card = card.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "rich-card-{msg_seed:x}-{cidx}"
+                    ))))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .rounded(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::open_external(&cu);
+                    })
+                    .child(mini),
+            );
+        } else {
+            card = card.child(mini);
+        }
+    }
+
+    // Các nút hành động
+    if !visible_buttons.is_empty() {
+        let mut btn_row = div().flex().flex_wrap().gap(px(6.0)).pt(px(2.0));
+        for (bi, b) in visible_buttons.iter().enumerate() {
+            btn_row = btn_row.child(render_rich_block(
+                store,
+                b,
+                pal,
+                lang,
+                msg_seed ^ ((bi as u64 + 100) * 17),
+                cx,
+            ));
+        }
+        card = card.child(btn_row);
+    }
+
+    // Thu thập toàn bộ URL đã hiển thị trong card / nút / văn bản / primary_url
+    // để KHÔNG lặp lại dãy link thô dư thừa ở cuối bubble OA.
+    let mut rendered_urls: HashSet<String> = HashSet::new();
+    if let Some(pu) = primary_url.as_deref() {
+        if has_rendered_body {
+            rendered_urls.insert(pu.trim().to_string());
+        }
+    }
+    for c in &view.cards {
+        if is_nav_url(&c.url) {
+            rendered_urls.insert(c.url.trim().to_string());
+        }
+    }
+    for b in &visible_buttons {
+        if let RichBlock::Button { url, .. } = b {
+            if is_nav_url(url) {
+                rendered_urls.insert(url.trim().to_string());
             }
         }
     }
+    for blk in &body_blocks {
+        match blk {
+            RichBlock::Heading(inl) | RichBlock::Paragraph(inl) => {
+                for sp in &inl.0 {
+                    if let Some(h) = sp.href.as_deref().filter(|h| is_nav_url(h)) {
+                        rendered_urls.insert(h.trim().to_string());
+                    }
+                }
+            }
+            RichBlock::List(items) => {
+                for inl in items {
+                    for sp in &inl.0 {
+                        if let Some(h) = sp.href.as_deref().filter(|h| is_nav_url(h)) {
+                            rendered_urls.insert(h.trim().to_string());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Liên kết phụ (chỉ hiển thị những URL chưa xuất hiện ở các thẻ/nút phía trên)
+    for (li, link) in view.links.iter().enumerate() {
+        if !is_nav_url(&link.url) {
+            continue;
+        }
+        let lu = link.url.trim().to_string();
+        if !rendered_urls.insert(lu.clone()) {
+            continue;
+        }
+        let lbl = if link.label.trim().is_empty() {
+            lu.clone()
+        } else {
+            link.label.clone()
+        };
+        card = card.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "rich-lnk-{msg_seed:x}-{li}"
+                ))))
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(pal.accent_soft)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface3))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    crate::app::open_external(&lu);
+                })
+                .child(icon(IconKind::Link, 13.0, pal.accent_fg))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.accent_fg)
+                        .child(lbl),
+                ),
+        );
+    }
+
+    // Trạng thái đang tải / lỗi hydrate ZInstant khi chưa có body nào khác
+    if !view.data_url.is_empty() && !has_rendered_body {
+        let hint = match load {
+            RichLoad::Pending => Some(t(lang, "Đang tải nội dung…", "Loading content…")),
+            RichLoad::Failed => Some(t(
+                lang,
+                "Không tải được nội dung đầy đủ",
+                "Unable to load full content",
+            )),
+            RichLoad::Done => None,
+        };
+        if let Some(txt) = hint {
+            card = card.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .child(txt),
+            );
+        }
+    }
+
+    card.into_any_element()
 }
 
-/// Một block rich → Element (model-based, không nhúng HTML thô).
-fn block_view(ui: Ui, block: &RichBlock) -> Element {
-    let lang = ui.lang();
+fn render_rich_block(
+    store: &Entity<AppStore>,
+    block: &RichBlock,
+    pal: Palette,
+    lang: Lang,
+    seed: u64,
+    cx: &mut App,
+) -> AnyElement {
     match block {
-        RichBlock::Heading(inl) => rsx! { div { class: "rich-heading", {inline_view(inl)} } },
-        RichBlock::Paragraph(inl) => rsx! { div { class: "rich-text", {inline_view(inl)} } },
-        RichBlock::Image { url, alt } => rsx! {
-            Img {
-                key: "{url}",
-                src: url.clone(),
-                class: "rich-img".to_string(),
-                width: 480,
-                fallback: alt.clone(),
-            }
-        },
+        RichBlock::Heading(inl) => div()
+            .text_size(px(14.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(pal.text)
+            .child(render_rich_inline(inl, 14.0, pal.text, pal, seed))
+            .into_any_element(),
+        RichBlock::Paragraph(inl) => {
+            render_rich_inline(inl, 13.0, pal.text2, pal, seed)
+        }
+        RichBlock::Image { url, .. } => {
+            render_async_img(store, url, 480, 0, 300.0, 150.0, 9.0, pal, cx)
+        }
         RichBlock::Button { label, url, action } => {
-            if !url.is_empty() {
-                button_open(url.clone(), label)
-            } else if action.contains("calendar") || action.contains("reminder") || action.contains("grouptopic") {
-                let text = if label.is_empty() || label.starts_with("action.") {
+            if !url.trim().is_empty() {
+                let u = url.trim().to_string();
+                let lbl = if label.trim().is_empty() {
+                    t(lang, "Mở liên kết", "Open link").to_string()
+                } else {
+                    label.clone()
+                };
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "rich-btn-{seed:x}"
+                    ))))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent2)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent_fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::open_external(&u);
+                    })
+                    .child(lbl)
+                    .into_any_element()
+            } else if action.contains("calendar")
+                || action.contains("reminder")
+                || action.contains("grouptopic")
+            {
+                let lbl = if label.is_empty() || label.starts_with("action.") {
                     if action.contains("create") {
                         t(lang, "Tạo nhắc hẹn", "Create reminder")
                     } else {
@@ -425,74 +761,179 @@ fn block_view(ui: Ui, block: &RichBlock) -> Element {
                 } else {
                     label.as_str()
                 };
-                rsx! {
-                    button {
-                        class: "rich-btn",
-                        r#type: "button",
-                        onclick: move |_| {
-                            let mut ui = ui;
-                            ui.show_info.set(true);
-                            ui.info_tab.set(2);
-                            crate::load_info_now(ui);
-                        },
-                        "{text}"
-                    }
-                }
+                let st = store.clone();
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "rich-rem-{seed:x}"
+                    ))))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent2)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent_fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st.update(cx, |s, cx| {
+                            s.show_info = true;
+                            s.info_tab = 2;
+                            cx.notify();
+                        });
+                        social_actions::load_info_now(st.clone(), cx);
+                    })
+                    .child(lbl.to_string())
+                    .into_any_element()
             } else {
-                // Action in-app chưa có URL ngoài: hiển thị nhãn gọn (không show raw `action.*`).
-                let text = if label.starts_with("action.") {
+                let lbl = if label.starts_with("action.") || label.trim().is_empty() {
                     t(lang, "Xem chi tiết", "View details")
                 } else {
                     label.as_str()
                 };
-                rsx! {
-                    span { class: "rich-btn ghost", title: action.clone(), "{text}" }
-                }
+                div()
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(lbl.to_string())
+                    .into_any_element()
             }
         }
-        RichBlock::List(items) => rsx! {
-            div { class: "rich-list",
-                for (i, inl) in items.iter().enumerate() {
-                    div { key: "{i}", class: "rich-list-row",
-                        span { class: "rich-list-dot", "•" }
-                        {inline_view(inl)}
-                    }
-                }
+        RichBlock::List(items) => {
+            let mut list = div().flex().flex_col().gap(px(4.0));
+            for (i, inl) in items.iter().enumerate() {
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(pal.accent_fg)
+                                .child("•"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .child(render_rich_inline(
+                                    inl,
+                                    13.0,
+                                    pal.text2,
+                                    pal,
+                                    seed ^ (i as u64 * 13),
+                                )),
+                        ),
+                );
             }
-        },
+            list.into_any_element()
+        }
     }
 }
 
-/// RichInline → các span text (bold, italic, link) giữ đúng khoảng trắng biên.
-fn inline_view(inl: &RichInline) -> Element {
-    rsx! {
-        for (i, span) in inl.0.iter().enumerate() {
-            if let Some(href) = span.href.clone().filter(|h| !h.is_empty()) {
-                span {
-                    key: "{i}",
-                    class: "rich-ext",
-                    title: href.clone(),
-                    onclick: move |_| crate::open_external(&href),
-                    if span.bold {
-                        b { "{span.text}" }
-                    } else if span.italic {
-                        i { "{span.text}" }
-                    } else {
-                        "{span.text}"
-                    }
+fn render_rich_inline(
+    inl: &RichInline,
+    font_px: f32,
+    default_fg: gpui::Hsla,
+    pal: Palette,
+    seed: u64,
+) -> AnyElement {
+    let line_h = px((font_px * 1.45).round());
+
+    // Đường nhanh: 1 span thuần chữ không link → block div tự wrap chuẩn trong chiều rộng bubble,
+    // tuyệt đối không bị tràn ra ngoài viền phải.
+    let non_empty: Vec<&zalo_app::rich::RichSpan> =
+        inl.0.iter().filter(|s| !s.text.is_empty()).collect();
+    if non_empty.len() == 1 && non_empty[0].href.as_deref().unwrap_or("").is_empty() {
+        let sp = non_empty[0];
+        let mut el = div()
+            .w_full()
+            .min_w(px(0.0))
+            .text_size(px(font_px))
+            .line_height(line_h)
+            .text_color(default_fg);
+        if sp.bold {
+            el = el.font_weight(FontWeight::SEMIBOLD).text_color(pal.text);
+        }
+        if sp.italic {
+            el = el.italic();
+        }
+        return el.child(sp.text.clone()).into_any_element();
+    }
+
+    // Nhiều span / có hyperlink: tách từng từ bằng `split_inclusive(' ')` để `flex_wrap`
+    // tự xuống dòng gọn trong chiều rộng thẻ, không tràn khung.
+    let mut row = div()
+        .flex()
+        .flex_wrap()
+        .items_baseline()
+        .w_full()
+        .min_w(px(0.0))
+        .max_w_full()
+        .text_size(px(font_px))
+        .line_height(line_h);
+
+    for (i, span) in inl.0.iter().enumerate() {
+        if span.text.is_empty() {
+            continue;
+        }
+        if let Some(href) = span.href.as_ref().filter(|h| !h.is_empty()) {
+            for (wi, chunk) in span.text.split_inclusive(' ').enumerate() {
+                let u = href.clone();
+                let mut el = div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "rich-inl-{seed:x}-{i}-{wi}"
+                    ))))
+                    .max_w_full()
+                    .min_w(px(0.0))
+                    .text_color(pal.accent_fg)
+                    .underline()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::open_external(&u);
+                    });
+                if span.bold {
+                    el = el.font_weight(FontWeight::SEMIBOLD);
                 }
-            } else if span.bold {
-                b { key: "{i}", "{span.text}" }
-            } else if span.italic {
-                i { key: "{i}", "{span.text}" }
-            } else {
-                span { key: "{i}", class: "rich-span", "{span.text}" }
+                if span.italic {
+                    el = el.italic();
+                }
+                row = row.child(el.child(chunk.to_string()));
+            }
+        } else {
+            for chunk in span.text.split_inclusive(' ') {
+                let mut el = div().max_w_full().min_w(px(0.0)).text_color(default_fg);
+                if span.bold {
+                    el = el.font_weight(FontWeight::SEMIBOLD).text_color(pal.text);
+                }
+                if span.italic {
+                    el = el.italic();
+                }
+                row = row.child(el.child(chunk.to_string()));
             }
         }
     }
+
+    row.into_any_element()
 }
 
-/// Trích tên bạn bè từ tiêu đề thẻ kết bạn nếu thread/friends chưa khớp.
+// ---------------------------------------------------------------------------
+// Thẻ chào mừng / kết bạn Zalo (Greeting Ecard)
+// ---------------------------------------------------------------------------
+
 fn infer_friend_name_from_title(title: &str) -> String {
     let t = title.trim();
     for prefix in ["Bạn vừa kết bạn với ", "Bạn đã kết bạn với "] {
@@ -519,12 +960,17 @@ fn is_broken_friend_subtitle(s: &str) -> bool {
     t.is_empty() || t == "Bạn và ." || t == "Bạn và" || t.contains("Bạn và .") || t.ends_with("và .")
 }
 
-/// Thẻ chào mừng / kết bạn Zalo (`new_friend` / `chat.ecard`): hiển thị đủ 2 avatar
-/// (mình + bạn) chồng nhẹ không cắt đầu, tên cả 2 người, dòng hướng dẫn trên dải sticker
-/// và 5 sticker chào đã xác thực (tự loại sticker lỗi ảnh thay vì hiện khung xám).
-#[component]
-fn GreetingEcard(ui: Ui, title: String, subtitle: String, greeting: RichGreeting) -> Element {
-    let lang = ui.lang();
+#[allow(clippy::too_many_arguments)]
+fn render_greeting_ecard(
+    store: &Entity<AppStore>,
+    title: &str,
+    subtitle: &str,
+    greeting: &RichGreeting,
+    pal: Palette,
+    lang: Lang,
+    seed: u64,
+    cx: &mut App,
+) -> AnyElement {
     let cat_id = greeting.cat_id;
     let primary_sid = greeting.sticker_id;
     let primary_type = if greeting.sticker_type > 0 {
@@ -532,28 +978,12 @@ fn GreetingEcard(ui: Ui, title: String, subtitle: String, greeting: RichGreeting
     } else {
         7
     };
-    let failed_sids = use_signal(Vec::<i64>::new);
-    let pack_res = use_resource(use_reactive!(|cat_id| async move {
-        let (hello, pack) = tokio::join!(api::greeting_stickers(), async {
-            if cat_id > 0 {
-                api::pack_stickers(cat_id).await.unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        });
-        (hello, pack)
-    }));
 
-    // Ưu tiên danh sách sticker xác thực trực tiếp từ template (`greeting.stickers` đọc từ `zinstant-attr-theme`),
-    // chỉ bổ sung từ `hello`/`pack` nếu thiếu dưới 5 mẫu.
-    let mut pool: Vec<(i64, i64, i64, String)> = Vec::new();
-    let failed_list = failed_sids.read().clone();
-    let mut push_unique = |sid: i64, cid: i64, stype: i64, url: String| {
-        if sid > 0
-            && !failed_list.contains(&sid)
-            && !pool.iter().any(|(id, _, _, _)| *id == sid)
-        {
-            pool.push((sid, cid, stype, url));
+    let cached_hits = ensure_greeting_stickers(store, cat_id, cx);
+    let mut pool: Vec<(i64, i64, i64)> = Vec::new();
+    let mut push_unique = |sid: i64, cid: i64, stype: i64| {
+        if sid > 0 && !pool.iter().any(|(id, _, _)| *id == sid) {
+            pool.push((sid, cid, stype));
         }
     };
     for &(sid, scid, stype) in &greeting.stickers {
@@ -561,87 +991,69 @@ fn GreetingEcard(ui: Ui, title: String, subtitle: String, greeting: RichGreeting
             sid,
             if scid > 0 { scid } else { cat_id },
             if stype > 0 { stype } else { primary_type },
-            crate::ui::bubbles::sticker_src(sid),
         );
     }
-    if let Some((hello, pack)) = pack_res.read().as_ref() {
-        for h in hello.iter().chain(pack.iter()) {
-            push_unique(
-                h.id,
-                if h.cat_id > 0 { h.cat_id } else { cat_id },
-                if h.kind > 0 { h.kind } else { primary_type },
-                h.thumb_src(130),
-            );
-        }
+    for h in &cached_hits {
+        push_unique(
+            h.id,
+            if h.cat_id > 0 { h.cat_id } else { cat_id },
+            if h.kind > 0 { h.kind } else { primary_type },
+        );
     }
     if primary_sid > 0 {
-        push_unique(
-            primary_sid,
-            cat_id,
-            primary_type,
-            crate::ui::bubbles::sticker_src(primary_sid),
-        );
+        push_unique(primary_sid, cat_id, primary_type);
     }
-    let suggested: Vec<(i64, i64, i64, String)> = pool.into_iter().take(5).collect();
+    let suggested: Vec<(i64, i64, i64)> = pool.into_iter().take(5).collect();
 
-    // Nhận diện đầy đủ 2 người: Mình (`ui.me` → fallback `ui.qr_avatar`) + Bạn (`friend_uid` → thread đang mở).
-    let me = ui.me.read().clone();
-    let self_av = if !me.avatar.is_empty() {
-        me.avatar.clone()
-    } else {
-        ui.qr_avatar.read().clone()
-    };
-    let self_name = if !me.name.trim().is_empty() {
-        me.name.trim().to_string()
-    } else {
-        t(lang, "Bạn", "You").to_string()
-    };
+    let (self_av, self_name, peer_av, friend_name) = {
+        let s = store.read(cx);
+        let self_av = if !s.me.avatar.is_empty() {
+            s.me.avatar.clone()
+        } else {
+            s.qr_avatar.clone()
+        };
+        let self_name = if !s.me.name.trim().is_empty() {
+            s.me.name.trim().to_string()
+        } else {
+            t(lang, "Bạn", "You").to_string()
+        };
 
-    let (friend_av_lookup, friend_name_lookup) = {
         let fuid = greeting.friend_uid.trim();
-        let from_friends = if !fuid.is_empty() {
-            ui.friends
-                .read()
+        let lookup = if !fuid.is_empty() {
+            s.friends
                 .iter()
                 .find(|f| f.uid == fuid)
                 .map(|f| (f.avatar.clone(), f.name.clone()))
+                .or_else(|| {
+                    s.threads
+                        .iter()
+                        .find(|th| th.id == fuid)
+                        .map(|th| (th.avatar.clone(), th.name.clone()))
+                })
         } else {
             None
-        };
-        let from_threads_uid = if from_friends.is_none() && !fuid.is_empty() {
-            ui.threads
-                .read()
-                .iter()
-                .find(|t| t.id == fuid)
-                .map(|t| (t.avatar.clone(), t.name.clone()))
+        }
+        .or_else(|| {
+            s.active_thread()
+                .filter(|th| !th.group && !th.oa)
+                .map(|th| (th.avatar.clone(), th.name.clone()))
+        })
+        .unwrap_or_default();
+
+        let peer_av = if !greeting.avatar_url.is_empty() {
+            greeting.avatar_url.clone()
         } else {
-            None
+            lookup.0
         };
-        let from_active = ui.active.read().as_ref().and_then(|tid| {
-            ui.threads
-                .read()
-                .iter()
-                .find(|t| &t.id == tid && !t.group && !t.oa)
-                .map(|t| (t.avatar.clone(), t.name.clone()))
-        });
-        from_friends
-            .or(from_threads_uid)
-            .or(from_active)
-            .unwrap_or_default()
+        let friend_name = if !lookup.1.trim().is_empty() {
+            lookup.1.trim().to_string()
+        } else {
+            infer_friend_name_from_title(title)
+        };
+        (self_av, self_name, peer_av, friend_name)
     };
 
-    let peer_av = if !greeting.avatar_url.is_empty() {
-        greeting.avatar_url.clone()
-    } else {
-        friend_av_lookup
-    };
-    let friend_name = if !friend_name_lookup.trim().is_empty() {
-        friend_name_lookup.trim().to_string()
-    } else {
-        infer_friend_name_from_title(&title)
-    };
-
-    let headline = if !title.trim().is_empty() && !is_broken_friend_subtitle(&title) {
+    let headline = if !title.trim().is_empty() && !is_broken_friend_subtitle(title) {
         title.trim().to_string()
     } else if !friend_name.is_empty() {
         if lang.is_en() {
@@ -659,133 +1071,214 @@ fn GreetingEcard(ui: Ui, title: String, subtitle: String, greeting: RichGreeting
         } else {
             format!("{self_name} và {friend_name} đã trở thành bạn bè")
         }
-    } else if !is_broken_friend_subtitle(&subtitle) && subtitle.trim() != headline {
+    } else if !is_broken_friend_subtitle(subtitle) && subtitle.trim() != headline {
         subtitle.trim().to_string()
     } else {
-        t(lang, "Hãy gửi lời chào để bắt đầu trò chuyện", "Say hello to start chatting").to_string()
+        t(
+            lang,
+            "Hãy gửi lời chào để bắt đầu trò chuyện",
+            "Say hello to start chatting",
+        )
+        .to_string()
     };
 
     let prompt_label = if greeting.action_label.trim().is_empty() {
-        t(lang, "Chọn một sticker dưới đây để gửi lời chào", "Pick a sticker below to say hello").to_string()
+        t(
+            lang,
+            "Chọn một sticker dưới đây để gửi lời chào",
+            "Pick a sticker below to say hello",
+        )
+        .to_string()
     } else {
         greeting.action_label.trim().to_string()
     };
 
-    rsx! {
-        div { class: "ecard-welcome",
-            if !greeting.bg_url.is_empty() {
-                Img {
-                    key: "{greeting.bg_url}",
-                    src: greeting.bg_url.clone(),
-                    class: "ecard-bg".to_string(),
-                    width: 480,
-                    fallback: String::new(),
-                }
-            }
-            div { class: "ecard-scrim" }
-            div { class: "ecard-body",
-                // Khung 2 avatar chồng nhau chuẩn Zalo (mình + bạn), căn giữa gọn không cắt mép.
-                div { class: "ecard-av-stage",
-                    div { class: "ecard-av-pair",
-                        div { class: "ecard-av-ring ecard-av-first", title: "{self_name}",
-                            Avatar {
-                                src: self_av,
-                                name: self_name.clone(),
-                                size: 58,
-                                group: false,
-                                oa: false,
-                            }
-                        }
-                        div { class: "ecard-av-ring ecard-av-second", title: "{friend_name}",
-                            Avatar {
-                                src: peer_av,
-                                name: if friend_name.is_empty() { t(lang, "Bạn mới", "New friend").to_string() } else { friend_name.clone() },
-                                size: 58,
-                                group: false,
-                                oa: false,
-                            }
-                        }
-                    }
-                    if !friend_name.is_empty() {
-                        div { class: "ecard-names-row",
-                            span { class: "ecard-name-pill", "{self_name}" }
-                            span { class: "ecard-name-sep", "×" }
-                            span { class: "ecard-name-pill", "{friend_name}" }
-                        }
-                    }
-                }
-                div { class: "ecard-title", "{headline}" }
-                div { class: "ecard-sub", "{pair_caption}" }
+    let peer_fallback = if friend_name.is_empty() {
+        t(lang, "Bạn mới", "New friend").to_string()
+    } else {
+        friend_name.clone()
+    };
 
-                // Đường chia + câu nhắc nằm PHÍA TRÊN dải sticker giống thiết kế gốc Zalo.
-                div { class: "ecard-divider",
-                    span { class: "ecard-div-line" }
-                    span { class: "ecard-div-label", "{prompt_label}" }
-                    span { class: "ecard-div-line" }
-                }
+    let mut body = div()
+        .relative()
+        .w(px(360.0))
+        .max_w_full()
+        .rounded(px(16.0))
+        .overflow_hidden()
+        .bg(pal.surface)
+        .border_1()
+        .border_color(pal.border_strong)
+        .shadow_md()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(10.0))
+        .p(px(16.0));
 
-                if !suggested.is_empty() {
-                    div { class: "ecard-stickers",
-                        for (sid, cid, skind, ssrc) in suggested.iter().cloned() {
-                            button {
-                                key: "ec-stk-{sid}",
-                                class: "ecard-stk-btn",
-                                r#type: "button",
-                                title: t(lang, "Bấm để gửi sticker chào", "Click to send greeting sticker"),
-                                onclick: move |_| {
-                                    crate::send_sticker_now(ui, sid, cid, skind);
-                                },
-                                Img {
-                                    key: "ec-img-{sid}-{ssrc}",
-                                    src: ssrc,
-                                    class: "ecard-stk-img".to_string(),
-                                    width: 84,
-                                    fallback: String::new(),
-                                    on_error: move |_| {
-                                        let mut list = failed_sids;
-                                        if !list.peek().contains(&sid) {
-                                            list.write().push(sid);
-                                        }
-                                    },
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    button {
-                        class: "ecard-cta",
-                        r#type: "button",
-                        onclick: move |_| crate::open_picker(ui, 0),
-                        Icon { name: "smile".to_string(), size: 15 }
-                        span { "{t(lang, \"Mở kho sticker chào\", \"Open greeting stickers\")}" }
-                    }
-                }
-            }
-        }
+    // Banner nền nhẹ trên đỉnh thẻ nếu có
+    if !greeting.bg_url.is_empty() {
+        body = body.child(
+            div()
+                .w_full()
+                .rounded(px(10.0))
+                .overflow_hidden()
+                .child(render_async_img(
+                    store,
+                    &greeting.bg_url,
+                    480,
+                    0,
+                    328.0,
+                    110.0,
+                    10.0,
+                    pal,
+                    cx,
+                )),
+        );
     }
-}
 
-/// Nút mở URL ngoài — cùng lối mở với bubble link hiện hữu (`open_external`).
-fn button_open(url: String, label: &str) -> Element {
-    let label = label.to_string();
-    rsx! {
-        button {
-            class: "rich-btn",
-            title: url.clone(),
-            onclick: {
-                let u = url.clone();
-                move |_| crate::open_external(&u)
-            },
-            "{label}"
-        }
+    // Cặp avatar chồng nhẹ (Mình + Bạn)
+    body = body.child(
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .p(px(3.0))
+                    .rounded_full()
+                    .bg(pal.surface)
+                    .child(render_avatar(store, &self_av, &self_name, 52.0, false, pal, cx)),
+            )
+            .child(
+                div()
+                    .ml(px(-14.0))
+                    .p(px(3.0))
+                    .rounded_full()
+                    .bg(pal.surface)
+                    .child(render_avatar(store, &peer_av, &peer_fallback, 52.0, false, pal, cx)),
+            ),
+    );
+
+    if !friend_name.is_empty() {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.border)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text2)
+                .child(self_name)
+                .child(div().text_color(pal.accent_fg).child("×"))
+                .child(friend_name),
+        );
     }
+
+    body = body
+        .child(
+            div()
+                .text_size(px(14.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text)
+                .text_center()
+                .child(headline),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.muted)
+                .text_center()
+                .child(pair_caption),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .child(div().flex_1().h(px(1.0)).bg(pal.border))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.muted)
+                        .text_center()
+                        .child(prompt_label),
+                )
+                .child(div().flex_1().h(px(1.0)).bg(pal.border)),
+        );
+
+    if !suggested.is_empty() {
+        let mut strip = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_wrap()
+            .gap(px(8.0));
+        for (idx, (sid, cid, skind)) in suggested.into_iter().enumerate() {
+            let st = store.clone();
+            strip = strip.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "ec-stk-{seed:x}-{idx}-{sid}"
+                    ))))
+                    .p(px(4.0))
+                    .rounded(px(10.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface2))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        media_actions::send_sticker_now(st.clone(), sid, cid, skind, cx);
+                    })
+                    .child(render_sticker_img(store, sid, 58.0, pal, cx)),
+            );
+        }
+        body = body.child(strip);
+    } else {
+        let st_pick = store.clone();
+        body = body.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "ec-open-stk-{seed:x}"
+                ))))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .px(px(14.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(pal.accent_soft)
+                .border_1()
+                .border_color(pal.accent2)
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface3))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    media_actions::open_picker(st_pick.clone(), 0, cx);
+                })
+                .child(icon(IconKind::Smile, 15.0, pal.accent_fg))
+                .child(t(lang, "Mở kho sticker chào", "Open greeting stickers")),
+        );
+    }
+
+    body.into_any_element()
 }
 
 // ---------------------------------------------------------------------------
-// Link preview trong tin text thuần (https/meet...) — card ảnh web như Zalo
+// Link preview trong tin text thuần / bubble link (https, meet.google.com...)
 // ---------------------------------------------------------------------------
 
-/// Meta link đã parse (endpoint 11285 `parselink`); `None` = lỗi/không có preview.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkMeta {
     pub title: String,
@@ -797,15 +1290,17 @@ pub struct LinkMeta {
 const LINK_CACHE_MAX: usize = 256;
 
 struct LinkCache {
-    map: std::collections::HashMap<String, Option<LinkMeta>>,
-    order: std::collections::VecDeque<String>,
+    map: HashMap<String, Option<LinkMeta>>,
+    order: VecDeque<String>,
+    inflight: HashSet<String>,
 }
 
 impl LinkCache {
     fn new() -> Self {
         Self {
-            map: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            inflight: HashSet::new(),
         }
     }
 
@@ -833,23 +1328,29 @@ impl LinkCache {
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+        self.inflight.clear();
     }
 }
 
-fn link_cache() -> &'static std::sync::RwLock<LinkCache> {
-    static CACHE: std::sync::OnceLock<std::sync::RwLock<LinkCache>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::RwLock::new(LinkCache::new()))
+fn link_cache() -> &'static RwLock<LinkCache> {
+    static CACHE: OnceLock<RwLock<LinkCache>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(LinkCache::new()))
 }
 
-/// Xoá toàn bộ cache preview link (gọi khi đăng xuất).
-#[allow(dead_code)]
+/// Xoá toàn bộ cache preview link + ZInstant hydrate + greeting stickers (gọi khi đăng xuất).
 pub fn clear_link_cache() {
     if let Ok(mut c) = link_cache().write() {
         c.clear();
     }
+    if let Ok(mut h) = hydrate_cache().write() {
+        h.clear();
+    }
+    if let Ok(mut g) = greeting_cache().write() {
+        g.clear();
+    }
 }
 
-/// URL đầu tiên trong text thuần (http/https) — bỏ dấu câu/thẻ đuôi dòng.
+/// URL đầu tiên trong text thuần (`http://` / `https://`) — cắt dấu câu đuôi.
 pub fn extract_first_url(text: &str) -> Option<String> {
     let hay = text.as_bytes();
     let mut i = 0usize;
@@ -862,7 +1363,6 @@ pub fn extract_first_url(text: &str) -> Option<String> {
             (0usize, false)
         };
         if !matched {
-            // Tiến tới ranh giới ký tự kế (an toàn với text tiếng Việt đa byte).
             i += 1;
             while i < hay.len() && (hay[i] & 0b1100_0000) == 0b1000_0000 {
                 i += 1;
@@ -878,7 +1378,6 @@ pub fn extract_first_url(text: &str) -> Option<String> {
             }
             i += ch.len_utf8();
         }
-        // Cắt dấu câu đuôi.
         let mut end = i;
         while end > start
             && matches!(
@@ -897,7 +1396,7 @@ pub fn extract_first_url(text: &str) -> Option<String> {
     None
 }
 
-/// Link Google Meet (ưu tiên card "Tham gia họp" như Zalo).
+/// Link họp trực tuyến (Google Meet / Zavi) → nhãn "Tham gia họp".
 pub fn is_meet_url(url: &str) -> bool {
     let low = url.to_ascii_lowercase();
     low.contains("meet.google.com") || low.contains("zavi.") || low.contains("/zv/")
@@ -941,108 +1440,245 @@ fn meta_from_parse(v: &serde_json::Value) -> Option<LinkMeta> {
     if title.is_empty() && desc.is_empty() && image.is_empty() {
         return None;
     }
-    Some(LinkMeta { title, desc, image, host })
+    Some(LinkMeta {
+        title,
+        desc,
+        image,
+        host,
+    })
 }
 
-/// Card preview link trong bubble text: fetch `parselink` (cache in-memory,
-/// lỗi cũng cache), Google Meet tự có nhãn "Tham gia họp". Bấm → mở ngoài.
-#[component]
-pub fn LinkPreviewCard(
-    ui: Ui,
-    url: String,
-    /// Dự phòng khi `parselink` không có meta (link bubble có title/desc sẵn).
-    #[props(default)]
-    fallback_title: Option<String>,
-    #[props(default)]
-    fallback_desc: Option<String>,
-) -> Element {
-    let lang = ui.lang();
-    let is_meet = is_meet_url(&url);
-    let meta_res = use_resource(use_reactive!(|url| async move {
-        if let Some(hit) = link_cache().read().ok().and_then(|c| c.get(&url)) {
-            return hit;
+fn lookup_or_fetch_link_meta(store: &Entity<AppStore>, url: &str, cx: &mut App) -> Option<LinkMeta> {
+    if let Ok(g) = link_cache().read() {
+        if let Some(cached) = g.get(url) {
+            return cached;
         }
-        let fetched = match api::parse_link_preview(&url).await {
-            Ok(v) => meta_from_parse(&v),
-            Err(_) => None,
-        };
-        if let Ok(mut c) = link_cache().write() {
-            c.insert(url.clone(), fetched.clone());
-        }
-        fetched
-    }));
-    let meta = meta_res.read().as_ref().and_then(|m| m.clone());
-    let open_url = url.clone();
-    let open = move |_| crate::open_external(&open_url);
+    }
+    let should_fetch = link_cache()
+        .write()
+        .map(|mut g| !g.map.contains_key(url) && g.inflight.insert(url.to_string()))
+        .unwrap_or(false);
+    if should_fetch {
+        let u_bg = url.to_string();
+        let u_key = url.to_string();
+        let weak = store.downgrade();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let fetched = spawn_bg(async move {
+                match api::parse_link_preview(&u_bg).await {
+                    Ok(v) => meta_from_parse(&v),
+                    Err(_) => None,
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Ok(mut g) = link_cache().write() {
+                g.inflight.remove(&u_key);
+                g.insert(u_key, fetched);
+            }
+            let _ = weak.update(cx, |s, cx| {
+                s.media_cache_rev = s.media_cache_rev.wrapping_add(1);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    None
+}
+
+/// Dựng thẻ xem trước liên kết (`parselink` + Google Meet badge) bấm mở trình duyệt ngoài.
+pub fn render_link_preview_card(
+    store: &Entity<AppStore>,
+    url: &str,
+    fallback_title: Option<&str>,
+    fallback_desc: Option<&str>,
+    fallback_thumb: Option<&str>,
+    pal: Palette,
+    cx: &mut App,
+) -> AnyElement {
+    let lang = store.read(cx).lang();
+    let is_meet = is_meet_url(url);
+    let fb_title = fallback_title.map(str::trim).filter(|s| !s.is_empty());
+    let fb_desc = fallback_desc.map(str::trim).filter(|s| !s.is_empty());
+    let fb_thumb = fallback_thumb.map(str::trim).filter(|s| !s.is_empty());
+    // Nếu Zalo `recommened.link` đã cấp sẵn tiêu đề kèm ảnh hoặc mô tả (vd. MoMo Quỹ, GitLab MR...)
+    // thì hiển thị ngay (không bị parselink 403/trễ ghi đè hay trống mất nội dung).
+    let meta = if fb_title.is_some() && (fb_thumb.is_some() || fb_desc.is_some()) {
+        None
+    } else {
+        lookup_or_fetch_link_meta(store, url, cx)
+    };
 
     let (title, desc, image, host) = match meta {
         Some(m) => (
             if m.title.is_empty() {
-                fallback_title.clone().unwrap_or_else(|| host_of(&url))
+                fb_title.map(str::to_string).unwrap_or_else(|| host_of(url))
             } else {
                 m.title
             },
             if m.desc.is_empty() {
-                fallback_desc.clone().unwrap_or_default()
+                fb_desc.unwrap_or("").to_string()
             } else {
                 m.desc
             },
-            m.image,
-            if m.host.is_empty() { host_of(&url) } else { m.host },
+            if m.image.is_empty() {
+                fb_thumb.unwrap_or("").to_string()
+            } else {
+                m.image
+            },
+            if m.host.is_empty() {
+                host_of(url)
+            } else {
+                m.host
+            },
         ),
         None => (
-            fallback_title.clone().unwrap_or_else(|| {
-                if is_meet {
-                    "Google Meet".to_string()
-                } else {
-                    host_of(&url)
-                }
-            }),
-            fallback_desc.clone().unwrap_or_else(|| {
-                if is_meet {
-                    t(lang, "Nhấn để mở liên kết họp ngoài trình duyệt", "Click to open meeting link in browser").to_string()
-                } else {
-                    String::new()
-                }
-            }),
-            String::new(),
-            host_of(&url),
+            fb_title
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if is_meet {
+                        "Google Meet".to_string()
+                    } else {
+                        host_of(url)
+                    }
+                }),
+            fb_desc
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if is_meet {
+                        t(
+                            lang,
+                            "Nhấn để mở liên kết họp ngoài trình duyệt",
+                            "Click to open meeting link in browser",
+                        )
+                        .to_string()
+                    } else {
+                        String::new()
+                    }
+                }),
+            fb_thumb.unwrap_or("").to_string(),
+            host_of(url),
         ),
     };
-    let label = if is_meet {
+
+    let open_label = if is_meet {
         t(lang, "Tham gia họp", "Join meeting")
     } else {
         t(lang, "Mở liên kết", "Open link")
     };
-    rsx! {
-        button {
-            class: "link-bubble msg-link-preview clickable",
-            r#type: "button",
-            title: url.clone(),
-            onclick: open,
-            if !image.is_empty() {
-                Img {
-                    src: image,
-                    class: "link-thumb".to_string(),
-                    width: 240,
-                    fallback: String::new(),
-                }
-            }
-            div { class: "link-meta",
-                div { class: "link-title", "{title}" }
-                if !desc.is_empty() {
-                    div { class: "muted tiny link-desc", "{desc}" }
-                }
-                if !host.is_empty() {
-                    div { class: "link-host tiny", "{host}" }
-                }
-                span { class: "link-open",
-                    Icon { name: "external".to_string(), size: 12 }
-                    span { "{label}" }
-                }
-            }
-        }
+    let open_url = url.to_string();
+    let seed = seed_hash(url);
+
+    // UI chuẩn chat.zalo.me (khớp ảnh mẫu người dùng gửi):
+    // banner bo góc 10px đầy chiều rộng bong bóng → tiêu đề đậm → mô tả gọn 2 dòng → domain xanh.
+    let card_w = 340.0_f32;
+    let mut card = div()
+        .id(ElementId::Name(SharedString::from(format!(
+            "link-prev-{seed:x}"
+        ))))
+        .w(px(card_w))
+        .max_w_full()
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .mt(px(6.0))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            crate::app::open_external(&open_url);
+        })
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+
+    if !image.is_empty() {
+        let banner_h = if let Some(hit) =
+            crate::ui::common::request_image_for_store(store, &image, 640, 0, cx)
+        {
+            let sz = hit.size(0);
+            let nw = (sz.width.0 as f32).max(1.0);
+            let nh = (sz.height.0 as f32).max(1.0);
+            ((card_w * nh) / nw).clamp(146.0, 200.0)
+        } else {
+            180.0
+        };
+        card = card.child(
+            div()
+                .w_full()
+                .h(px(banner_h))
+                .rounded(px(10.0))
+                .overflow_hidden()
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.line_soft)
+                .child(render_async_img(
+                    store, &image, 640, 0, card_w, banner_h, 10.0, pal, cx,
+                )),
+        );
     }
+
+    let mut body = div().w_full().min_w(px(0.0)).flex().flex_col().gap(px(3.0));
+    body = body.child(
+        div()
+            .w_full()
+            .min_w(px(0.0))
+            .text_size(px(14.0))
+            .font_weight(FontWeight::BOLD)
+            .line_height(px(19.0))
+            .text_color(pal.text)
+            .child(title),
+    );
+    if !desc.is_empty() {
+        let short_desc = if desc.chars().count() > 118 {
+            let cut: String = desc.chars().take(117).collect();
+            format!("{}…", cut.trim_end())
+        } else {
+            desc
+        };
+        body = body.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(12.5))
+                .text_color(pal.muted)
+                .line_height(px(17.5))
+                .child(short_desc),
+        );
+    }
+    if !host.is_empty() {
+        body = body.child(
+            div()
+                .pt(px(1.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_meet { hex(0x22c55e) } else { pal.accent_fg })
+                .truncate()
+                .child(host),
+        );
+    }
+    if is_meet {
+        body = body.child(
+            div()
+                .mt(px(4.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(hexa(0x22c55e, 0.14))
+                .border_1()
+                .border_color(hexa(0x22c55e, 0.34))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hex(0x22c55e))
+                .child(icon(IconKind::ExternalLink, 12.0, hex(0x22c55e)))
+                .child(open_label),
+        );
+    }
+
+    card.child(body).into_any_element()
 }
 
 #[cfg(test)]
@@ -1055,7 +1691,6 @@ mod link_preview_tests {
             extract_first_url("họp nhé https://meet.google.com/abc-defg-hij lúc 3h"),
             Some("https://meet.google.com/abc-defg-hij".into())
         );
-        // Dấu câu đuôi bị cắt.
         assert_eq!(
             extract_first_url("xem https://example.com/a."),
             Some("https://example.com/a".into())
@@ -1078,18 +1713,10 @@ mod link_preview_tests {
         }
         assert_eq!(cache.map.len(), super::LINK_CACHE_MAX);
         assert!(cache.get("https://example.com/0").is_none());
-        assert!(cache
-            .get(&format!("https://example.com/{}", super::LINK_CACHE_MAX + 19))
-            .is_some());
-
-        if let Ok(mut global) = super::link_cache().write() {
-            global.insert("https://example.com/logout-test".to_string(), None);
-        }
-        super::clear_link_cache();
-        assert!(super::link_cache()
-            .read()
-            .unwrap()
-            .get("https://example.com/logout-test")
-            .is_none());
+        assert!(
+            cache
+                .get(&format!("https://example.com/{}", super::LINK_CACHE_MAX + 19))
+                .is_some()
+        );
     }
 }

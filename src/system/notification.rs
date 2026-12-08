@@ -342,9 +342,23 @@ pub const EMOJI_MAP: &[(&str, &str)] = &[
 
 static STATE: OnceLock<Mutex<FilterState>> = OnceLock::new();
 static SINK: OnceLock<Mutex<Option<EventTx>>> = OnceLock::new();
+static LAST_SOUND_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+const SOUND_DEBOUNCE_MS: i64 = 1_500;
 
 fn state() -> &'static Mutex<FilterState> {
     STATE.get_or_init(|| Mutex::new(FilterState::default()))
+}
+
+fn should_play_incoming_sound(cfg: &ShellSettings, msg: &IncomingMessage, now: i64) -> bool {
+    if !cfg.sound || msg.mine || msg.muted {
+        return false;
+    }
+    let prev = LAST_SOUND_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if prev > 0 && now.saturating_sub(prev) < SOUND_DEBOUNCE_MS {
+        return false;
+    }
+    LAST_SOUND_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 pub(super) fn set_event_tx(tx: EventTx) {
@@ -363,19 +377,25 @@ fn now_ms() -> i64 {
 /// Điểm gọi từ App khi có `chat-event` type=message. Non-blocking: filter
 /// chạy tại chỗ (mutex ngắn), DBus round-trip đẩy sang thread phụ để không
 /// nghẽn event pump.
+///
+/// Âm báo tin nhắn đến tách khỏi trạng thái focus cửa sổ (giống Zalo PC/Web):
+/// khi bật âm thanh và hội thoại không tắt thông báo, tin nhắn mới luôn phát tiếng
+/// (debounce 1.5s chống dội), còn popup desktop vẫn tuân thủ `notifications` &
+/// `notify_when_focused`.
 pub fn notify_incoming(msg: IncomingMessage) {
     let focused = super::tray::window_focused();
     let cfg = window_state::settings();
+    let now = now_ms();
+    if should_play_incoming_sound(&cfg, &msg, now) {
+        super::sound::play_notification_sound();
+    }
     let req = {
         let Ok(mut st) = state().lock() else {
             return;
         };
-        st.decide(&cfg, focused, &msg, now_ms())
+        st.decide(&cfg, focused, &msg, now)
     };
     let Some(req) = req else { return };
-    if cfg.sound {
-        super::sound::play_notification_sound();
-    }
     std::thread::spawn(move || show(&req));
 }
 
@@ -383,7 +403,7 @@ pub fn notify_incoming(msg: IncomingMessage) {
 /// Linux dùng DBus (`zbus` thuần Rust); Windows/macOS dùng API native của `notify-rust`.
 #[cfg(target_os = "linux")]
 fn show(req: &NotificationRequest) {
-    use dioxus::logger::tracing::debug;
+    use tracing::debug;
     use notify_rust::{Hint, Notification};
 
     let open_lbl = crate::i18n::tr("Mở hội thoại", "Open chat");
@@ -449,7 +469,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
     #[cfg(target_os = "linux")]
     {
         std::thread::spawn(move || {
-            use dioxus::logger::tracing::debug;
+            use tracing::debug;
             use notify_rust::{Hint, Notification, Timeout, Urgency};
 
             let lang = crate::i18n::current();
@@ -833,5 +853,28 @@ mod tests {
             .unwrap();
         assert!(r3.is_summary);
         assert_eq!(r3.body, "5 new messages");
+    }
+
+    #[test]
+    fn incoming_sound_plays_independent_of_focus_with_debounce() {
+        LAST_SOUND_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut c = cfg();
+        c.sound = true;
+        c.notify_when_focused = false;
+        let m = msg("t1", "Lan", "hi");
+        assert!(should_play_incoming_sound(&c, &m, 10_000));
+        // Trong cửa sổ debounce 1.5s không phát chồng
+        assert!(!should_play_incoming_sound(&c, &m, 10_800));
+        // Sau 1.5s phát lại bình thường
+        assert!(should_play_incoming_sound(&c, &m, 12_000));
+        // Tin của mình hoặc hội thoại mute hoặc tắt sound -> im lặng
+        let mut mine = m.clone();
+        mine.mine = true;
+        assert!(!should_play_incoming_sound(&c, &mine, 20_000));
+        let mut muted = m.clone();
+        muted.muted = true;
+        assert!(!should_play_incoming_sound(&c, &muted, 20_000));
+        c.sound = false;
+        assert!(!should_play_incoming_sound(&c, &m, 20_000));
     }
 }

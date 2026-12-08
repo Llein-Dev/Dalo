@@ -287,9 +287,9 @@ async fn open_queues(
             "lastId": "0",
             "preIds": [],
         });
-        // Chỉ phân trang các queue tin nhắn (510/511/513/516/518), không kéo lặp 603/610/611
-        // để tránh server rate-limit / reset kết nối WS.
-        if matches!(cmd, 510 | 511 | 513 | 516 | 518) {
+        // Phân trang cả queue tin nhắn (510/511/513/516/518) lẫn queue reaction cũ (610/611)
+        // để đồng bộ đủ toàn bộ cảm xúc 1-1 & nhóm khớp chat.zalo.me (không dừng ở trang 1).
+        if matches!(cmd, 510 | 511 | 513 | 516 | 518 | 610 | 611) {
             pending.insert(
                 req_id,
                 QueueReq {
@@ -536,29 +536,54 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 Some(other) => other.clone(),
                 None => Value::Null,
             };
-            let icon = c
+            let mut icon = c
                 .get("rIcon")
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .to_string();
             let r_type = c.get("rType").and_then(|x| x.as_i64()).unwrap_or(0);
-            let target = c
-                .pointer("/rMsg/0/gMsgID")
-                .or_else(|| c.pointer("/rMsg/0/msgId"))
-                .map(|x| match x {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            let cli_target = c
-                .pointer("/rMsg/0/cMsgID")
-                .or_else(|| c.pointer("/rMsg/0/cliMsgId"))
-                .map(|x| match x {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            if target.is_empty() && cli_target.is_empty() {
+            if icon.is_empty() && r_type > 0 {
+                icon = match r_type {
+                    5 => "/-heart",
+                    3 => "/-strong",
+                    7 => ":')",
+                    2 => ":-(( ",
+                    32 | 6 => ":o",
+                    1 | 4 => ":-h",
+                    _ => "",
+                }
+                .to_string();
+            }
+            let r_msgs: Vec<(String, String)> = if let Some(arr_m) =
+                c.get("rMsg").and_then(|x| x.as_array()).filter(|a| !a.is_empty())
+            {
+                arr_m
+                    .iter()
+                    .map(|item| {
+                        let t = item
+                            .get("gMsgID")
+                            .or_else(|| item.get("msgId"))
+                            .map(|x| match x {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_default();
+                        let ct = item
+                            .get("cMsgID")
+                            .or_else(|| item.get("cliMsgId"))
+                            .map(|x| match x {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_default();
+                        (t, ct)
+                    })
+                    .filter(|(t, ct)| !t.is_empty() || !ct.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if r_msgs.is_empty() {
                 continue;
             }
             let from = id_str(r.get("uidFrom"));
@@ -590,32 +615,55 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             if !name.is_empty() && !uid.is_empty() {
                 core.db.remember_user(&uid, &name);
             }
-            let remove = icon.is_empty() || r_type == -1;
-            // Chống đếm trùng cùng 1 sự kiện reaction (vd. `requestOldReactions` cmd 610/611
-            // phát lại các actionId đã áp dụng vào SQLite trong phiên).
-            let action_id = {
-                let a = id_str(r.get("actionId"));
-                if !a.is_empty() { a } else { id_str(r.get("msgId")) }
+            let remove = r_type == -1 || icon.is_empty();
+            // Ưu tiên `msgId` (ID chuẩn thống nhất giữa live push 612 và queue 610/611);
+            // chỉ fallback `actionId` nếu `msgId` rỗng hoặc "0" để tránh đếm kép cùng 1 lượt thả cảm xúc.
+            let base_action_id = {
+                let m = id_str(r.get("msgId"));
+                if !m.is_empty() && m != "0" {
+                    m
+                } else {
+                    id_str(r.get("actionId"))
+                }
             };
-            if !action_id.is_empty() && !mark_reaction_action_seen(&action_id) {
-                continue;
+            for (mi, (target, cli_target)) in r_msgs.into_iter().enumerate() {
+                let action_id = if base_action_id.is_empty() || mi == 0 {
+                    base_action_id.clone()
+                } else {
+                    format!("{base_action_id}_{mi}")
+                };
+                if !action_id.is_empty() && !mark_reaction_action_seen(&action_id) {
+                    continue;
+                }
+                let applied = core.db.apply_reaction_ids_action(
+                    &target,
+                    &cli_target,
+                    &action_id,
+                    &icon,
+                    &uid,
+                    remove,
+                );
+                if !applied && !action_id.is_empty() {
+                    // Đã từng lưu action_id này vào SQLite ở phiên trước -> không phát lại tránh đếm kép trên UI.
+                    continue;
+                }
+                let target_mine = core.db.is_self_message(&target, &cli_target);
+                core.emit(
+                    "chat-event",
+                    json!({
+                        "type": "reaction",
+                        "thread_id": thread,
+                        "msg_id": target,
+                        "cli_msg_id": cli_target,
+                        "action_id": action_id,
+                        "icon": icon,
+                        "uid": uid,
+                        "sender_name": name,
+                        "removed": remove,
+                        "target_mine": target_mine,
+                    }),
+                );
             }
-            core.db
-                .apply_reaction_ids(&target, &cli_target, &icon, &uid, remove);
-            core.emit(
-                "chat-event",
-                json!({
-                    "type": "reaction",
-                    "thread_id": thread,
-                    "msg_id": target,
-                    "cli_msg_id": cli_target,
-                    "action_id": action_id,
-                    "icon": icon,
-                    "uid": uid,
-                    "sender_name": name,
-                    "removed": remove,
-                }),
-            );
         }
     }
 
@@ -894,6 +942,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                     "from": if mine { "me" } else { "them" },
                     "text": text,
                     "sender": sender,
+                    "senderUid": if mine { effective_me_uid.clone() } else { from.clone() },
                     "ts": ts,
                     "msg_type": msg_type,
                     "content": content_json,

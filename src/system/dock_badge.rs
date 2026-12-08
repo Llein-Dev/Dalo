@@ -111,7 +111,7 @@ fn publisher_loop() {
     use crate::system::tray;
 
     let Ok(conn) = zbus::block_on(Connection::session()) else {
-        dioxus::logger::tracing::debug!("[shell] không có session bus — dock badge tắt");
+        tracing::debug!("[shell] không có session bus — dock badge tắt");
         return;
     };
     spawn_resync_watcher();
@@ -122,7 +122,7 @@ fn publisher_loop() {
         if should_emit(last, count) {
             if zbus::block_on(emit_update(&conn, count)).is_err() {
                 // Bus rớt/conn chết → degrade: tray + icon cửa sổ + title còn.
-                dioxus::logger::tracing::debug!("[shell] dock badge: bus mất — ngừng publisher");
+                tracing::debug!("[shell] dock badge: bus mất — ngừng publisher");
                 return;
             }
             last = Some(count);

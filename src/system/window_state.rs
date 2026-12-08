@@ -56,9 +56,9 @@ impl WindowState {
     /// cửa sổ phình vượt màn hình sau nhiều phiên Wayland CSD).
     pub fn clamped_logical_size(&self, max_w: f64, max_h: f64) -> (f64, f64) {
         let (w, h) = self.logical_size();
-        let hi_w = max_w.max(820.0);
+        let hi_w = max_w.max(500.0);
         let hi_h = max_h.max(560.0);
-        (w.clamp(820.0, hi_w), h.clamp(560.0, hi_h))
+        (w.clamp(500.0, hi_w), h.clamp(560.0, hi_h))
     }
 }
 
@@ -134,6 +134,8 @@ pub struct ShellSettings {
     pub quick_react_default: String,
     /// Thanh cảm xúc cá nhân (1..=8 icon) khi chuột phải / bấm nút cảm xúc.
     pub quick_react_bar: Vec<String>,
+    /// Thư mục tải xuống mặc định do người dùng chọn (rỗng = tự nhận diện thư mục Downloads của OS).
+    pub download_dir: String,
 }
 
 pub fn default_quick_react_bar() -> Vec<String> {
@@ -170,6 +172,7 @@ impl Default for ShellSettings {
             quick_replies: default_quick_replies(),
             quick_react_default: "/-heart".to_string(),
             quick_react_bar: default_quick_react_bar(),
+            download_dir: String::new(),
         }
     }
 }
@@ -249,6 +252,12 @@ impl ShellSettings {
                 "ringtone" => {
                     if let Some(s) = v.as_str() {
                         out.ringtone = sanitize_file_name(s);
+                    }
+                }
+                "download_dir" => {
+                    if let Some(s) = v.as_str() {
+                        let clean = s.trim().trim_end_matches(['/', '\\']).to_string();
+                        out.download_dir = clean;
                     }
                 }
                 "quick_replies" => {
@@ -471,6 +480,64 @@ pub fn update_settings(patch: &serde_json::Value) -> ShellSettings {
     merged
 }
 
+/// Tự nhận diện thư mục Downloads mặc định theo hệ điều hành:
+/// - Linux: đọc `XDG_DOWNLOAD_DIR` từ `~/.config/user-dirs.dirs`, fallback `$HOME/Downloads`.
+/// - macOS: `$HOME/Downloads`.
+/// - Windows: `%USERPROFILE%\Downloads`.
+pub fn default_downloads_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(profile).join("Downloads");
+        }
+        return PathBuf::from("Downloads");
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let home = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        #[cfg(target_os = "linux")]
+        {
+            let cfg_root = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"));
+            if let Ok(raw) = std::fs::read_to_string(cfg_root.join("user-dirs.dirs")) {
+                for line in raw.lines() {
+                    let l = line.trim();
+                    if let Some(rest) = l.strip_prefix("XDG_DOWNLOAD_DIR=") {
+                        let unquoted = rest.trim().trim_matches('"');
+                        let expanded = if let Some(sub) = unquoted.strip_prefix("$HOME/") {
+                            home.join(sub)
+                        } else if unquoted == "$HOME" {
+                            home.clone()
+                        } else {
+                            PathBuf::from(unquoted)
+                        };
+                        if !expanded.as_os_str().is_empty() {
+                            return expanded;
+                        }
+                    }
+                }
+            }
+        }
+        home.join("Downloads")
+    }
+}
+
+/// Thư mục tải xuống hiệu lực: dùng `download_dir` người dùng chọn nếu hợp lệ,
+/// ngược lại fallback về `default_downloads_dir()` của hệ điều hành.
+pub fn effective_download_dir() -> PathBuf {
+    let custom = settings().download_dir;
+    let trimmed = custom.trim();
+    if !trimmed.is_empty() {
+        return PathBuf::from(trimmed);
+    }
+    default_downloads_dir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,11 +734,12 @@ mod tests {
             quick_replies: vec!["Đang bận".into()],
             quick_react_default: "/-heart".into(),
             quick_react_bar: default_quick_react_bar(),
+            download_dir: String::new(),
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 20);
+        assert_eq!(obj.len(), 21);
         assert_eq!(v["theme"], "light");
         assert_eq!(v["lang"], "en");
         assert_eq!(v["font_size"], "lg");
@@ -731,12 +799,12 @@ mod tests {
         };
         assert_eq!(bloated.clamped_logical_size(1440.0, 860.0), (1440.0, 860.0));
         let tiny = WindowState {
-            width: 600,
+            width: 360,
             height: 400,
             scale: 1.0,
             ..Default::default()
         };
-        assert_eq!(tiny.clamped_logical_size(1440.0, 860.0), (820.0, 560.0));
+        assert_eq!(tiny.clamped_logical_size(1440.0, 860.0), (500.0, 560.0));
     }
 
     #[test]

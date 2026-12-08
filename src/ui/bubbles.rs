@@ -1,16 +1,70 @@
-//! Bubble theo loại tin: quote/trả lời, voice (audio thật), file/ảnh/video/GIF,
-//! location, call, system + tick trạng thái đã đọc + chip tiến trình upload.
-//! Reference: `Zalo Linux/src/lib/components/chat/bubbles/*`.
+//! Toàn bộ bong bóng tin nhắn thuần GPUI (`render_message_row`) cùng các hàm phân tích thuần
+//! (`quote_of`, `poll_of`, `sticker_url_hint`, `parse_bank_syntax`, `parse_lat_lon`,
+//! `recalled_orig_text`, `reminder_of`, `decor_class_of`, `voice_duration`, `sender_avatar_src`).
 
-use dioxus::core::spawn_forever;
-use dioxus::prelude::*;
+use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, AsyncApp, BoxShadow, ElementId, Entity, FontWeight, Hsla, ImageSource,
+    MouseButton, ObjectFit, SharedString, Window, div, img, point, px,
+};
+use gpui_component::text::TextView;
+use gpui_component::tooltip::Tooltip;
 use serde_json::Value;
 
 use crate::api;
-use crate::i18n::{t, tr, Lang};
-use crate::ui::common::{fmt_size, initial_of, Avatar, EmojiText, Icon, Img};
+use crate::app::{
+    AppStore, LightboxItem, MsgPreviewModalState, ReminderDetailState, call_actions, chat_actions,
+    media_actions, social_actions, spawn_bg,
+};
+use crate::i18n::{Lang, t, tr};
+use crate::system;
+use crate::ui::common::{
+    MentionSegment, TextLinkPart, fmt_day_sep, fmt_size, fmt_time, initials, is_placeholder_text,
+    render_async_img, render_avatar, render_inline_preview_text, render_sticker_img_interactive,
+    request_emoji_for_store, split_mentions, split_urls,
+};
+use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
-use crate::Ui;
+use crate::ui::reaction::{render_heart_bursts, render_reaction_pills};
+use crate::ui::rich::{extract_first_url, render_link_preview_card, render_rich_card};
+use crate::ui::rows::Row;
+use crate::ui::theme::{Palette, hex, hexa, msg_font_px};
+
+// ---------------------------------------------------------------------------
+// Bộ nhớ đệm UI nhẹ (trạng thái mở rộng tin thu hồi, tra cứu file đĩa, poll fetch)
+// ---------------------------------------------------------------------------
+
+fn recalled_expanded() -> &'static RwLock<HashSet<String>> {
+    static SET: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn file_disk_checked() -> &'static RwLock<HashSet<String>> {
+    static SET: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn poll_fetched_once() -> &'static RwLock<HashSet<i64>> {
+    static SET: OnceLock<RwLock<HashSet<i64>>> = OnceLock::new();
+    SET.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn hash_u64(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Kiểu & hàm phân tích thuần (dùng chung cho rows.rs, api.rs, menu.rs, chat.rs)
+// ---------------------------------------------------------------------------
 
 /// Trích dẫn đã parse từ payload `content.quote|quoted|reply` gốc.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -42,7 +96,10 @@ fn quote_fallback_label(cli_msg_type: i64) -> &'static str {
 
 /// Parse JSON content thô (kiểu proto sync-v2 + WS/history + optimistic gửi đi).
 pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
-    let raw = content.get("quote").or_else(|| content.get("quoted")).or_else(|| content.get("reply"))?;
+    let raw = content
+        .get("quote")
+        .or_else(|| content.get("quoted"))
+        .or_else(|| content.get("reply"))?;
     let obj = match raw {
         Value::Object(_) => raw.clone(),
         Value::String(s) => {
@@ -80,8 +137,11 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
         msg = text(&["title", "description"]);
     }
     if msg.is_empty() {
-        // Nếu `attach` là JSON (ảnh/file/link), trích `title`/`description` thay vì hiện JSON thô.
-        if let Some(att_str) = obj.get("attach").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+        if let Some(att_str) = obj
+            .get("attach")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
             if let Ok(att_v) = serde_json::from_str::<Value>(att_str.trim()) {
                 msg = att_v
                     .get("title")
@@ -100,7 +160,11 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
             msg = fb.to_string();
         }
     }
-    let ts = match obj.get("ts").or_else(|| obj.get("time")).or_else(|| obj.get("msgTime")) {
+    let ts = match obj
+        .get("ts")
+        .or_else(|| obj.get("time"))
+        .or_else(|| obj.get("msgTime"))
+    {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
         _ => 0,
@@ -119,7 +183,7 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
     })
 }
 
-/// Quote từ payload gốc của tin (str JSON hoặc rỗng).
+/// Quote từ payload gốc của tin.
 pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
     let t = m.raw.trim_start();
     if !t.starts_with('{') {
@@ -162,85 +226,12 @@ pub fn mmss(secs: i64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Vị trí bong bóng sticker cụm: URL sprite/ảnh từng sticker.
+/// URL ảnh sticker chuẩn Zalo.
 pub fn sticker_src(id: i64) -> String {
     api::sticker_url(id, 130)
 }
 
-/// Tạo CSS inline cho dải sprite sticker.
-/// Luân phiên giữa 2 `@keyframes` giống nhau (`stk-strip-run-a` / `stk-strip-run-b`)
-/// mỗi khi `play_gen` tăng để WebKitGTK luôn khởi động lại animation từ khung 0
-/// trên mọi lần rê chuột mà không cần remount thẻ `<img>`.
-fn sticker_strip_style(frames: u32, size: u32, play_gen: u64) -> String {
-    let frames = frames.max(2);
-    let strip_w = frames * size;
-    if play_gen == 0 {
-        return format!("width:{strip_w}px;height:{size}px;");
-    }
-    let dur_ms = (frames * 78).clamp(480, 2600);
-    let anim_name = if play_gen % 2 == 1 {
-        "stk-strip-run-a"
-    } else {
-        "stk-strip-run-b"
-    };
-    format!(
-        "width:{strip_w}px;height:{size}px;will-change:transform;animation:{anim_name} {dur_ms}ms steps({frames}, end) 2;"
-    )
-}
-
-/// Sticker thông minh: tự phát hiện sprite động (`frames >= 2`).
-/// - Tin mới nhận/gửi (`autoplay = true`): chạy 2 nhịp rồi tự dừng ở khung đầu.
-/// - Tin lịch sử cũ: đứng yên (0% CPU), rê chuột vào (`onmouseenter`) chạy lại 2 nhịp.
-/// - Sticker tĩnh hoặc đang tải sprite: hiển thị ảnh tĩnh sắc nét bình thường.
-#[component]
-pub fn AnimatedSticker(
-    id: i64,
-    #[props(default = 130)] size: u32,
-    #[props(default = false)] autoplay: bool,
-) -> Element {
-    let sprite = use_resource(use_reactive!(|id| async move {
-        api::sticker_sprite_meta(id).await
-    }));
-    let mut play_gen = use_signal(move || if autoplay { 1u64 } else { 0u64 });
-    let meta_opt = sprite.read().as_ref().and_then(|x| x.clone());
-
-    if let Some(meta) = meta_opt {
-        let gen = *play_gen.read();
-        let strip_style = sticker_strip_style(meta.frames, size, gen);
-        return rsx! {
-            span {
-                class: "sticker-anim-wrap",
-                style: "width:{size}px;height:{size}px",
-                onmouseenter: move |_| {
-                    let next = *play_gen.peek() + 1;
-                    play_gen.set(next);
-                },
-                img {
-                    class: "sticker-strip",
-                    src: "{meta.uri}",
-                    style: "{strip_style}",
-                    alt: "Sticker",
-                    draggable: "false",
-                }
-            }
-        };
-    }
-
-    rsx! {
-        Img {
-            src: sticker_src(id),
-            class: "sticker-img".to_string(),
-            width: size,
-            fallback: "Sticker".to_string(),
-        }
-    }
-}
-
-/// Nhận diện sticker gửi dưới dạng GIF/ảnh (`chat.gif`/`chat.photo`) mà KHÔNG có
-/// field `sticker` (điện thoại hay gửi sticker động kiểu này): URL nằm trên CDN
-/// sticker Zalo (`zalo-api.zadn.vn`/`zadn.vn` + `emoticon`/`sticker`). Trả về
-/// URL render trần — nếu không, tin rơi vào `MediaBubble` bị bọc khung
-/// `.media-hit` (nền + bo góc) mà Zalo render trần tuyệt đối.
+/// Nhận diện sticker gửi dưới dạng GIF/ảnh (`chat.gif`/`chat.photo`) không có field `sticker`.
 pub fn sticker_url_hint(att: &api::Attachment) -> Option<String> {
     if !matches!(att.kind.as_str(), "gif" | "image") {
         return None;
@@ -260,875 +251,16 @@ pub fn sticker_url_hint(att: &api::Attachment) -> Option<String> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Tick trạng thái đã gửi (pending/sent/delivered/seen/failed) — SVG, không
-// glyph unicode. Backend: chat-event {type:"delivered"|"seen", ts} đánh dấu
-// các tin mine có ts <= mốc (wire trong main.rs).
-// ---------------------------------------------------------------------------
-
-#[component]
-pub fn Tick(m: api::Message, #[props(default = crate::i18n::current())] lang: Lang) -> Element {
-    if !m.mine {
-        return rsx! {};
-    }
-    if m.failed {
-        let lbl = t(lang, "Gửi lỗi", "Failed to send");
-        return rsx! {
-            span { class: "tick failed", title: lbl, aria_label: lbl,
-                Icon { name: "warn".to_string(), size: 11 }
-            }
-        };
-    }
-    if m.pending {
-        let lbl = t(lang, "Đang gửi", "Sending");
-        return rsx! {
-            span { class: "tick pending", title: lbl, aria_label: lbl,
-                Icon { name: "clock".to_string(), size: 11 }
-            }
-        };
-    }
-    if m.seen {
-        let lbl = t(lang, "Đã xem", "Seen");
-        return rsx! {
-            span { class: "tick seen", title: lbl, aria_label: lbl,
-                Icon { name: "double-check".to_string(), size: 12 }
-            }
-        };
-    }
-    if m.delivered {
-        let lbl = t(lang, "Đã nhận", "Delivered");
-        return rsx! {
-            span { class: "tick delivered", title: lbl, aria_label: lbl,
-                Icon { name: "double-check".to_string(), size: 12 }
-            }
-        };
-    }
-    let lbl = t(lang, "Đã gửi", "Sent");
-    rsx! {
-        span { class: "tick", title: lbl, aria_label: lbl,
-            Icon { name: "check".to_string(), size: 11 }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Quote / reply rendered từ payload gốc
-// ---------------------------------------------------------------------------
-
-#[component]
-pub fn QuoteBubble(ui: Ui, quote: QuoteInfo) -> Element {
-    let lang = ui.lang();
-    let ts = quote.ts;
-    let msg_id = quote.msg_id.clone();
-    let cli_id = quote.cli_id.clone();
-    let can_jump = ts > 0 || !msg_id.is_empty() || !cli_id.is_empty();
-    let body = if quote.msg.is_empty() {
-        t(lang, "Nội dung không khả dụng", "Content unavailable").to_string()
-    } else {
-        quote.msg.clone()
-    };
-    let owner = if !quote.owner.is_empty() {
-        quote.owner.clone()
-    } else if !quote.owner_id.is_empty() {
-        let my_uid = ui.my_uid.read().clone();
-        if quote.owner_id == my_uid {
-            t(lang, "Bạn", "You").to_string()
-        } else {
-            ui.group_info
-                .read()
-                .members
-                .iter()
-                .find(|m| m.uid == quote.owner_id)
-                .map(|m| m.name.clone())
-                .or_else(|| {
-                    ui.threads
-                        .read()
-                        .iter()
-                        .find(|t| t.id == quote.owner_id)
-                        .map(|t| t.name.clone())
-                })
-                .unwrap_or_default()
-        }
-    } else {
-        String::new()
-    };
-    let preview_fallback = crate::MsgPreviewModalState {
-        title: t(lang, "Tin nhắn gốc", "Original message").to_string(),
-        sender: owner.clone(),
-        body: body.clone(),
-        url: body
-            .split_whitespace()
-            .find(|w| w.starts_with("http://") || w.starts_with("https://"))
-            .unwrap_or("")
-            .to_string(),
-        ts,
-        hint: t(
-            lang,
-            "Tin nhắn nằm ngoài phạm vi lịch sử hiện có trên máy",
-            "Message is outside locally synced history",
-        )
-        .to_string(),
-        restore_item: None,
-    };
-    if can_jump {
-        rsx! {
-            button {
-                class: "quote",
-                title: t(lang, "Nhấn để xem tin gốc", "Click to view original message"),
-                aria_label: t(lang, "Xem tin gốc được trả lời", "View original replied message"),
-                r#type: "button",
-                onclick: move |e| {
-                    e.stop_propagation();
-                    crate::jump_to_with_preview(
-                        ui,
-                        msg_id.clone(),
-                        cli_id.clone(),
-                        ts,
-                        Some(preview_fallback.clone()),
-                    );
-                },
-                span { class: "qbar" }
-                span { class: "qmain",
-                    if !owner.is_empty() {
-                        b { "{owner}" }
-                    }
-                    span { class: "qtext", "{body}" }
-                }
-                span { class: "qgo", Icon { name: "chevron-right".to_string(), size: 14 } }
-            }
-        }
-    } else {
-        rsx! {
-            button {
-                class: "quote",
-                r#type: "button",
-                title: t(lang, "Nhấn để xem nội dung tin được trả lời", "Click to preview replied message"),
-                aria_label: t(lang, "Tin được trả lời", "Replied message"),
-                onclick: move |e| {
-                    e.stop_propagation();
-                    let mut ui = ui;
-                    ui.msg_preview_modal.set(Some(preview_fallback.clone()));
-                },
-                span { class: "qbar" }
-                span { class: "qmain",
-                    if !owner.is_empty() {
-                        b { "{owner}" }
-                    }
-                    span { class: "qtext", "{body}" }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Voice bubble: audio player thật + thời lượng + trạng thái gửi
-// ---------------------------------------------------------------------------
-
-fn sanitize_dom_id(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect()
-}
-
-fn voice_audio_dom_id(msg_id: &str, ts: i64) -> String {
-    let clean = sanitize_dom_id(msg_id);
-    if clean.is_empty() {
-        format!("va-{}", ts.unsigned_abs())
-    } else {
-        format!("va-{clean}")
-    }
-}
-
-fn voice_toggle_js(audio_id: &str, play: bool) -> String {
-    let safe_id = sanitize_dom_id(audio_id);
-    let id_js = serde_json::to_string(&safe_id).unwrap_or_else(|_| "\"\"".to_string());
-    if play {
-        format!(
-            "(()=>{{const a=document.getElementById({id_js});if(a){{document.querySelectorAll('audio.v-audio-hidden').forEach(x=>{{if(x!==a)x.pause();}});a.play().catch(()=>{{}});}}}})()"
-        )
-    } else {
-        format!("(()=>{{const a=document.getElementById({id_js});if(a)a.pause();}})()")
-    }
-}
-
-#[component]
-pub fn VoiceBubble(ui: Ui, m: api::Message, att: api::Attachment) -> Element {
-    let mut playing = use_signal(|| false);
-    let lang = ui.lang();
-    let dur = if att.size > 0 { att.size } else { voice_duration(&m) };
-    let upload = upload_for(ui, &m);
-    let label = if dur > 0 {
-        mmss(dur)
-    } else {
-        t(lang, "Tin nhắn thoại", "Voice message").into()
-    };
-    if att.url.is_empty() {
-        // Chưa có href (đang upload / backend TODO): khung giữ chỗ + progress.
-        let pct = upload.map(|(d, t)| if t > 0 { (d * 100) / t } else { 0 });
-        return rsx! {
-            div { class: "voice-bubble pending",
-                span { class: "v-ico", Icon { name: "mic".to_string(), size: 16 } }
-                div { class: "v-meta",
-                    div { class: "v-label", "{label}" }
-                    if let Some(p) = pct {
-                        div { class: "up-bar", div { class: "up-fill", style: "width:{p}%" } }
-                    }
-                }
-                if let Some(p) = pct {
-                    span { class: "v-up", "{p}%" }
-                } else if m.pending {
-                    span { class: "spin-dot" }
-                }
-            }
-        };
-    }
-    let audio_id = voice_audio_dom_id(&m.id, m.ts);
-    let aid_toggle = audio_id.clone();
-    rsx! {
-        div { class: if *playing.read() { "voice-bubble playing" } else { "voice-bubble" },
-            button {
-                class: "v-play",
-                r#type: "button",
-                title: if *playing.read() {
-                    t(lang, "Tạm dừng", "Pause")
-                } else {
-                    t(lang, "Phát tin nhắn thoại", "Play voice message")
-                },
-                onclick: move |e| {
-                    e.stop_propagation();
-                    let next = !*playing.read();
-                    playing.set(next);
-                    let js = voice_toggle_js(&aid_toggle, next);
-                    let _ = dioxus::document::eval(&js);
-                },
-                Icon {
-                    name: if *playing.read() { "pause".to_string() } else { "play".to_string() },
-                    size: 14,
-                }
-            }
-            div { class: "v-wave", aria_hidden: "true",
-                for (wi, h) in WAVE_HEIGHTS.iter().enumerate() {
-                    {
-                        let delay = (wi * 70) % 490;
-                        rsx! {
-                            span {
-                                key: "{wi}",
-                                class: "v-bar",
-                                style: "height:{h}%;animation-delay:{delay}ms",
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "v-meta",
-                div { class: "v-label", "{label}" }
-            }
-            audio {
-                id: "{audio_id}",
-                src: "{att.url}",
-                preload: "metadata",
-                class: "v-audio-hidden",
-                onended: move |_| playing.set(false),
-                onpause: move |_| playing.set(false),
-                onplay: move |_| playing.set(true),
-            }
-        }
-    }
-}
-
-/// Dải thanh waveform trang trí (tỉ lệ %, không đổi theo audio thật —
-/// WebKitGTK không đọc được duration từ JXL/ogg đủ tin cậy).
-const WAVE_HEIGHTS: &[u32] = &[38, 62, 90, 55, 74, 45, 84, 60, 34, 70, 92, 50, 66, 40, 78];
-
-// ---------------------------------------------------------------------------
-// File bubble + upload progress từ event `upload-progress`
-// ---------------------------------------------------------------------------
-
-/// Tiến trình upload đang chạy cho tin này (match theo id/kl_id chứa mã
-/// upload) — `None` nếu không có luồng nào khớp.
-pub fn upload_for(_ui: Ui, _m: &api::Message) -> Option<(i64, i64)> {
-    // Backend hiện phát `upload-progress {id,done,total}` với id sinh theo
-    // thread (`up-<tid>-<nanos>`), chưa gắn vào tin optimistic → không map
-    // được từng tin. Tiến trình hiển thị qua chip toàn composer.
-    None
-}
-
-/// Progress mới nhất đang chạy (done < total) để gắn vào pending file row.
-pub fn active_upload(ui: Ui) -> Option<(i64, i64)> {
-    let map = ui.uploads.read().clone();
-    map.values()
+/// Tiến trình upload đang chạy trên `AppStore`.
+pub fn active_upload(store: &AppStore) -> Option<(i64, i64)> {
+    store
+        .uploads
+        .values()
+        .find(|(_, tot)| *tot > 0)
         .copied()
-        .find(|&(d, t)| t > 0 && d < t)
-        .or_else(|| map.values().next().copied())
 }
 
-/// Bubble liên kết (thumb + title + desc + host, bấm mở ngoài). Thumb của
-/// payload hay là ảnh CDN hết hạn (photo-stal 404) → hiện Zx placeholder to
-/// đùng; khi đó rẽ sang card `parselink` (ảnh web thật, title/desc từ payload
-/// làm dự phòng) — xử lý hooks riêng nên component tách khỏi `bubble_body`.
-#[component]
-pub fn LinkBubble(ui: Ui, att: api::Attachment) -> Element {
-    let mut thumb_failed = use_signal(|| false);
-    let open_url = att.url.trim().to_string();
-    let href_url = if att.href.trim().is_empty() {
-        open_url.clone()
-    } else {
-        att.href.trim().to_string()
-    };
-    let card_url = if href_url.is_empty() { open_url.clone() } else { href_url.clone() };
-    let domain_hint = open_url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_string();
-    let show_thumb = !att.thumb.is_empty() && !*thumb_failed.read();
-    if show_thumb {
-        let t = att.thumb.clone();
-        let t_title = att.title.clone();
-        let t_detail = att.detail.clone();
-        let t_hint = domain_hint.clone();
-        let cu = card_url.clone();
-        rsx! {
-            button {
-                class: "link-bubble msg-link-preview clickable",
-                r#type: "button",
-                title: cu.clone(),
-                onclick: move |_| crate::open_external(&cu),
-                Img {
-                    key: "lt-{t}",
-                    src: t,
-                    class: "link-thumb".to_string(),
-                    width: 240,
-                    fallback: String::new(),
-                    on_error: move |_| thumb_failed.set(true),
-                }
-                div { class: "link-meta",
-                    div { class: "link-title", "{t_title}" }
-                    if !t_detail.is_empty() {
-                        div { class: "muted tiny link-desc", "{t_detail}" }
-                    }
-                    if !t_hint.is_empty() {
-                        div { class: "link-host tiny", "{t_hint}" }
-                    }
-                }
-            }
-        }
-    } else {
-        rsx! {
-            crate::ui::rich::LinkPreviewCard {
-                ui,
-                url: card_url,
-                fallback_title: if att.title.is_empty() { None } else { Some(att.title.clone()) },
-                fallback_desc: if att.detail.is_empty() { None } else { Some(att.detail.clone()) },
-            }
-        }
-    }
-}
-
-fn file_ext_label(title: &str, url: &str) -> String {    let pick = |s: &str| {
-        let base = s.split('?').next().unwrap_or(s);
-        let seg = base.rsplit('/').next().unwrap_or(base);
-        seg.rsplit_once('.')
-            .map(|(_, e)| e.trim().to_ascii_uppercase())
-            .filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-    };
-    pick(title).or_else(|| pick(url)).unwrap_or_else(|| "FILE".to_string())
-}
-
-fn file_ext_tone(ext: &str) -> &'static str {
-    match ext {
-        "PDF" => "fext-red",
-        "DOC" | "DOCX" | "MD" | "TXT" | "RTF" => "fext-blue",
-        "XLS" | "XLSX" | "CSV" => "fext-green",
-        "PPT" | "PPTX" | "ZIP" | "RAR" | "7Z" => "fext-orange",
-        "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "SVG" => "fext-purple",
-        _ => "fext-cyan",
-    }
-}
-
-#[component]
-pub fn FileBubble(ui: Ui, m: api::Message, att: api::Attachment) -> Element {
-    let lang = ui.lang();
-    let size = fmt_size(att.size);
-    let pct = upload_for(ui, &m).map(|(d, t)| if t > 0 { (d * 100 / t).min(100) } else { 0 });
-    let url = if att.href.is_empty() { att.url.clone() } else { att.href.clone() };
-    let name = m::file_name_hint("file", &att.title, &url);
-    let ext = file_ext_label(&att.title, &url);
-    let tone = file_ext_tone(&ext);
-    let savable = !url.trim().is_empty();
-    // File đã từng tải về máy (downloads/): mở trực tiếp từ đĩa thay vì tải lại
-    // URL remote (token hay chết với tin cũ/sync) — tra cứu async một lần.
-    let lookup_title = att.title.clone();
-    let lookup_url = url.clone();
-    let local_res =
-        use_resource(use_reactive!(|lookup_title, lookup_url| async move {
-            api::lookup_saved_file(&lookup_title, &lookup_url).await
-        }));
-    let cached_saved = ui.saved_files.read().get(&url).cloned();
-    let local_path = cached_saved
-        .filter(|p| !p.is_empty())
-        .or_else(|| local_res.read().as_ref().and_then(|x| x.clone()));
-    let has_local = local_path.as_deref().is_some_and(|p| !p.is_empty());
-    let local_path_open = local_path.clone().unwrap_or_default();
-    let is_downloading = ui.downloading_files.read().contains(&url);
-    let has_light_thumb = !att.thumb.trim().is_empty();
-    // Thumb file chết (CDN hết hạn → 404) thì ẩn hẳn preview, đỡ hiện
-    // placeholder Zx to đùng như thẻ lỗi.
-    let mut thumb_failed = use_signal(|| false);
-    let show_thumb = has_light_thumb && !*thumb_failed.read();
-    let thumb_src = att.thumb.clone();
-    let open_url = url.clone();
-    let open_name = name.clone();
-    let open_local_arg = local_path_open.clone();
-    rsx! {
-        div { class: "file-bubble-wrap",
-            if show_thumb {
-                button {
-                    class: "file-thumb-preview",
-                    r#type: "button",
-                    title: t(lang, "Xem nhanh ảnh gốc", "Quick preview original image"),
-                    onclick: {
-                        let full = att.thumb.clone();
-                        move |e| {
-                            e.stop_propagation();
-                            crate::open_media_lightbox(ui, crate::LightboxItem::photo(full.clone()));
-                        }
-                    },
-                    Img {
-                        key: "ft-{thumb_src}",
-                        src: thumb_src,
-                        class: "file-thumb-img".to_string(),
-                        width: 320,
-                        fallback: String::new(),
-                        on_error: move |_| thumb_failed.set(true),
-                    }
-                }
-            }
-            div {
-                class: "file-bubble",
-                title: if has_local {
-                    t(lang, "Tệp đã có trên máy — nhấn để mở ngay", "File saved locally — click to open")
-                } else if is_downloading {
-                    t(lang, "Đang tải tệp về máy…", "Downloading file…")
-                } else if savable {
-                    t(lang, "Nhấn để tải về máy và mở ngay", "Click to download and open")
-                } else {
-                    t(lang, "Tệp không còn tải được từ máy chủ (chỉ còn trên thiết bị đã gửi)", "File is no longer available on the server (only on sender's device)")
-                },
-                onclick: move |e| {
-                    if has_local || savable {
-                        e.stop_propagation();
-                        crate::open_or_download_file(ui, open_url.clone(), open_name.clone(), open_local_arg.clone(), true);
-                    }
-                },
-                span { class: "info-fext {tone}", "{ext}" }
-                div { class: "file-meta",
-                    div { class: "file-name", "{att.title}" }
-                    div { class: "file-sub",
-                        if is_downloading {
-                            "{t(lang, \"Đang tải về máy…\", \"Downloading…\")}"
-                        } else if has_local {
-                            if size.is_empty() {
-                                "{t(lang, \"Đã tải về máy — bấm để mở\", \"Downloaded — click to open\")}"
-                            } else {
-                                "{size} · {t(lang, \"Đã tải — bấm để mở\", \"Downloaded — click to open\")}"
-                            }
-                        } else if size.is_empty() && !savable {
-                            "{t(lang, \"Tệp không còn tồn tại trên máy chủ\", \"File no longer available on server\")}"
-                        } else if size.is_empty() {
-                            "{t(lang, \"Tệp đính kèm — bấm để tải & mở\", \"Attachment — click to download & open\")}"
-                        } else if !savable {
-                            "{size} · {t(lang, \"không còn link tải\", \"download link expired\")}"
-                        } else {
-                            "{size}"
-                        }
-                    }
-                    if let Some(p) = pct {
-                        div { class: "up-bar", div { class: "up-fill", style: "width:{p}%" } }
-                    }
-                }
-                div { class: "file-actions",
-                    if has_local {
-                        button {
-                            class: "icon-btn",
-                            title: t(lang, "Mở tệp đã lưu trên máy", "Open local file"),
-                            onclick: {
-                                let p = local_path_open.clone();
-                                move |e| {
-                                    e.stop_propagation();
-                                    crate::open_local(&p);
-                                }
-                            },
-                            Icon { name: "folder".to_string(), size: 14 }
-                        }
-                    } else if savable {
-                        button {
-                            class: "icon-btn",
-                            disabled: is_downloading,
-                            title: t(lang, "Tải xuống máy", "Download"),
-                            onclick: {
-                                let url = url.clone();
-                                let name = name.clone();
-                                move |e| {
-                                    e.stop_propagation();
-                                    crate::open_or_download_file(ui, url.clone(), name.clone(), String::new(), false);
-                                }
-                            },
-                            Icon { name: "download".to_string(), size: 14 }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Ảnh / GIF / video bubble (thống nhất badge + lightbox)
-// ---------------------------------------------------------------------------
-
-#[component]
-pub fn MediaBubble(
-    ui: Ui,
-    att: api::Attachment,
-    caption: String,
-    /// Kích thước khai báo trong content JSON (thumb_width/width…) — dùng làm
-    /// `aspect-ratio` của khung trước khi ảnh về, tránh nhảy layout.
-    #[props(default)]
-    dims: Option<(u32, u32)>,
-    /// Thời lượng video (giây) nếu có trong metadata JSON.
-    #[props(default = 0)]
-    duration_secs: i64,
-) -> Element {
-    let lang = ui.lang();
-    let src = m::media_src(&att.kind, &att.thumb, &att.url, &att.href);
-    // Xoay key theo URL GỐC (khớp key lightbox lưu), không theo thumb —
-    // như `getMediaRot(href || rawUrl)` của Image.svelte.
-    let rot = m::rot_get(&ui.media_rot.read(), &src.full);
-    let ratio = m::ratio_css(dims, rot);
-    let lightbox_item = crate::LightboxItem::media(
-        src.full.clone(),
-        src.preview.clone(),
-        src.video,
-    );
-    let kind_label = match m::MediaKind::from(&att.kind, &src.preview) {
-        m::MediaKind::Image => t(lang, "Ảnh", "Photo"),
-        m::MediaKind::Gif => "GIF",
-        m::MediaKind::Video => "Video",
-    };
-
-    // --- GIF dạng video (chat.gif href mp4/webm): <video autoplay loop muted>,
-    // dừng ngoài viewport nhờ IntersectionObserver (js một lần toàn app). ---
-    if src.video && att.kind == "gif" {
-        let video_src = src.preview.clone();
-        return rsx! {
-            div { class: "media-bubble",
-                div {
-                    class: "media-hit",
-                    title: t(lang, "Mở GIF", "Open GIF"),
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        crate::open_media_lightbox(ui, lightbox_item.clone());
-                    },
-                    video {
-                        class: "msg-video animated",
-                        src: "{video_src}",
-                        autoplay: true,
-                        loop: true,
-                        muted: true,
-                        playsinline: true,
-                        preload: "metadata",
-                        style: "aspect-ratio:{ratio}",
-                        draggable: "false",
-                    }
-                    span { class: "gif-badge", "GIF" }
-                }
-                if !caption.is_empty() {
-                    div { class: "media-caption", "{caption}" }
-                }
-            }
-        };
-    }
-
-    // --- video thật: khung thẻ video riêng biệt (poster + badge VIDEO/thời lượng + nút Play kính mờ). ---
-    if src.video {
-        let open_item = lightbox_item.clone();
-        return rsx! {
-            div { class: "media-bubble",
-                MediaVideoCard {
-                    ui,
-                    poster: src.poster.clone(),
-                    open_item,
-                    caption: caption.clone(),
-                    ratio,
-                    duration_secs,
-                }
-            }
-        };
-    }
-
-    // --- ảnh / GIF file: khung tỉ lệ khai báo + xoay theo lightbox. ---
-    let preview = src.preview.clone();
-    let open_item = lightbox_item.clone();
-    let fallback_url = if src.full.is_empty() { preview.clone() } else { src.full.clone() };
-    let fallback_name = m::file_name_hint(&att.kind, &att.title, &fallback_url);
-    rsx! {
-        MediaImageCard {
-            ui,
-            preview,
-            open_item,
-            caption: caption.clone(),
-            ratio,
-            rot,
-            kind_label,
-            fallback_url,
-            fallback_name,
-        }
-    }
-}
-
-/// Hiển thị cụm nhiều ảnh (album) gom gọn trong 1 bong bóng duy nhất (kèm text chú thích nếu có),
-/// bố cục mosaic cân đối theo số ảnh (2: 2 cột, 3: 1 lớn + 2 nhỏ, 4: 2×2, 5+: lưới 3 cột).
-#[component]
-pub fn PhotoGroupBubble(ui: Ui, photos: Vec<api::Message>) -> Element {
-    let lang = ui.lang();
-    let total = photos.len();
-    let grid_cls = match total {
-        0..=1 => "photo-album n1",
-        2 => "photo-album n2",
-        3 => "photo-album n3",
-        4 => "photo-album n4",
-        _ => "photo-album n5",
-    };
-    let mut captions: Vec<String> = Vec::new();
-    for p in &photos {
-        let cap = api::photo_caption_of(p);
-        if !cap.is_empty() && !captions.contains(&cap) {
-            captions.push(cap);
-        }
-    }
-    let caption = captions.join("\n");
-    let show_cap = total.min(9);
-    let extra = total.saturating_sub(9);
-
-    rsx! {
-        div { class: "media-bubble photo-album-wrap",
-            div { class: "{grid_cls}",
-                for (idx, p) in photos.iter().take(show_cap).enumerate() {
-                    if let Some(att) = p.attachment.as_ref() {
-                        {
-                            let src = m::media_src(&att.kind, &att.thumb, &att.url, &att.href);
-                            let preview = src.preview.clone();
-                            let open_item = crate::LightboxItem::media(
-                                if src.full.is_empty() { preview.clone() } else { src.full.clone() },
-                                preview.clone(),
-                                src.video,
-                            );
-                            let tile_cls = if total == 3 && idx == 0 {
-                                "photo-album-tile span2"
-                            } else {
-                                "photo-album-tile"
-                            };
-                            let more_badge = extra > 0 && idx + 1 == show_cap;
-                            rsx! {
-                                div {
-                                    key: "alb-{idx}-{p.ts}",
-                                    class: "{tile_cls}",
-                                    title: t(lang, "Nhấn để xem ảnh lớn", "Click to view full photo"),
-                                    onclick: move |e| {
-                                        e.stop_propagation();
-                                        crate::open_media_lightbox(ui, open_item.clone());
-                                    },
-                                    Img {
-                                        src: preview,
-                                        class: "photo-album-img".to_string(),
-                                        width: 360,
-                                        fallback: String::new(),
-                                    }
-                                    if more_badge {
-                                        div { class: "photo-album-more", "+{extra}" }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !caption.is_empty() {
-                div { class: "media-caption", "{caption}" }
-            }
-        }
-    }
-}
-
-/// Khung thẻ video riêng biệt cho chat: poster sắc nét theo đúng tỉ lệ, lớp phủ
-/// scrim giúp phân biệt ngay với ảnh tĩnh, badge góc trái trên (`VIDEO` + thời lượng),
-/// và nút Play tròn kính mờ căn tâm quang học mở trực tiếp trình phát Lightbox.
-#[component]
-fn MediaVideoCard(
-    ui: Ui,
-    poster: String,
-    open_item: crate::LightboxItem,
-    caption: String,
-    ratio: String,
-    duration_secs: i64,
-) -> Element {
-    let lang = ui.lang();
-    let dur_text = if duration_secs > 0 {
-        mmss(duration_secs)
-    } else {
-        String::new()
-    };
-    let open_click = open_item.clone();
-    let open_key = open_item;
-
-    rsx! {
-        div {
-            class: "media-hit video-card",
-            style: "aspect-ratio:{ratio}",
-            role: "button",
-            tabindex: "0",
-            title: t(lang, "Nhấn để xem video", "Click to play video"),
-            onclick: move |e| {
-                e.stop_propagation();
-                crate::open_media_lightbox(ui, open_click.clone());
-            },
-            onkeydown: move |e| {
-                if e.key() == Key::Enter || matches!(e.key(), Key::Character(ref s) if s == " ") {
-                    e.prevent_default();
-                    crate::open_media_lightbox(ui, open_key.clone());
-                }
-            },
-            if !poster.is_empty() {
-                Img {
-                    src: poster,
-                    class: "video-poster-img".to_string(),
-                    width: 560,
-                    fallback: String::new(),
-                }
-            } else {
-                div { class: "video-poster-empty",
-                    Icon { name: "video".to_string(), size: 32 }
-                }
-            }
-            div { class: "video-scrim", aria_hidden: "true" }
-            div { class: "video-chip",
-                Icon { name: "video".to_string(), size: 12 }
-                span { "VIDEO" }
-                if !dur_text.is_empty() {
-                    span { class: "video-chip-sep", "·" }
-                    span { class: "video-chip-dur", "{dur_text}" }
-                }
-            }
-            span { class: "video-play-btn", aria_hidden: "true",
-                Icon { name: "play".to_string(), size: 22 }
-            }
-        }
-        if !caption.is_empty() {
-            div { class: "media-caption", "{caption}" }
-        }
-    }
-}
-
-/// Thẻ ảnh (kèm placeholder tỉ lệ + fallback "Xem ngoài" khi decode hỏng).
-/// Tách component riêng để giữ signal `failed` theo từng ảnh.
-#[component]
-fn MediaImageCard(
-    ui: Ui,
-    preview: String,
-    open_item: crate::LightboxItem,
-    caption: String,
-    ratio: String,
-    rot: u32,
-    kind_label: &'static str,
-    fallback_url: String,
-    fallback_name: String,
-) -> Element {
-    let lang = ui.lang();
-    let mut failed = use_signal(|| false);
-    let open = {
-        let item = open_item.clone();
-        move |_: ()| {
-            crate::open_media_lightbox(ui, item.clone());
-        }
-    };
-
-    if *failed.read() {
-        return rsx! {
-            div { class: "media-bubble",
-                div { class: "media-fallback",
-                    span { class: "mf-ico", Icon { name: "image".to_string(), size: 18 } }
-                    span { class: "mf-text", "{kind_label} {t(lang, \"quá lớn hoặc không xem nổi trong khung chat\", \"is too large or cannot be displayed in chat\")}" }
-                    span { class: "mf-actions",
-                        button {
-                            class: "btn ghost small",
-                            title: t(lang, "Tải về rồi mở bằng app hệ thống", "Download and open with system app"),
-                            onclick: {
-                                let url = fallback_url.clone();
-                                let name = fallback_name.clone();
-                                move |_| crate::view_outside(ui, url.clone(), name.clone())
-                            },
-                            "{t(lang, \"Xem ngoài\", \"Open externally\")}"
-                        }
-                        button {
-                            class: "btn ghost small",
-                            title: t(lang, "Mở liên kết trong trình duyệt", "Open link in browser"),
-                            onclick: {
-                                let url = fallback_url.clone();
-                                move |_| crate::open_external(&url)
-                            },
-                            "{t(lang, \"Mở liên kết\", \"Open link\")}"
-                        }
-                    }
-                }
-                if !caption.is_empty() {
-                    div { class: "media-caption", "{caption}" }
-                }
-            }
-        };
-    }
-
-    let tf = if rot != 0 {
-        format!("transform:rotate({rot}deg)")
-    } else {
-        String::new()
-    };
-    rsx! {
-        div { class: "media-bubble",
-            button {
-                class: "media-hit",
-                title: t(lang, "Mở ảnh", "Open photo"),
-                r#type: "button",
-                style: "aspect-ratio:{ratio}",
-                onclick: move |e| {
-                    e.stop_propagation();
-                    open(());
-                },
-                div { class: "media-rot", style: "{tf}",
-                    Img {
-                        src: preview.clone(),
-                        class: "msg-img".to_string(),
-                        width: 560,
-                        fallback: String::new(),
-                        on_error: move |_| failed.set(true),
-                    }
-                }
-            }
-            if !caption.is_empty() {
-                div { class: "media-caption", "{caption}" }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Location bubble — bản đồ trực quan (OSM tiles / ảnh tĩnh) + Avatar check-in pin
-// ---------------------------------------------------------------------------
-
-/// Trích toạ độ `(lat, lon)` từ chuỗi `"10.77,106.70"` hoặc URL Google Maps (`?q=lat,lon`, `@lat,lon`).
+/// Trích toạ độ `(lat, lon)` từ chuỗi `"10.77,106.70"` hoặc URL Google Maps.
 pub fn parse_lat_lon(att: &api::Attachment) -> Option<(f64, f64)> {
     fn from_pair(s: &str) -> Option<(f64, f64)> {
         let mut parts = s.split(',');
@@ -1140,7 +272,10 @@ pub fn parse_lat_lon(att: &api::Attachment) -> Option<(f64, f64)> {
             .next()?
             .parse()
             .ok()?;
-        if (-85.0..=85.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (lat != 0.0 || lon != 0.0) {
+        if (-85.0..=85.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon)
+            && (lat != 0.0 || lon != 0.0)
+        {
             Some((lat, lon))
         } else {
             None
@@ -1162,215 +297,13 @@ pub fn parse_lat_lon(att: &api::Attachment) -> Option<(f64, f64)> {
     None
 }
 
-/// Tính `(tile_x, tile_y, offset_px_x, offset_px_y)` Web Mercator ở zoom `z` (mỗi tile 256×256px).
-fn lat_lon_to_tile(lat: f64, lon: f64, z: u32) -> (i32, i32, f64, f64) {
+fn lat_lon_to_tile(lat: f64, lon: f64, z: u32) -> (i32, i32) {
     let n = (1u64 << z) as f64;
     let xf = (lon + 180.0) / 360.0 * n;
     let lat_rad = lat.to_radians();
     let yf = (1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) / 2.0 * n;
-    let tx = xf.floor() as i32;
-    let ty = yf.floor() as i32;
-    let px = (xf - tx as f64) * 256.0;
-    let py = (yf - ty as f64) * 256.0;
-    (tx, ty, px, py)
+    (xf.floor() as i32, yf.floor() as i32)
 }
-
-#[component]
-pub fn LocationBubble(
-    ui: Ui,
-    att: api::Attachment,
-    sender_avatar: String,
-    sender_name: String,
-) -> Element {
-    let lang = ui.lang();
-    let maps_url = if !att.url.trim().is_empty() {
-        att.url.clone()
-    } else {
-        format!("https://www.google.com/maps/search/?api=1&query={}", urlencoding(&att.title))
-    };
-    let coords = parse_lat_lon(&att);
-    let copy_addr = att.title.clone();
-    let map_open_url = maps_url.clone();
-    let zoom = 15u32;
-    let tile_grid = coords.map(|(lat, lon)| {
-        let (tx, ty, px, py) = lat_lon_to_tile(lat, lon, zoom);
-        // Khung hiển thị bản đồ 300×156px; tâm lưới 3×3 (768×768px) ở tile giữa (offset 256 + px, 256 + py).
-        let shift_x = 150.0 - (256.0 + px);
-        let shift_y = 78.0 - (256.0 + py);
-        let max_t = (1i32 << zoom) - 1;
-        let mut urls = Vec::with_capacity(9);
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let x = (tx + dx).rem_euclid(max_t + 1);
-                let y = (ty + dy).clamp(0, max_t);
-                urls.push(format!("https://tile.openstreetmap.org/{zoom}/{x}/{y}.png"));
-            }
-        }
-        (shift_x, shift_y, urls)
-    });
-    let pin_label = if sender_name.trim().is_empty() {
-        t(lang, "Vị trí", "Location").to_string()
-    } else {
-        sender_name
-    };
-
-    rsx! {
-        div { class: "loc-bubble",
-            div {
-                class: "loc-map-stage",
-                title: "{map_open_url}",
-                onclick: {
-                    let u = map_open_url.clone();
-                    move |e| {
-                        e.stop_propagation();
-                        crate::open_external(&u);
-                    }
-                },
-                if !att.thumb.is_empty() {
-                    Img { src: att.thumb.clone(), class: "loc-map".to_string(), width: 320, fallback: String::new() }
-                } else if let Some((sx, sy, tiles)) = tile_grid {
-                    div {
-                        class: "loc-tile-grid",
-                        style: "transform: translate({sx:.1}px, {sy:.1}px);",
-                        for (i, turl) in tiles.into_iter().enumerate() {
-                            img {
-                                key: "tile-{i}",
-                                class: "loc-tile",
-                                src: "{turl}",
-                                alt: "",
-                                draggable: "false",
-                            }
-                        }
-                    }
-                } else {
-                    div { class: "loc-map ph",
-                        div { class: "loc-grid-bg", aria_hidden: "true" }
-                    }
-                }
-                // Avatar check-in pin đặt đúng tâm tọa độ giống bản đồ Zalo
-                div { class: "loc-avatar-pin",
-                    span { class: "loc-pin-pulse", aria_hidden: "true" }
-                    div { class: "loc-pin-head",
-                        Avatar { src: sender_avatar.clone(), name: pin_label.clone(), size: 32, group: false }
-                    }
-                    span { class: "loc-pin-tip", aria_hidden: "true" }
-                }
-                span { class: "loc-gmaps-chip",
-                    Icon { name: "pin-map".to_string(), size: 11 }
-                    span { "Google Maps" }
-                }
-            }
-            div {
-                class: "loc-meta clickable",
-                title: "{maps_url}",
-                onclick: {
-                    let u = maps_url.clone();
-                    move |e| {
-                        e.stop_propagation();
-                        crate::open_external(&u);
-                    }
-                },
-                div { class: "loc-meta-text",
-                    div { class: "loc-title", "{att.title}" }
-                    if !att.detail.is_empty() && att.detail != att.title {
-                        div { class: "muted tiny", "{att.detail}" }
-                    }
-                }
-                button {
-                    class: "icon-btn loc-copy-btn",
-                    r#type: "button",
-                    title: t(lang, "Sao chép địa chỉ", "Copy address"),
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        crate::copy_text(ui, copy_addr.clone());
-                    },
-                    Icon { name: "copy".to_string(), size: 13 }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Danh thiếp kèm SĐT (`recommened.user` / `chat.contact`)
-// ---------------------------------------------------------------------------
-
-#[component]
-pub fn ContactBubble(ui: Ui, att: api::Attachment) -> Element {
-    let lang = ui.lang();
-    let phone = att.detail.trim().to_string();
-    let uid = att.href.trim().to_string();
-    let qr_url = att.url.trim().to_string();
-    let name = att.title.clone();
-    rsx! {
-        div { class: "vcard-bubble",
-            div { class: "vcard-top",
-                Avatar { src: att.thumb.clone(), name: name.clone(), size: 46, group: false }
-                div { class: "vcard-meta",
-                    div { class: "vcard-kicker",
-                        Icon { name: "contact".to_string(), size: 12 }
-                        span { "{t(lang, \"Danh thiếp Zalo\", \"Zalo Contact\")}" }
-                    }
-                    div { class: "vcard-name", "{name}" }
-                    if !phone.is_empty() {
-                        div { class: "vcard-phone", "{phone}" }
-                    }
-                }
-                if !qr_url.is_empty() {
-                    button {
-                        class: "vcard-qr-btn",
-                        r#type: "button",
-                        title: t(lang, "Xem mã QR danh thiếp", "View contact QR code"),
-                        onclick: {
-                            let q = qr_url.clone();
-                            move |e| {
-                                e.stop_propagation();
-                                crate::open_media_lightbox(ui, crate::LightboxItem::photo(q.clone()));
-                            }
-                        },
-                        Img { src: qr_url.clone(), class: "vcard-qr-img".to_string(), width: 96, fallback: "QR".to_string() }
-                    }
-                }
-            }
-            div { class: "vcard-acts",
-                if !phone.is_empty() {
-                    button {
-                        class: "vcard-btn",
-                        r#type: "button",
-                        onclick: {
-                            let p = phone.clone();
-                            move |e| {
-                                e.stop_propagation();
-                                crate::copy_text(ui, p.clone());
-                            }
-                        },
-                        Icon { name: "copy".to_string(), size: 12 }
-                        span { "{t(lang, \"Sao chép SĐT\", \"Copy phone\")}" }
-                    }
-                }
-                if !uid.is_empty() && uid != "0" {
-                    button {
-                        class: "vcard-btn primary",
-                        r#type: "button",
-                        onclick: {
-                            let target = uid.clone();
-                            move |e| {
-                                e.stop_propagation();
-                                crate::open_direct_chat(ui, target.clone());
-                            }
-                        },
-                        Icon { name: "chat".to_string(), size: 12 }
-                        span { "{t(lang, \"Nhắn tin\", \"Message\")}" }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Thẻ tài khoản ngân hàng + VietQR (từ `zinstant.bankcard` hoặc cú pháp text)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct BankCardInfo {
@@ -1430,18 +363,14 @@ const VN_BANKS: &[(&str, &str, &str, &[&str])] = &[
     ("963388", "TIMO", "Timo Digital Bank", &["timo"]),
 ];
 
-fn lookup_bank_by_bin(bin: &str) -> Option<(&'static str, &'static str)> {
-    VN_BANKS
-        .iter()
-        .find(|(b, _, _, _)| *b == bin.trim())
-        .map(|(_, short, full, _)| (*short, *full))
-}
-
-/// Nhận diện cú pháp tài khoản ngân hàng Việt Nam trong tin nhắn text (cả chiều gửi & chiều nhận),
-/// ví dụ: `"ACB 123456\nNguyen Van A"`, `"VCB 0123456789"`, `"STK 123456 - ACB"`.
+/// Nhận diện cú pháp tài khoản ngân hàng Việt Nam trong tin text.
 pub fn parse_bank_syntax(text: &str) -> Option<BankCardInfo> {
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.len() > 260 || trimmed.contains("http://") || trimmed.contains("https://") {
+    if trimmed.is_empty()
+        || trimmed.len() > 260
+        || trimmed.contains("http://")
+        || trimmed.contains("https://")
+    {
         return None;
     }
     let mut found_bank: Option<(&'static str, &'static str, &'static str)> = None;
@@ -1453,7 +382,7 @@ pub fn parse_bank_syntax(text: &str) -> Option<BankCardInfo> {
         if line.is_empty() {
             continue;
         }
-        let mut line_had_bank_or_acc = false;
+        let mut line_had = false;
         let low_line = line.to_ascii_lowercase();
         if found_bank.is_none() {
             for &(bin, short, full, aliases) in VN_BANKS {
@@ -1465,7 +394,7 @@ pub fn parse_bank_syntax(text: &str) -> Option<BankCardInfo> {
                 });
                 if matched {
                     found_bank = Some((bin, short, full));
-                    line_had_bank_or_acc = true;
+                    line_had = true;
                     break;
                 }
             }
@@ -1473,19 +402,20 @@ pub fn parse_bank_syntax(text: &str) -> Option<BankCardInfo> {
         if found_acc.is_none() {
             for tok in line.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-')) {
                 let digits: String = tok.chars().filter(|c| c.is_ascii_digit()).collect();
-                // Số tài khoản NH Việt Nam: 5–20 chữ số, tránh nhận nhầm năm/ngày/giờ hoặc SĐT có +84.
                 if (5..=20).contains(&digits.len()) && !tok.contains(':') {
                     found_acc = Some(digits);
-                    line_had_bank_or_acc = true;
+                    line_had = true;
                     break;
                 }
             }
         }
-        if !line_had_bank_or_acc && line_idx > 0 && holder_lines.is_empty() {
+        if !line_had && line_idx > 0 && holder_lines.is_empty() {
             let clean = line
                 .trim_start_matches(|c: char| matches!(c, '-' | ':' | '•' | ' '))
                 .trim();
-            if (3..=56).contains(&clean.len()) && clean.chars().all(|c| c.is_alphabetic() || c.is_whitespace()) {
+            if (3..=56).contains(&clean.len())
+                && clean.chars().all(|c| c.is_alphabetic() || c.is_whitespace())
+            {
                 holder_lines.push(clean.to_string());
             }
         }
@@ -1500,156 +430,6 @@ pub fn parse_bank_syntax(text: &str) -> Option<BankCardInfo> {
         account_no: acc,
         holder: holder_lines.into_iter().next().unwrap_or_default(),
     })
-}
-
-fn parse_bankcard_html(html: &str) -> Option<BankCardInfo> {
-    let extract_by_id_or_class = |needle: &str| -> String {
-        let Some(pos) = html.find(needle) else {
-            return String::new();
-        };
-        let after = &html[pos + needle.len()..];
-        let Some(gt) = after.find('>') else {
-            return String::new();
-        };
-        let rest = &after[gt + 1..];
-        let end = rest.find('<').unwrap_or(rest.len());
-        rest[..end].trim().to_string()
-    };
-    let bin = extract_by_id_or_class("id=\"bank_bin\"");
-    let number = extract_by_id_or_class("number_text");
-    let mut name = extract_by_id_or_class("bank_info");
-    if name.is_empty() {
-        name = extract_by_id_or_class("normal_text");
-    }
-    if bin.is_empty() && number.is_empty() {
-        return None;
-    }
-    let (short, fallback_name) = lookup_bank_by_bin(&bin).unwrap_or(("BANK", tr("Ngân hàng", "Bank")));
-    let bank_name = if name.is_empty() {
-        fallback_name.to_string()
-    } else {
-        name
-    };
-    Some(BankCardInfo {
-        bin,
-        short_name: short.to_string(),
-        bank_name,
-        account_no: number,
-        holder: String::new(),
-    })
-}
-
-#[component]
-pub fn BankBubble(
-    ui: Ui,
-    #[props(default)]
-    info: Option<BankCardInfo>,
-    #[props(default)]
-    data_url: String,
-) -> Element {
-    let lang = ui.lang();
-    let mut loaded = use_signal(move || info.clone());
-    let mut fetched = use_signal(|| false);
-    let url_src = data_url.clone();
-    use_effect(move || {
-        if loaded.peek().is_none() && !*fetched.peek() && !url_src.is_empty() {
-            fetched.set(true);
-            let u = url_src.clone();
-            spawn(async move {
-                if let Ok(html) = zalo_app::rich::fetch_zinstant_payload(
-                    &u,
-                    &api::rich_cache_dir(),
-                )
-                .await
-                {
-                    if let Some(parsed) = parse_bankcard_html(&html) {
-                        loaded.set(Some(parsed));
-                    }
-                }
-            });
-        }
-    });
-
-    let Some(card) = loaded.read().clone() else {
-        return rsx! {
-            div { class: "bank-bubble loading",
-                span { class: "bank-badge", Icon { name: "bank".to_string(), size: 15 } }
-                div { class: "bank-meta",
-                    div { class: "bank-name", "{t(lang, \"Tài khoản ngân hàng\", \"Bank account\")}" }
-                    div { class: "muted tiny", "{t(lang, \"Đang tải thông tin chuyển khoản…\", \"Loading transfer details…\")}" }
-                }
-            }
-        };
-    };
-
-    let qr_url = card.vietqr_url();
-    let acc_copy = card.account_no.clone();
-    let full_copy = if card.holder.is_empty() {
-        format!("{} {}", card.short_name, card.account_no)
-    } else {
-        format!("{} {} - {}", card.short_name, card.account_no, card.holder)
-    };
-    rsx! {
-        div { class: "bank-bubble",
-            div { class: "bank-head",
-                span { class: "bank-badge", "{card.short_name}" }
-                div { class: "bank-head-meta",
-                    div { class: "bank-name", "{card.bank_name}" }
-                    div { class: "muted tiny", "{t(lang, \"Chuyển khoản nhanh VietQR\", \"VietQR Quick Transfer\")}" }
-                }
-            }
-            div { class: "bank-body",
-                div { class: "bank-info-col",
-                    div { class: "bank-acc-lbl", "{t(lang, \"Số tài khoản\", \"Account number\")}" }
-                    div { class: "bank-acc-no", "{card.account_no}" }
-                    if !card.holder.is_empty() {
-                        div { class: "bank-holder", "{card.holder}" }
-                    }
-                }
-                if !qr_url.is_empty() {
-                    button {
-                        class: "bank-qr-btn",
-                        r#type: "button",
-                        title: t(lang, "Phóng to mã VietQR để quét", "Enlarge VietQR code to scan"),
-                        onclick: {
-                            let q = qr_url.clone();
-                            move |e| {
-                                e.stop_propagation();
-                                crate::open_media_lightbox(ui, crate::LightboxItem::photo(q.clone()));
-                            }
-                        },
-                        img {
-                            class: "bank-qr-img",
-                            src: "{qr_url}",
-                            alt: "VietQR",
-                            loading: "lazy",
-                        }
-                    }
-                }
-            }
-            div { class: "bank-acts",
-                button {
-                    class: "bank-btn primary",
-                    r#type: "button",
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        crate::copy_text(ui, acc_copy.clone());
-                    },
-                    Icon { name: "copy".to_string(), size: 12 }
-                    span { "{t(lang, \"Sao chép STK\", \"Copy account\")}" }
-                }
-                button {
-                    class: "bank-btn",
-                    r#type: "button",
-                    onclick: move |e| {
-                        e.stop_propagation();
-                        crate::copy_text(ui, full_copy.clone());
-                    },
-                    span { "{t(lang, \"Chép tất cả\", \"Copy all\")}" }
-                }
-            }
-        }
-    }
 }
 
 /// Nhận diện tin nhắn chữ kèm Style / Typo của Zalo (`propertyExt.ext.decorInfo`).
@@ -1677,6 +457,20 @@ pub fn decor_class_of(raw: &str) -> Option<&'static str> {
     })
 }
 
+fn decor_accent_color(cls: &str) -> Hsla {
+    if cls.ends_with("deco-0") {
+        hex(0x3b82f6)
+    } else if cls.ends_with("deco-1") {
+        hex(0xec4899)
+    } else if cls.ends_with("deco-2") {
+        hex(0x10b981)
+    } else if cls.ends_with("deco-3") {
+        hex(0xf59e0b)
+    } else {
+        hex(0x8b5cf6)
+    }
+}
+
 fn urlencoding(s: &str) -> String {
     let mut out = String::new();
     for b in s.as_bytes() {
@@ -1691,285 +485,7 @@ fn urlencoding(s: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Call / System
-// ---------------------------------------------------------------------------
-
-#[component]
-pub fn CallBubble(ui: Ui, m: api::Message, att: api::Attachment, is_group: bool) -> Element {
-    let lang = ui.lang();
-    let dl = att.detail.to_lowercase();
-    let miss = dl.contains("misscall");
-    let is_video = dl.contains("|video");
-    let title = if is_group {
-        if miss {
-            if is_video {
-                t(lang, "Cuộc gọi video nhóm nhỡ", "Missed group video call")
-            } else {
-                t(lang, "Cuộc gọi nhóm nhỡ", "Missed group call")
-            }
-        } else if is_video {
-            t(lang, "Cuộc gọi video nhóm", "Group video call")
-        } else {
-            t(lang, "Cuộc gọi nhóm", "Group call")
-        }
-    } else if miss {
-        if m.mine {
-            t(lang, "Cuộc gọi nhỡ", "Missed call")
-        } else {
-            t(lang, "Bạn bị nhỡ", "Missed call")
-        }
-    } else if is_video {
-        if m.mine {
-            t(lang, "Cuộc gọi video đi", "Outgoing video call")
-        } else {
-            t(lang, "Cuộc gọi video đến", "Incoming video call")
-        }
-    } else if m.mine {
-        t(lang, "Cuộc gọi thoại đi", "Outgoing voice call")
-    } else {
-        t(lang, "Cuộc gọi thoại đến", "Incoming voice call")
-    };
-    let dur = if att.size > 0 { mmss(att.size) } else { String::new() };
-    let caller = if is_group && !m.sender.trim().is_empty() {
-        m.sender.trim().to_string()
-    } else {
-        String::new()
-    };
-    rsx! {
-        div { class: if miss { "call-bubble bad" } else { "call-bubble" },
-            div { class: "call-title", "{title}" }
-            if !caller.is_empty() {
-                div { class: "call-sub muted small", "{caller}" }
-            }
-            div { class: "call-sub",
-                if is_group {
-                    Icon { name: if is_video { "video".to_string() } else { "users".to_string() }, size: 14 }
-                    span {
-                        if is_video {
-                            "{t(lang, \"Cuộc gọi video nhóm\", \"Group video call\")}"
-                        } else {
-                            "{t(lang, \"Cuộc gọi nhóm\", \"Group call\")}"
-                        }
-                    }
-                } else if is_video {
-                    Icon { name: "video".to_string(), size: 14 }
-                    span { "{t(lang, \"Cuộc gọi video\", \"Video call\")}" }
-                } else {
-                    Icon { name: "phone".to_string(), size: 14 }
-                    span { "{t(lang, \"Cuộc gọi thoại\", \"Voice call\")}" }
-                }
-                if !dur.is_empty() {
-                    span { class: "call-dur-inline", "· {dur}" }
-                }
-            }
-            button {
-                class: "call-again",
-                r#type: "button",
-                onclick: move |e| {
-                    e.stop_propagation();
-                    crate::start_call(ui, is_video);
-                },
-                Icon { name: if is_video { "video".to_string() } else { "phone".to_string() }, size: 14 }
-                span {
-                    if is_group {
-                        "{t(lang, \"Gọi nhóm\", \"Group call\")}"
-                    } else {
-                        "{t(lang, \"Gọi lại\", \"Call back\")}"
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Đọc `params.highLightsV2` của system note (msginfo.actionlist): danh sách
-/// `(tên, type, uid)` — type 0 = người, type 1 = tin nhắn được tham chiếu
-/// (ghim / đổi lựa chọn bình chọn...). Đối chiếu Zalo Web: tên in màu accent,
-/// bấm tên người mở card profile.
-fn system_highlights(raw: &str) -> Vec<(String, u8, String)> {
-    let t = raw.trim_start();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else {
-        return Vec::new();
-    };
-    let params = v
-        .get("params")
-        .cloned()
-        .unwrap_or_default();
-    let params = if params.is_object() {
-        params
-    } else if let Some(s) = params.as_str() {
-        serde_json::from_str::<serde_json::Value>(s).unwrap_or_default()
-    } else {
-        return Vec::new();
-    };
-    let arr = params
-        .get("highLightsV2")
-        .or_else(|| params.pointer("/customMsg/highLightsV2"))
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
-    arr.iter()
-        .filter_map(|h| {
-            let name = h.get("dpn").and_then(|x| x.as_str())?.to_string();
-            let ty = h.get("type").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
-            let uid = h
-                .get("uid")
-                .map(|x| x.to_string())
-                .unwrap_or_default();
-            Some((name, ty, uid))
-        })
-        .collect()
-}
-
-/// "Xem" của system note (ghim / đổi lựa chọn bình chọn...): raw không mang
-/// msgId, chỉ mang tên tin được tham chiếu (`highLightsV2` type 1) → tìm tin
-/// khớp tên trong thread hiện tại rồi nhảy tới (khớp chính xác trước, rồi khớp
-/// chứa). Không tìm thấy → toast thông báo.
-fn jump_to_referenced_msg(ui: Ui, needle: &str) {
-    let lang = ui.lang();
-    let list = ui.messages.read().clone();
-    let n = needle.trim().to_lowercase();
-    if n.is_empty() {
-        crate::toast(
-            ui,
-            t(lang, "Không tìm thấy tin nhắn được nhắc tới", "Referenced message not found"),
-            false,
-        );
-        return;
-    }
-    let find = |exact: bool| {
-        list.iter().rev().find(|mm| {
-            let t = mm.text.trim().to_lowercase();
-            if t.is_empty() {
-                return false;
-            }
-            if exact {
-                t == n
-            } else {
-                t.contains(&n)
-            }
-        })
-    };
-    let target = find(true).or_else(|| find(false));
-    match target {
-        Some(m) => crate::jump_to(ui, m.id.clone(), m.cli_id.clone(), m.ts),
-        None => crate::toast(
-            ui,
-            t(
-                lang,
-                "Tin nhắn được nhắc tới không còn trong hội thoại",
-                "Referenced message is no longer in this conversation",
-            ),
-            false,
-        ),
-    }
-}
-
-#[component]
-pub fn SystemNote(ui: Ui, m: api::Message) -> Element {
-    let lang = ui.lang();
-    let text = if m.text.trim().is_empty() {
-        t(lang, "[Tin nhắn hệ thống]", "[System message]").to_string()
-    } else {
-        m.text.clone()
-    };
-    // Tách text thành đoạn thường + đoạn highlight (match tên highLightsV2,
-    // duyệt tuần tự để mỗi tên chỉ ăn đúng một vị trí).
-    let hls = system_highlights(&m.raw);
-    let mut segments: Vec<(String, Option<(String, u8, String)>)> = Vec::new();
-    let mut rest = text.clone();
-    for (name, ty, uid) in hls.iter() {
-        if name.is_empty() {
-            continue;
-        }
-        if let Some(pos) = rest.find(name.as_str()) {
-            if pos > 0 {
-                segments.push((rest[..pos].to_string(), None));
-            }
-            segments.push((name.clone(), Some((name.clone(), *ty, uid.clone()))));
-            rest = rest[pos + name.len()..].to_string();
-        }
-    }
-    if !rest.is_empty() {
-        segments.push((rest.to_string(), None));
-    }
-
-    let is_rem_deleted = m.kind == "chat.webcontent"
-        && (m.raw.contains("templateId=11397") || m.raw.contains("action.group.create.reminder"));
-    let has_referenced = !is_rem_deleted && hls.iter().any(|h| h.1 == 1);
-    let ref_name = hls
-        .iter()
-        .find(|h| h.1 == 1)
-        .map(|h| h.0.clone())
-        .unwrap_or_default();
-    rsx! {
-        div { class: if is_rem_deleted { "sysmsg sysmsg-rem-del" } else { "sysmsg" },
-            if is_rem_deleted {
-                span { class: "sysmsg-rem-ico",
-                    Icon { name: "clock".to_string(), size: 13 }
-                }
-            }
-            for (idx, (seg, hl)) in segments.iter().enumerate() {
-                if let Some((name, ty, uid)) = hl {
-                    span {
-                        class: if *ty == 0 && !uid.is_empty() && uid != "0" { "sysmsg-hl clickable" } else { "sysmsg-hl" },
-                        key: "sys-hl-{idx}",
-                        onclick: {
-                            let member = api::GroupMember {
-                                uid: uid.clone(),
-                                name: name.clone(),
-                                avatar: String::new(),
-                                global: String::new(),
-                                admin: false,
-                            };
-                            let is_person = *ty == 0 && !uid.is_empty() && uid != "0";
-                            move |e: dioxus::prelude::MouseEvent| {
-                                e.stop_propagation();
-                                if is_person {
-                                    crate::open_person_card(ui, member.clone());
-                                }
-                            }
-                        },
-                        "{name}"
-                    }
-                } else {
-                    span { key: "sys-seg-{idx}", "{seg}" }
-                }
-            }
-            if is_rem_deleted {
-                span {
-                    class: "sysmsg-hl clickable",
-                    onclick: move |e: dioxus::prelude::MouseEvent| {
-                        e.stop_propagation();
-                        let mut ui = ui;
-                        ui.show_info.set(true);
-                        ui.info_tab.set(2);
-                        crate::load_info_now(ui);
-                    },
-                    "{t(lang, \"Tạo mới\", \"Create new\")}"
-                }
-            } else if has_referenced {
-                span {
-                    class: "sysmsg-hl clickable",
-                    onclick: {
-                        let n = ref_name.clone();
-                        move |e: dioxus::prelude::MouseEvent| {
-                            e.stop_propagation();
-                            jump_to_referenced_msg(ui, &n);
-                        }
-                    },
-                    "{t(lang, \"Xem\", \"View\")}"
-                }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Bình chọn nhóm (Group Poll — group.poll / poll_detail / poll_vote)
-// ---------------------------------------------------------------------------
-
+/// Phân tích bình chọn nhóm từ `m.raw`.
 pub fn poll_of(m: &api::Message) -> Option<api::PollInfo> {
     let is_poll_kind = m.kind.to_lowercase().contains("poll");
     let t = m.raw.trim_start();
@@ -1988,250 +504,16 @@ pub fn poll_of(m: &api::Message) -> Option<api::PollInfo> {
     api::parse_poll_value(&v)
 }
 
-#[component]
-pub fn PollBubble(ui: Ui, initial: api::PollInfo, msg: api::Message) -> Element {
-    let lang = ui.lang();
-    let start = ui
-        .poll_cache
-        .read()
-        .get(&initial.poll_id)
-        .cloned()
-        .unwrap_or_else(|| initial.clone());
-    let mut poll = use_signal(move || start.clone());
-    let mut busy = use_signal(|| false);
-    let mut add_draft = use_signal(String::new);
-    let mut fetched = use_signal(|| false);
-    let pid = poll.read().poll_id;
-
-    use_effect(move || {
-        if !*fetched.peek() && pid > 0 {
-            fetched.set(true);
-            spawn(async move {
-                if let Ok(fresh) = api::poll_detail(pid).await {
-                    if *poll.peek() != fresh {
-                        poll.set(fresh.clone());
-                    }
-                    if ui.poll_cache.peek().get(&pid) != Some(&fresh) {
-                        ui.poll_cache.write().insert(pid, fresh);
-                    }
-                }
-            });
-        }
-    });
-
-    // Cập nhật realtime: chỉ chạy lại khi `poll_rev` tăng (WS poll / người dùng vote),
-    // dùng `.peek()` cho `poll` & `poll_cache` để KHÔNG tự kích hoạt vòng lặp 400ms.
-    let mut last_rev = use_signal(|| *ui.poll_rev.peek());
-    use_effect(move || {
-        let rev = *ui.poll_rev.read();
-        if pid <= 0 {
-            return;
-        }
-        if let Some(cached) = ui.poll_cache.peek().get(&pid).cloned() {
-            if *poll.peek() != cached {
-                poll.set(cached);
-            }
-        }
-        if rev == *last_rev.peek() {
-            return;
-        }
-        last_rev.set(rev);
-        spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-            if let Ok(fresh) = api::poll_detail(pid).await {
-                if *poll.peek() != fresh {
-                    poll.set(fresh.clone());
-                }
-                if ui.poll_cache.peek().get(&pid) != Some(&fresh) {
-                    ui.poll_cache.write().insert(pid, fresh);
-                }
-            }
-        });
-    });
-
-    let cur = poll.read().clone();
-    let total = cur.total_votes.max(
-        cur.options.iter().map(|o| o.votes).sum::<i64>(),
-    );
-    let is_busy = *busy.read();
-    let draft = add_draft.read().clone();
-    let creator = poll_creator_of(&msg.raw);
-    let member_map: std::collections::HashMap<String, (String, String)> = ui
-        .group_info
-        .read()
-        .members
-        .iter()
-        .map(|m| (m.uid.clone(), (m.name.clone(), m.avatar.clone())))
-        .collect();
-
-    let st = api::PollModalState {
-        poll: cur.clone(),
-        msg: msg.clone(),
-        creator: creator.clone(),
-    };
-    let open_card = {
-        let st = st.clone();
-        move |e: dioxus::prelude::MouseEvent| {
-            e.stop_propagation();
-            ui.poll_detail_modal.set(Some(st.clone()));
-        }
-    };
-    let open_detail_btn = {
-        let st = st.clone();
-        move |e: dioxus::prelude::MouseEvent| {
-            e.stop_propagation();
-            ui.poll_detail_modal.set(Some(st.clone()));
-        }
-    };
-    rsx! {
-        div {
-            class: "poll-card poll-preview",
-            onclick: open_card,
-            div { class: "poll-head",
-                span { class: "poll-kicker",
-                    Icon { name: "tools".to_string(), size: 12 }
-                    if cur.closed {
-                        "{t(lang, \"Bình chọn đã khoá\", \"Poll closed\")}"
-                    } else {
-                        "{t(lang, \"Bình chọn nhóm\", \"Group poll\")}"
-                    }
-                }
-                if cur.allow_multi {
-                    span { class: "poll-tag", "{t(lang, \"Chọn nhiều\", \"Multiple choice\")}" }
-                }
-                if cur.is_anonymous {
-                    span { class: "poll-tag", "{t(lang, \"Ẩn danh\", \"Anonymous\")}" }
-                }
-            }
-            div { class: "poll-q", "{cur.question}" }
-            div { class: "poll-preview-opts",
-                for opt in cur.options.iter() {
-                    {
-                        let oid = opt.id;
-                        let voted = opt.voted;
-                        let voters = opt.voters.clone();
-                        let pct = if total > 0 {
-                            ((opt.votes * 100) / total).clamp(0, 100)
-                        } else {
-                            0
-                        };
-                        let pid_v = cur.poll_id;
-                        let mut busy_l = busy;
-                        let mut poll_sig = poll;
-                        let mut ui_v = ui;
-                        rsx! {
-                            button {
-                                key: "ppo-{oid}",
-                                class: if voted { "poll-opt voted" } else { "poll-opt" },
-                                r#type: "button",
-                                disabled: cur.closed || is_busy || pid_v <= 0,
-                                onclick: move |e: dioxus::prelude::MouseEvent| {
-                                    e.stop_propagation();
-                                    if *busy_l.peek() {
-                                        return;
-                                    }
-                                    let mut ids: Vec<i64> = poll_sig
-                                        .read()
-                                        .options
-                                        .iter()
-                                        .filter(|o| o.voted)
-                                        .map(|o| o.id)
-                                        .collect();
-                                    if poll_sig.read().allow_multi {
-                                        if let Some(pos) = ids.iter().position(|x| *x == oid) {
-                                            ids.remove(pos);
-                                        } else {
-                                            ids.push(oid);
-                                        }
-                                    } else {
-                                        ids.clear();
-                                        if !voted {
-                                            ids.push(oid);
-                                        }
-                                    }
-                                    let backup = poll_sig.read().clone();
-                                    let mut next = backup.clone();
-                                    api::poll_apply_vote(&mut next, &ids);
-                                    poll_sig.set(next.clone());
-                                    ui_v.poll_cache.write().insert(pid_v, next);
-                                    busy_l.set(true);
-                                    spawn_forever(async move {
-                                        match api::poll_vote(pid_v, &ids).await {
-                                            Ok(Some(updated)) => {
-                                                poll_sig.set(updated.clone());
-                                                ui_v.poll_cache.write().insert(pid_v, updated);
-                                            }
-                                            Ok(None) => {
-                                                if let Ok(fresh) = api::poll_detail(pid_v).await {
-                                                    poll_sig.set(fresh.clone());
-                                                    ui_v.poll_cache.write().insert(pid_v, fresh);
-                                                }
-                                            }
-                                            Err(err) => {
-                                                poll_sig.set(backup);
-                                                crate::toast(ui_v, err, true);
-                                            }
-                                        }
-                                        ui_v.poll_rev += 1;
-                                        busy_l.set(false);
-                                    });
-                                },
-                                span { class: "poll-opt-bar", style: "width:{pct}%" }
-                                span { class: if voted { "poll-chk on" } else { "poll-chk" },
-                                    if voted { Icon { name: "check".to_string(), size: 10 } }
-                                }
-                                span { class: "poll-opt-text", "{opt.content}" }
-                                if !voters.is_empty() && !cur.is_anonymous {
-                                    span { class: "poll-voter-inline",
-                                        for (vname, vavatar) in voters.iter().take(3).map(|v| {
-                                            member_map.get(v).cloned().unwrap_or_else(|| (crate::api::user_name_of(v), String::new()))
-                                        }) {
-                                            Avatar { src: vavatar, name: vname, size: 16, group: false, oa: false }
-                                        }
-                                    }
-                                }
-                                span { class: "poll-opt-pct", "{opt.votes}" }
-                            }
-                        }
-                    }
-                }
-            }
-            div { class: "poll-preview-meta",
-                span { class: "muted tiny",
-                    if lang.is_en() {
-                        if total == 1 {
-                            "1 vote"
-                        } else {
-                            "{total} votes"
-                        }
-                    } else {
-                        "{total} lượt bình chọn"
-                    }
-                }
-            }
-            div { class: "poll-preview-actions",
-                button {
-                    class: "poll-lock-btn accent",
-                    r#type: "button",
-                    onclick: open_detail_btn,
-                    "{t(lang, \"Xem chi tiết\", \"View details\")}"
-                }
-            }
-        }
-    }
-}
-
-/// Tên người tạo bình chọn từ raw `params` (`dName`).
 fn poll_creator_of(raw: &str) -> String {
     let t = raw.trim_start();
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(t) else {
+    let Ok(v) = serde_json::from_str::<Value>(t) else {
         return String::new();
     };
     let params = v.get("params").cloned().unwrap_or_default();
     let inner = if params.is_object() {
         params
     } else if let Some(s) = params.as_str() {
-        serde_json::from_str::<serde_json::Value>(s).unwrap_or_default()
+        serde_json::from_str::<Value>(s).unwrap_or_default()
     } else {
         return String::new();
     };
@@ -2253,234 +535,4755 @@ pub fn sender_avatar_src(
         let name = sender.trim();
         if let Some(mm) = members
             .iter()
-            .find(|mm| !name.is_empty() && mm.name == name && !mm.avatar.is_empty())
+            .find(|mm| !name.is_empty() && mm.name.eq_ignore_ascii_case(name) && !mm.avatar.is_empty())
         {
-            return (mm.avatar.clone(), name.to_string(), initial_of(name));
+            return (mm.avatar.clone(), name.to_string(), initials(name));
         }
-        (String::new(), name.to_string(), initial_of(name))
+        (String::new(), name.to_string(), initials(name))
     } else {
         let name = if sender.trim().is_empty() {
             thread_name.trim()
         } else {
             sender.trim()
         };
-        (thread_avatar.to_string(), name.to_string(), initial_of(name))
+        (thread_avatar.to_string(), name.to_string(), initials(name))
     }
 }
 
-/// Avatar của tin đến: member avatar (nếu group_info đã nạp và khớp tên),
-/// 1-1/OA dùng avatar thread, không có ảnh → initial màu Zalo. Bấm avatar
-/// (khi khớp người thật) mở card profile — không bịa dữ liệu.
-#[component]
-pub fn SenderAvatar(
-    ui: Ui,
-    m: api::Message,
-    thread_avatar: String,
-    thread_name: String,
+/// Tra cứu avatar & tên người gửi tin nhắn nhóm bằng UID trước (group_info → cached_user_mini
+/// → friends → threads → fallback tên), đảm bảo hiển thị ổn định kể cả khi user đổi biệt danh
+/// hoặc nhóm >100 thành viên.
+fn sender_avatar_for_msg(
+    store: &AppStore,
+    msg: &api::Message,
     is_group: bool,
-) -> Element {
-    let lang = ui.lang();
-    let members = ui.group_info.read().members.clone();
-    let (src, name, initial) =
-        sender_avatar_src(&m.sender, is_group, &thread_avatar, &thread_name, &members);
-    if src.is_empty() {
-        rsx! {
-            div { class: "msg-av-f", title: "{name}", "{initial}" }
+    thread_avatar: &str,
+    thread_name: &str,
+    members: &[api::GroupMember],
+) -> (String, String, String) {
+    if !is_group {
+        return sender_avatar_src(&msg.sender, false, thread_avatar, thread_name, members);
+    }
+    let uid = msg.sender_uid.trim();
+    let mut name = msg.sender.trim().to_string();
+    let mut avatar = String::new();
+
+    if !uid.is_empty() && uid != "0" {
+        if let Some(mm) = members.iter().find(|m| m.uid == uid || m.global == uid) {
+            if !mm.avatar.trim().is_empty() && !mm.avatar.ends_with("/default") {
+                avatar = mm.avatar.trim().to_string();
+            }
+            if (name.is_empty() || api::looks_unresolved_uid_name(&name, uid))
+                && !mm.name.trim().is_empty()
+            {
+                name = mm.name.trim().to_string();
+            }
+        }
+        if avatar.is_empty() || name.is_empty() || api::looks_unresolved_uid_name(&name, uid) {
+            if let Some(u) = api::cached_user_mini(uid) {
+                if avatar.is_empty() && !u.avatar.trim().is_empty() && !u.avatar.ends_with("/default")
+                {
+                    avatar = u.avatar.trim().to_string();
+                }
+                if (name.is_empty() || api::looks_unresolved_uid_name(&name, uid))
+                    && !u.name.trim().is_empty()
+                {
+                    name = u.name.trim().to_string();
+                }
+            }
+        }
+        if avatar.is_empty() || name.is_empty() {
+            if let Some(f) = store.friends.iter().find(|f| f.uid == uid) {
+                if avatar.is_empty() && !f.avatar.trim().is_empty() && !f.avatar.ends_with("/default")
+                {
+                    avatar = f.avatar.trim().to_string();
+                }
+                if name.is_empty() && !f.name.trim().is_empty() {
+                    name = f.name.trim().to_string();
+                }
+            }
+        }
+        if avatar.is_empty() || name.is_empty() {
+            if let Some(th) = store.threads.iter().find(|t| !t.group && t.id == uid) {
+                if avatar.is_empty() && !th.avatar.trim().is_empty() && !th.avatar.ends_with("/default")
+                {
+                    avatar = th.avatar.trim().to_string();
+                }
+                if name.is_empty() && !th.name.trim().is_empty() {
+                    name = th.name.trim().to_string();
+                }
+            }
+        }
+    }
+    if avatar.is_empty() && !name.is_empty() {
+        if let Some(mm) = members.iter().find(|mm| {
+            mm.name.trim().eq_ignore_ascii_case(&name)
+                && !mm.avatar.trim().is_empty()
+                && !mm.avatar.ends_with("/default")
+        }) {
+            avatar = mm.avatar.trim().to_string();
+        }
+    }
+    let ini = initials(&name);
+    (avatar, name, ini)
+}
+
+/// Trích nội dung gốc đã lưu cục bộ trước khi tin nhắn bị thu hồi (`chat.undo`).
+pub fn recalled_orig_text(m: &api::Message) -> Option<String> {
+    if m.raw.trim().is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&m.raw).ok()?;
+    let orig_text = v
+        .get("orig_text")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !orig_text.is_empty() && orig_text != "Tin nhắn đã được thu hồi" {
+        return Some(orig_text.to_string());
+    }
+    if let Some(direct_txt) = v
+        .get("text")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "Tin nhắn đã được thu hồi")
+    {
+        return Some(direct_txt.to_string());
+    }
+    if let Some(direct_title) = v
+        .get("title")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(direct_title.to_string());
+    }
+    let orig_type = v.get("orig_type").and_then(|x| x.as_str()).unwrap_or("");
+    let orig_content = v.get("orig_content").and_then(|x| x.as_str()).unwrap_or("");
+    if !orig_content.trim().is_empty() {
+        if let Ok(cv) = serde_json::from_str::<Value>(orig_content) {
+            if let Some(t) = cv
+                .get("title")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(t.trim().to_string());
+            }
+            if let Some(d) = cv
+                .get("description")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(d.trim().to_string());
+            }
+        }
+    }
+    match orig_type {
+        "chat.photo" => Some(tr("[Ảnh đã thu hồi]", "[Recalled photo]").to_string()),
+        "chat.video.msg" => Some(tr("[Video đã thu hồi]", "[Recalled video]").to_string()),
+        "chat.voice" => Some(tr("[Tin nhắn thoại đã thu hồi]", "[Recalled voice message]").to_string()),
+        "chat.sticker" => Some(tr("[Sticker đã thu hồi]", "[Recalled sticker]").to_string()),
+        "share.file" | "chat.file" => Some(tr("[Tệp đính kèm đã thu hồi]", "[Recalled attachment]").to_string()),
+        _ => None,
+    }
+}
+
+/// Phân tích thẻ nhắc hẹn (`chat.ecard` / `chat.webcontent` template 11366/10709).
+pub fn reminder_of(m: &api::Message, lang: Lang) -> Option<ReminderDetailState> {
+    let raw = m.raw.trim();
+    let v = serde_json::from_str::<Value>(raw).ok();
+    let title_raw = v
+        .as_ref()
+        .and_then(|o| o.get("title").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let desc_raw = v
+        .as_ref()
+        .and_then(|o| o.get("description").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let href_raw = v
+        .as_ref()
+        .and_then(|o| o.get("href").and_then(|x| x.as_str()))
+        .unwrap_or("");
+    let is_rem_ecard = m.kind == "chat.ecard"
+        && (href_raw.contains("reminder")
+            || title_raw.contains('⏰')
+            || title_raw.to_lowercase().contains("nhắc hẹn")
+            || m.text.to_lowercase().contains("nhắc hẹn"));
+    let is_rem_webcontent = m.kind == "chat.webcontent"
+        && (raw.contains("templateId=11366") || raw.contains("templateId=10709"));
+    if !is_rem_ecard && !is_rem_webcontent {
+        return None;
+    }
+
+    if is_rem_webcontent {
+        let params = v
+            .as_ref()
+            .and_then(|o| o.get("params"))
+            .and_then(|p| match p {
+                Value::String(s) => serde_json::from_str::<Value>(s).ok(),
+                other => Some(other.clone()),
+            })
+            .unwrap_or(Value::Null);
+        let hls = params
+            .pointer("/customMsg/highLightsV2")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let is_new = raw.contains("templateId=11366");
+        let creator_hl = if is_new {
+            hls.first()
+                .and_then(|h| h.get("dpn").and_then(|x| x.as_str()))
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        let title_from_hl = hls
+            .iter()
+            .find(|h| {
+                let uid = h.get("uid").and_then(|x| x.as_i64()).unwrap_or(-1);
+                let ty = h.get("type").and_then(|x| x.as_i64()).unwrap_or(-1);
+                uid == 0 && ty == 0
+            })
+            .and_then(|h| h.get("dpn").and_then(|x| x.as_str()))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let text_trim = m.text.trim();
+        let (title, due_text) = if let Some(t_hl) = title_from_hl {
+            let due = text_trim
+                .split_once('–')
+                .or_else(|| text_trim.split_once(" - "))
+                .map(|(_, d)| d.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| fmt_time(m.ts));
+            (t_hl, due)
+        } else if let Some((l, r)) = text_trim.split_once('–') {
+            (
+                l.trim()
+                    .trim_start_matches("Nhắc hẹn:")
+                    .trim()
+                    .to_string(),
+                r.trim().to_string(),
+            )
+        } else {
+            (text_trim.to_string(), fmt_time(m.ts))
+        };
+        let repeat_label = if is_new && !creator_hl.is_empty() {
+            if lang.is_en() {
+                format!("{creator_hl} created a reminder")
+            } else {
+                format!("{creator_hl} đã tạo nhắc hẹn")
+            }
+        } else {
+            t(lang, "Nhắc hẹn", "Reminder").to_string()
+        };
+        let creator = if !creator_hl.is_empty() {
+            creator_hl
+        } else if m.mine {
+            t(lang, "Bạn", "You").to_string()
+        } else if !m.sender.trim().is_empty() {
+            m.sender.trim().to_string()
+        } else {
+            t(lang, "Thành viên", "Member").to_string()
+        };
+        return Some(ReminderDetailState {
+            id: m.id.clone(),
+            title,
+            creator,
+            created_ts: m.ts,
+            due_text,
+            due_ts: m.ts,
+            repeat_label,
+        });
+    }
+
+    let clean_title = title_raw
+        .trim()
+        .trim_start_matches('⏰')
+        .trim()
+        .to_string();
+    let title = if !clean_title.is_empty() {
+        clean_title
+    } else {
+        m.text.trim().to_string()
+    };
+    let due_text = if !desc_raw.trim().is_empty() {
+        desc_raw.trim().to_string()
+    } else if m.text.trim() != title {
+        m.text.trim().to_string()
+    } else {
+        fmt_time(m.ts)
+    };
+    let repeat_label = v
+        .as_ref()
+        .and_then(|o| o.get("repeat"))
+        .and_then(|x| x.as_i64())
+        .map(|r| match r {
+            1 => t(lang, "Nhắc theo ngày", "Daily"),
+            2 => t(lang, "Nhắc theo tuần", "Weekly"),
+            3 => t(lang, "Nhắc theo tháng", "Monthly"),
+            _ => t(lang, "Không lặp lại", "Does not repeat"),
+        })
+        .unwrap_or(t(lang, "Không lặp lại", "Does not repeat"))
+        .to_string();
+    let creator = if m.mine {
+        t(lang, "Bạn", "You").to_string()
+    } else if !m.sender.trim().is_empty() {
+        m.sender.trim().to_string()
+    } else {
+        t(lang, "Thành viên", "Member").to_string()
+    };
+    Some(ReminderDetailState {
+        id: m.id.clone(),
+        title,
+        creator,
+        created_ts: m.ts,
+        due_text,
+        due_ts: m.ts,
+        repeat_label,
+    })
+}
+
+fn kind_fallback_text(kind: &str) -> String {
+    match kind {
+        "chat.ecard" => tr("Lời chào", "Greeting").to_string(),
+        "chat.webcontent" | "chat.webcontent.v2" | "webchat" => {
+            tr("Thẻ nội dung", "Content card").to_string()
+        }
+        "chat.list.action" | "msginfo.actionlist" => {
+            tr("Cập nhật hội thoại", "Conversation update").to_string()
+        }
+        other => format!("[{other}]"),
+    }
+}
+
+fn parse_hex_color(s: &str) -> Option<Hsla> {
+    let raw = s.trim().trim_start_matches('#');
+    if raw.len() == 6 {
+        let v = u32::from_str_radix(raw, 16).ok()?;
+        Some(hex(v))
+    } else {
+        None
+    }
+}
+
+/// Rút màu hex đầu tiên từ chuỗi màu / CSS gradient an toàn của ZStyle.
+fn extract_card_bg_color(bg: &str) -> Option<Hsla> {
+    if let Some(c) = parse_hex_color(bg) {
+        return Some(c);
+    }
+    let bytes = bg.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'#' && i + 7 <= bytes.len() {
+            if let Some(c) = parse_hex_color(&bg[i..i + 7]) {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Entry point chính: render_message_row
+// ---------------------------------------------------------------------------
+
+/// Ước lượng chiều rộng thực tế của khung chat hiện tại (trừ Rail 64px, Sidebar/Info khi không overlay)
+/// để mọi bong bóng tin nhắn, ảnh, album, quote luôn co gọn thông minh như Zalo mobile khi kéo hẹp cửa sổ.
+fn chat_pane_width(store: &Entity<AppStore>, window: &Window, cx: &App) -> f32 {
+    let vp_w = f32::from(window.viewport_size().width);
+    let s = store.read(cx);
+    let vw = if vp_w > 100.0 {
+        vp_w
+    } else {
+        s.viewport.0 as f32
+    };
+    let rail_w = 64.0f32;
+    let side_w = if vw < 900.0 {
+        0.0
+    } else if vw < 1060.0 {
+        286.0
+    } else {
+        320.0
+    };
+    let info_w = if s.show_info && s.rail_tab != 1 && s.active.is_some() && vw >= 1160.0 {
+        300.0
+    } else {
+        0.0
+    };
+    (vw - rail_w - side_w - info_w).max(260.0)
+}
+
+/// Độ rộng tối đa của 1 bong bóng theo chiều rộng khung chat & hướng gửi/nhận:
+/// Luôn chừa đủ khoảng sát cạnh bong bóng cho thanh hành động nhanh (`[↩ ↪ ☺ ⋯]`)
+/// để nút thao tác luôn gắn liền ngay cạnh trái (tin gửi) hoặc cạnh phải (tin đến) ở mọi kích thước.
+fn responsive_bubble_max_w(chat_w: f32, mine: bool) -> f32 {
+    if chat_w < 560.0 {
+        let reserve = if mine { 128.0 } else { 166.0 };
+        (chat_w - reserve).clamp(168.0, 540.0)
+    } else if chat_w < 740.0 {
+        let reserve = if mine { 156.0 } else { 194.0 };
+        (chat_w - reserve).clamp(220.0, 540.0)
+    } else {
+        540.0
+    }
+}
+
+/// Cập nhật trạng thái hover của hàng tin nhắn kèm độ trễ thoát 180ms để khi di chuột từ
+/// bong bóng sang thanh hành động nhanh hoặc nút thả tim góc dưới không bao giờ bị tắt đột ngột.
+fn set_msg_hover(store: &Entity<AppStore>, msg_idx: usize, hovered: bool, cx: &mut App) {
+    if hovered {
+        let need_notify = store.update(cx, |s, cx| {
+            if s.lightbox.is_some() {
+                if s.hovered_msg_idx.take().is_some() {
+                    cx.notify();
+                }
+                return false;
+            }
+            s.hovered_msg_gen = s.hovered_msg_gen.wrapping_add(1);
+            if s.hovered_msg_idx != Some(msg_idx) {
+                s.hovered_msg_idx = Some(msg_idx);
+                cx.notify();
+                true
+            } else {
+                false
+            }
+        });
+        let _ = need_notify;
+    } else {
+        let gen = store.update(cx, |s, _| {
+            s.hovered_msg_gen = s.hovered_msg_gen.wrapping_add(1);
+            s.hovered_msg_gen
+        });
+        let st = store.clone();
+        cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(180))
+                .await;
+            let _ = st.update(cx, |s, cx| {
+                if s.hovered_msg_gen == gen && s.hovered_msg_idx == Some(msg_idx) {
+                    s.hovered_msg_idx = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+/// Dựng 1 hàng trong khung tin nhắn từ `crate::ui::rows::Row`.
+pub fn render_message_row(
+    store: &Entity<AppStore>,
+    row: &Row,
+    is_group: bool,
+    pal: Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let lang = store.read(cx).lang();
+    match row {
+        Row::Day { ts } => {
+            let label = fmt_day_sep(*ts, lang);
+            div()
+                .w_full()
+                .py(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(3.5))
+                        .rounded_full()
+                        .bg(if pal.is_dark {
+                            hexa(0x161d2b, 0.90)
+                        } else {
+                            hexa(0x0f172a, 0.08)
+                        })
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.muted)
+                        .child(label),
+                )
+                .into_any_element()
+        }
+        Row::Time { ts } => {
+            let label = fmt_time(*ts);
+            div()
+                .w_full()
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.faint)
+                        .child(label),
+                )
+                .into_any_element()
+        }
+        Row::Msg {
+            idx,
+            run,
+            mine,
+            system: is_sys,
+            show_avatar,
+            show_sender,
+            first_of_group,
+            last_of_group,
+        } => {
+            let (
+                msg_opt,
+                select_mode,
+                is_selected,
+                flash_ts,
+                font_px,
+                thread_av,
+                thread_name,
+                members,
+                reveal_hidden_msgs,
+            ) = {
+                let s = store.read(cx);
+                let th = s.active_thread();
+                (
+                    s.messages.get(*idx).cloned(),
+                    s.select_mode,
+                    s.selected_msgs.contains(idx),
+                    s.flash_ts,
+                    msg_font_px(&s.shell_settings.font_size),
+                    th.map(|t| t.avatar.clone()).unwrap_or_default(),
+                    th.map(|t| t.name.clone()).unwrap_or_default(),
+                    s.group_info.members.clone(),
+                    s.reveal_hidden_msgs,
+                )
+            };
+            let Some(msg) = msg_opt else {
+                return div().into_any_element();
+            };
+
+            let chat_w = chat_pane_width(store, window, cx);
+            let is_narrow_chat = chat_w < 560.0;
+            let bubble_max_w = responsive_bubble_max_w(chat_w, *mine);
+            let inner_text_max_w = (bubble_max_w - 28.0).max(140.0);
+            let is_row_hovered = {
+                let s = store.read(cx);
+                s.lightbox.is_none() && s.hovered_msg_idx == Some(*idx)
+            };
+
+            if *is_sys {
+                return render_system_note(store, &msg, chat_w, pal, lang);
+            }
+
+            // Thẻ chào mừng Greeting Ecard: căn giữa cả dòng không bọc bong bóng thường.
+            if let Some(rich) = msg.rich.as_ref().filter(|r| r.greeting.is_some()) {
+                return div()
+                    .w_full()
+                    .py(px(8.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(render_rich_card(store, &msg, rich, pal, window, cx))
+                    .into_any_element();
+            }
+
+            // Thẻ nhắc hẹn (`reminder_of`) — căn giữa dòng chat
+            if let Some(rem) = reminder_of(&msg, lang) {
+                return render_reminder_row(store, *idx, &msg, rem, pal, lang);
+            }
+
+            let is_recalled = msg.kind == "recall" || msg.kind == "chat.undo";
+            let is_sticker_row = !is_recalled
+                && (msg.sticker.is_some()
+                    || msg
+                        .attachment
+                        .as_ref()
+                        .and_then(sticker_url_hint)
+                        .is_some());
+
+            // Thẻ Bình chọn nhóm (`poll_of`) — căn giữa toàn khung chat khớp 1:1 `.msg.poll-row` trên `main` & Zalo Web.
+            if !is_recalled && !is_sticker_row {
+                if let Some(poll) = poll_of(&msg) {
+                    return div()
+                        .w_full()
+                        .py(px(8.0))
+                        .px(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(400.0f32.min((chat_w - 32.0).max(240.0))))
+                                .max_w_full()
+                                .child(render_poll_bubble(
+                                    store,
+                                    poll,
+                                    &msg,
+                                    &members,
+                                    bubble_max_w,
+                                    pal,
+                                    lang,
+                                    cx,
+                                )),
+                        )
+                        .into_any_element();
+                }
+            }
+
+            // Thẻ sự kiện / kết bạn (`chat.ecard` không có greeting card) — căn giữa như badge hệ thống.
+            if !is_recalled && msg.kind == "chat.ecard" && msg.rich.as_ref().is_none_or(|r| !r.renderable()) {
+                return render_system_note(store, &msg, chat_w, pal, lang);
+            }
+
+            let is_poll = false;
+            let is_rich_card = !is_recalled
+                && !is_sticker_row
+                && !is_poll
+                && msg.rich.as_ref().is_some_and(|r| r.renderable());
+            let is_photo_album = !is_recalled
+                && !is_sticker_row
+                && !is_poll
+                && !is_rich_card
+                && run.len() > 1
+                && msg.sticker.is_none();
+            let is_single_media = !is_recalled
+                && !is_sticker_row
+                && !is_poll
+                && !is_rich_card
+                && !is_photo_album
+                && msg
+                    .attachment
+                    .as_ref()
+                    .is_some_and(|a| matches!(a.kind.as_str(), "image" | "gif" | "video"));
+            let is_flashing = flash_ts > 0 && msg.ts == flash_ts;
+
+            let quote = if is_recalled || is_sticker_row {
+                None
+            } else {
+                quote_of(&msg)
+            };
+            let single_media_caption = if is_single_media {
+                api::photo_caption_of(&msg)
+            } else {
+                String::new()
+            };
+            let has_caption = !single_media_caption.trim().is_empty()
+                && !is_placeholder_text(&single_media_caption);
+            let is_media_only = is_single_media && !has_caption && quote.is_none();
+            let is_has_media = (is_single_media && !is_media_only) || is_photo_album;
+
+            let is_masked_hidden = msg.hidden && !reveal_hidden_msgs && !is_recalled;
+
+            // Nội dung chính trong bong bóng (tin đã ẩn sẽ che gọn bằng nhãn Mắt khi chưa bật chế độ xem tin ẩn).
+            let body_el = if is_masked_hidden {
+                let st_rev = store.clone();
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("msg-hid-{idx}"))))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .py(px(2.0))
+                    .text_size(px((font_px - 1.0).max(12.0)))
+                    .italic()
+                    .text_color(pal.muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(pal.accent_fg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_rev.update(cx, |s, cx| {
+                            s.reveal_hidden_msgs = true;
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::EyeOff, 13.5, pal.muted))
+                    .child(t(
+                        lang,
+                        "Tin nhắn đã ẩn · Bấm để xem",
+                        "Hidden message · Click to view",
+                    ))
+                    .into_any_element()
+            } else {
+                render_bubble_body(
+                    store,
+                    *idx,
+                    run,
+                    &msg,
+                    is_group,
+                    font_px,
+                    bubble_max_w,
+                    inner_text_max_w,
+                    &thread_av,
+                    &thread_name,
+                    &members,
+                    pal,
+                    lang,
+                    window,
+                    cx,
+                )
+            };
+
+            // Dòng chân tin nhắn: nhãn đã ẩn (nếu đang mở mắt) + sao + giờ + tick đã gửi/nhận/xem
+            let time_str = fmt_time(msg.ts);
+            let mut footer = div()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(4.0))
+                .when(!is_media_only && !is_has_media, |el| el.pt(px(3.0)))
+                .when(is_has_media, |el| el.px(px(12.0)).pt(px(2.0)).pb(px(8.0)));
+            if msg.hidden && reveal_hidden_msgs {
+                footer = footer.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(3.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(pal.accent_soft)
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .child(icon(IconKind::EyeOff, 9.5, pal.accent_fg))
+                        .child(t(lang, "Đã ẩn", "Hidden")),
+                );
+            }
+            if msg.starred {
+                footer = footer.child(icon(IconKind::StarFilled, 11.0, pal.star));
+            }
+            if !time_str.is_empty() {
+                footer = footer.child(
+                    div()
+                        .text_size(px(10.0))
+                        .text_color(if is_media_only {
+                            hexa(0xf0f5ff, 0.92)
+                        } else if *mine && !pal.is_dark {
+                            hexa(0x1e3a5f, 0.72)
+                        } else if pal.is_dark {
+                            hexa(0xbccce4, 0.62)
+                        } else {
+                            pal.faint
+                        })
+                        .child(time_str),
+                );
+            }
+            if *mine {
+                footer = footer.child(render_tick(&msg, pal));
+            }
+
+            // Nền bong bóng (khớp 1:1 main:assets/app.css: incoming `pal.surface2`, outgoing `pal.mine`)
+            let decor_cls = if !is_recalled && !is_sticker_row && !is_poll && !is_media_only {
+                decor_class_of(&msg.raw)
+            } else {
+                None
+            };
+            let bubble_bg = if is_sticker_row || is_poll || is_media_only {
+                gpui::transparent_black()
+            } else if *mine {
+                pal.mine
+            } else {
+                pal.surface2
+            };
+            let bubble_border = if is_flashing {
+                pal.accent2
+            } else if msg.failed {
+                pal.danger
+            } else if let Some(dc) = decor_cls {
+                decor_accent_color(dc)
+            } else if is_sticker_row || is_poll {
+                gpui::transparent_black()
+            } else if is_media_only {
+                pal.border
+            } else if *mine {
+                pal.mine_border
+            } else {
+                pal.border
+            };
+
+            let r_big = px(17.0);
+            let r_tight = px(5.0);
+            let mut bubble_box = div()
+                .id(ElementId::Name(SharedString::from(format!("msg-bub-{idx}"))))
+                .relative()
+                .max_w(px(bubble_max_w))
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .bg(bubble_bg)
+                .when(msg.pending, |el| el.opacity(0.76));
+
+            if is_media_only {
+                bubble_box = bubble_box
+                    .rounded(px(14.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(bubble_border);
+                if is_flashing {
+                    bubble_box = bubble_box.border_2().shadow_md();
+                }
+            } else if is_has_media {
+                // Ảnh/Album kèm chú thích: ảnh tràn sát mép trên/trái/phải trong cùng card bo 14px như chat.zalo.me.
+                bubble_box = bubble_box
+                    .rounded(px(14.0))
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(bubble_border);
+                if is_flashing {
+                    bubble_box = bubble_box.border_2().shadow_md();
+                }
+            } else if !is_sticker_row && !is_poll {
+                bubble_box = bubble_box
+                    .px(px(13.0))
+                    .pt(px(8.0))
+                    .pb(px(6.0))
+                    .border_1()
+                    .border_color(bubble_border)
+                    .rounded_tl(if !*mine && !*first_of_group && !is_flashing {
+                        r_tight
+                    } else {
+                        r_big
+                    })
+                    .rounded_bl(if !*mine && !*last_of_group && !is_flashing {
+                        r_tight
+                    } else {
+                        r_big
+                    })
+                    .rounded_tr(if *mine && !*first_of_group && !is_flashing {
+                        r_tight
+                    } else {
+                        r_big
+                    })
+                    .rounded_br(if *mine && !*last_of_group && !is_flashing {
+                        r_tight
+                    } else {
+                        r_big
+                    });
+                if is_flashing {
+                    // Phát sáng viền tinh tế bằng BoxShadow — giữ nguyên `border_1` để KHÔNG ĐẨY layout!
+                    bubble_box = bubble_box
+                        .border_color(pal.accent2)
+                        .shadow(vec![BoxShadow {
+                            color: hexa(0x3f9bff, if pal.is_dark { 0.50 } else { 0.36 }),
+                            offset: point(px(0.0), px(0.0)),
+                            blur_radius: px(14.0),
+                            spread_radius: px(2.0),
+                            inset: false,
+                        }]);
+                }
+            } else if is_flashing {
+                bubble_box = bubble_box
+                    .rounded(px(14.0))
+                    .shadow(vec![BoxShadow {
+                        color: hexa(0x3f9bff, if pal.is_dark { 0.50 } else { 0.36 }),
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(14.0),
+                        spread_radius: px(2.0),
+                        inset: false,
+                    }]);
+            }
+
+            // Chuột phải toàn bong bóng → mở menu ngữ cảnh `msg_menu`
+            let st_ctx = store.clone();
+            let msg_idx = *idx;
+            bubble_box = bubble_box.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                st_ctx.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.msg_menu = Some((msg_idx, x, y));
+                    s.menu_more = false;
+                    cx.notify();
+                });
+            });
+
+            if !is_masked_hidden {
+                if let Some(q) = quote {
+                    bubble_box =
+                        bubble_box.child(render_quote_block(store, q, inner_text_max_w, pal, lang, cx));
+                }
+            }
+            bubble_box = bubble_box.child(body_el);
+            let show_footer = *last_of_group
+                || msg.starred
+                || msg.failed
+                || msg.pending
+                || is_media_only
+                || is_sticker_row;
+            if is_media_only {
+                bubble_box = bubble_box.child(
+                    div()
+                        .absolute()
+                        .right(px(8.0))
+                        .bottom(px(8.0))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(hexa(0x060a12, 0.72))
+                        .border_1()
+                        .border_color(hexa(0xffffff, 0.14))
+                        .child(footer),
+                );
+            } else if !is_poll && show_footer {
+                bubble_box = bubble_box.child(footer);
+            }
+            if let Some(bursts) = render_heart_bursts(store, &msg, pal, cx) {
+                bubble_box = bubble_box.child(bursts);
+            }
+
+            // Thanh hành động khi rê chuột (Reply, Forward, Quick React, More ⋯)
+            let can_show_toolbar = !select_mode && !is_recalled;
+            let hover_toolbar_w = if is_narrow_chat { 99.0 } else { 112.0 };
+            let hover_toolbar = if can_show_toolbar && is_row_hovered {
+                Some(render_hover_toolbar(
+                    store,
+                    msg_idx,
+                    is_narrow_chat,
+                    lang,
+                    pal,
+                ))
+            } else {
+                None
+            };
+
+            // Pill cảm xúc neo góc dưới-phải bong bóng (khớp chat.zalo.me & main)
+            let rx_pills = if !is_recalled {
+                render_reaction_pills(store, msg_idx, &msg, is_row_hovered, pal, cx)
+            } else {
+                None
+            };
+
+            let mut bubble_col = div()
+                .flex()
+                .flex_col()
+                .min_w(px(0.0))
+                .max_w_full();
+            if *mine {
+                bubble_col = bubble_col.items_end();
+            } else {
+                bubble_col = bubble_col.items_start();
+            }
+
+            // Nhãn tên người gửi (chỉ trong nhóm, tin đến, đầu cụm)
+            if *show_sender && !*mine {
+                let (_, resolved_name, _) = sender_avatar_for_msg(
+                    store.read(cx),
+                    &msg,
+                    is_group,
+                    &thread_av,
+                    &thread_name,
+                    &members,
+                );
+                let sname = if resolved_name.trim().is_empty() {
+                    t(lang, "Thành viên", "Member").to_string()
+                } else {
+                    resolved_name
+                };
+                bubble_col = bubble_col.child(
+                    div()
+                        .pl(px(4.0))
+                        .pb(px(3.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if pal.is_dark { hex(0x8da6cc) } else { pal.muted })
+                        .child(sname),
+                );
+            }
+
+            // Bọc bong bóng + pill cảm xúc neo sát góc dưới-phải của chính bong bóng.
+            // QUAN TRỌNG: khi tin nhắn CHƯA có cảm xúc (`!has_pills`), nút thả nhanh chỉ hiện lúc hover
+            // phải đặt `.absolute()` để CHIẾM 0px chiều cao dọc -> khoảng cách giữa các tin nhắn liền kề khít như Zalo Web!
+            let mut bubble_anchor = div()
+                .relative()
+                .max_w(px(bubble_max_w))
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .child(bubble_box);
+            let mut has_visible_reactions = false;
+            if let Some((pills, has_pills)) = rx_pills {
+                has_visible_reactions = has_pills;
+                if has_pills {
+                    bubble_anchor = bubble_anchor.child(
+                        div()
+                            .w_full()
+                            .mt(px(-9.0))
+                            .px(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(pills),
+                    );
+                } else {
+                    // Giữ nguyên vị trí thả tim góc dưới-phải quen thuộc (`bottom: -8px`, `right: 6px`),
+                    // bọc `gpui::deferred(...).with_priority(8)` để nút luôn vẽ đè sắc nét lên trên
+                    // bong bóng tiếp theo (không bị cắt nửa trên/dưới) và giữ hover ổn định khi rê xuống.
+                    let st_rx_hov = store.clone();
+                    bubble_anchor = bubble_anchor.child(
+                        gpui::deferred(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!("rx-defer-{idx}"))))
+                                .absolute()
+                                .right(px(6.0))
+                                .bottom(px(-8.0))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .on_hover(move |hovered, _, cx| {
+                                    set_msg_hover(&st_rx_hov, msg_idx, *hovered, cx);
+                                })
+                                .child(pills),
+                        )
+                        .with_priority(8),
+                    );
+                }
+            }
+
+            // Hàng chứa bong bóng + thanh hành động nhanh gắn liền ngay sát cạnh bong bóng:
+            // - Tin gửi (`mine`): `[toolbar] [bubble]` (sát cạnh trái bong bóng)
+            // - Tin đến (`!mine`): `[bubble] [toolbar]` (sát cạnh phải bong bóng)
+            // Khi chưa hover giữ slot rỗng cùng kích thước để không bao giờ giật layout;
+            // khi hover mới gắn toolbar thật (KHÔNG dùng `.occlude()` làm mất hover hàng!).
+            let tb_slot: Option<AnyElement> = if can_show_toolbar {
+                if let Some(tb) = hover_toolbar {
+                    Some(tb)
+                } else {
+                    Some(
+                        div()
+                            .w(px(hover_toolbar_w))
+                            .flex_shrink_0()
+                            .into_any_element(),
+                    )
+                }
+            } else {
+                None
+            };
+            let mut main_pair = div()
+                .flex()
+                .items_center()
+                .gap(px(if is_narrow_chat { 4.0 } else { 6.0 }))
+                .max_w_full()
+                .min_w(px(0.0));
+            if *mine {
+                if let Some(slot) = tb_slot {
+                    main_pair = main_pair.child(slot);
+                }
+                main_pair = main_pair.child(bubble_anchor);
+            } else {
+                main_pair = main_pair.child(bubble_anchor);
+                if let Some(slot) = tb_slot {
+                    main_pair = main_pair.child(slot);
+                }
+            }
+            bubble_col = bubble_col.child(main_pair);
+
+            // Avatar người gửi (tin đến)
+            let avatar_slot: Option<AnyElement> = if !*mine {
+                if *show_avatar {
+                    let (src, name, _ini) = sender_avatar_for_msg(
+                        store.read(cx),
+                        &msg,
+                        is_group,
+                        &thread_av,
+                        &thread_name,
+                        &members,
+                    );
+                    let person = if is_group {
+                        let suid = msg.sender_uid.trim();
+                        members
+                            .iter()
+                            .find(|mm| {
+                                (!suid.is_empty() && (mm.uid == suid || mm.global == suid))
+                                    || (!name.trim().is_empty() && mm.name.eq_ignore_ascii_case(&name))
+                            })
+                            .cloned()
+                            .or_else(|| {
+                                (!suid.is_empty()).then(|| api::GroupMember {
+                                    uid: suid.to_string(),
+                                    name: name.clone(),
+                                    avatar: src.clone(),
+                                    ..Default::default()
+                                })
+                            })
+                    } else {
+                        store.read(cx).active.clone().map(|tid| api::GroupMember {
+                            uid: tid,
+                            name: name.clone(),
+                            avatar: thread_av.clone(),
+                            ..Default::default()
+                        })
+                    };
+                    let av_el = render_avatar(store, &src, &name, 30.0, false, pal, cx);
+                    if let Some(p) = person {
+                        let st_p = store.clone();
+                        Some(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!("msg-av-{idx}"))))
+                                .pt(px(2.0))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    social_actions::open_person_card(st_p.clone(), p.clone(), cx);
+                                })
+                                .child(av_el)
+                                .into_any_element(),
+                        )
+                    } else {
+                        Some(div().pt(px(2.0)).child(av_el).into_any_element())
+                    }
+                } else {
+                    Some(div().w(px(30.0)).flex_shrink_0().into_any_element())
+                }
+            } else {
+                None
+            };
+
+            // Khoảng cách dọc tinh gọn chuẩn Zalo Web:
+            // - Cùng người gửi liền kề: tổng khe hở 3px (`pt: 1.5, pb: 1.5`, không có khoảng chết từ nút like ẩn!)
+            // - Khác người gửi / đầu cụm: tổng khe hở 10.5px (`pt: 9.0, pb: 1.5`)
+            // - Có reaction pill thực tế: cộng thêm 3px đáy để pill không chạm vào tin tiếp theo.
+            let mt = if *first_of_group { px(9.0) } else { px(1.5) };
+            let mb = if has_visible_reactions {
+                px(4.5)
+            } else if is_photo_album {
+                px(2.5)
+            } else {
+                px(1.5)
+            };
+
+            let st_row_hov = store.clone();
+            let st_row_mm = store.clone();
+            let mut outer = div()
+                .id(ElementId::Name(SharedString::from(format!("row-wrap-{idx}"))))
+                .w_full()
+                .px(px(if is_narrow_chat { 10.0 } else { 16.0 }))
+                .pt(mt)
+                .pb(mb)
+                .flex()
+                .items_start()
+                .gap(px(8.0))
+                .on_hover(move |hovered, _, cx| {
+                    set_msg_hover(&st_row_hov, msg_idx, *hovered, cx);
+                })
+                .on_mouse_move(move |_, _, cx| {
+                    if st_row_mm.read(cx).hovered_msg_idx != Some(msg_idx) {
+                        set_msg_hover(&st_row_mm, msg_idx, true, cx);
+                    }
+                });
+
+            if select_mode {
+                let st_sel = store.clone();
+                let chk_bg = if is_selected {
+                    pal.accent
+                } else {
+                    gpui::transparent_black()
+                };
+                let chk_border = if is_selected {
+                    pal.accent
+                } else {
+                    pal.border_strong
+                };
+                outer = outer
+                    .bg(if is_selected {
+                        pal.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .rounded(px(10.0))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        chat_actions::toggle_select_msg(st_sel.clone(), msg_idx, cx);
+                    })
+                    .child(
+                        div()
+                            .mt(px(8.0))
+                            .size(px(18.0))
+                            .rounded(px(5.0))
+                            .bg(chk_bg)
+                            .border_1()
+                            .border_color(chk_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .when(is_selected, |el| el.child(icon(IconKind::Check, 12.0, pal.accent_ink))),
+                    );
+            }
+
+            let mut content_row = div()
+                .relative()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .items_start()
+                .gap(px(8.0));
+            if *mine {
+                content_row = content_row.justify_end().child(bubble_col);
+            } else {
+                if let Some(av) = avatar_slot {
+                    content_row = content_row.child(av);
+                }
+                content_row = content_row.child(bubble_col);
+            }
+
+            outer.child(content_row).into_any_element()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thanh hành động khi rê chuột vào bong bóng
+// ---------------------------------------------------------------------------
+
+fn render_hover_toolbar(
+    store: &Entity<AppStore>,
+    idx: usize,
+    compact: bool,
+    lang: Lang,
+    pal: Palette,
+) -> AnyElement {
+    let st_reply = store.clone();
+    let st_fwd = store.clone();
+    let st_react = store.clone();
+    let st_more = store.clone();
+    let st_hov = store.clone();
+    let btn_sz = if compact { 22.0 } else { 24.0 };
+    let ico_sz = if compact { 12.5 } else { 13.5 };
+
+    let tool_btn = |id: String,
+                    tooltip: &'static str,
+                    kind: IconKind,
+                    on_click: Box<dyn Fn(&gpui::MouseDownEvent, &mut Window, &mut App)>| {
+        let hover_bg = pal.surface3;
+        div()
+            .id(ElementId::Name(SharedString::from(id)))
+            .size(px(btn_sz))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx))
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_click(ev, window, cx);
+            })
+            .child(icon(kind, ico_sz, pal.muted))
+    };
+
+    div()
+        .id(ElementId::Name(SharedString::from(format!("tb-wrap-{idx}"))))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(if compact { 1.0 } else { 2.0 }))
+        .px(px(if compact { 3.0 } else { 4.0 }))
+        .py(px(2.0))
+        .rounded(px(9.0))
+        .bg(pal.surface2)
+        .border_1()
+        .border_color(pal.border)
+        .shadow_sm()
+        .on_hover(move |hovered, _, cx| {
+            set_msg_hover(&st_hov, idx, *hovered, cx);
+        })
+        .child(tool_btn(
+            format!("tb-reply-{idx}"),
+            t(lang, "Trả lời", "Reply"),
+            IconKind::Reply,
+            Box::new(move |_, _, cx| {
+                chat_actions::reply_to_msg(st_reply.clone(), idx, cx);
+            }),
+        ))
+        .child(tool_btn(
+            format!("tb-fwd-{idx}"),
+            t(lang, "Chuyển tiếp", "Forward"),
+            IconKind::Forward,
+            Box::new(move |_, _, cx| {
+                st_fwd.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.forward_for = Some(idx);
+                    s.forward_search.clear();
+                    cx.notify();
+                });
+            }),
+        ))
+        .child(tool_btn(
+            format!("tb-rx-{idx}"),
+            t(lang, "Thả cảm xúc", "Add reaction"),
+            IconKind::Smile,
+            Box::new(move |ev, _, cx| {
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                st_react.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.react_at = (x, y);
+                    s.react_for = Some(idx);
+                    s.react_more_open = false;
+                    cx.notify();
+                });
+            }),
+        ))
+        .child(tool_btn(
+            format!("tb-more-{idx}"),
+            t(lang, "Thêm tuỳ chọn", "More actions"),
+            IconKind::MoreHoriz,
+            Box::new(move |ev, _, cx| {
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                st_more.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.msg_menu = Some((idx, x, y));
+                    s.menu_more = false;
+                    cx.notify();
+                });
+            }),
+        ))
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Tick trạng thái gửi / nhận / xem
+// ---------------------------------------------------------------------------
+
+fn render_tick(m: &api::Message, pal: Palette) -> AnyElement {
+    if m.failed {
+        return div()
+            .px(px(4.0))
+            .rounded_full()
+            .bg(hexa(0xf05d67, 0.16))
+            .text_size(px(10.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(pal.danger)
+            .child("!")
+            .into_any_element();
+    }
+    if m.pending {
+        return icon(IconKind::Clock, 11.5, pal.faint);
+    }
+    if m.seen {
+        return icon(IconKind::CheckDouble, 12.5, pal.accent_fg);
+    }
+    if m.delivered {
+        return icon(IconKind::CheckDouble, 12.5, pal.faint);
+    }
+    icon(IconKind::Check, 12.0, pal.faint)
+}
+
+// ---------------------------------------------------------------------------
+// Trích dẫn (Quote / Reply)
+// ---------------------------------------------------------------------------
+
+fn render_quote_block(
+    store: &Entity<AppStore>,
+    q: QuoteInfo,
+    max_quote_w: f32,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let owner_display = if q.owner.trim().is_empty() {
+        t(lang, "Tin nhắn gốc", "Original message").to_string()
+    } else {
+        q.owner.clone()
+    };
+    let owner_for_click = owner_display.clone();
+    let preview: String = if q.msg.trim().is_empty() {
+        t(lang, "[Tin nhắn]", "[Message]").to_string()
+    } else {
+        q.msg.chars().take(120).collect()
+    };
+    let st = store.clone();
+    let seed = hash_u64(&format!("{}-{}-{}", q.msg_id, q.cli_id, q.ts));
+    let q_msg_id = q.msg_id;
+    let q_cli_id = q.cli_id;
+    let q_msg = q.msg;
+    let q_ts = q.ts;
+
+    div()
+        .id(ElementId::Name(SharedString::from(format!("quote-{seed:x}"))))
+        .w_full()
+        .max_w(px(max_quote_w))
+        .min_w(px(0.0))
+        .overflow_hidden()
+        .mb(px(6.0))
+        .pl(px(8.0))
+        .pr(px(8.0))
+        .py(px(5.0))
+        .rounded(px(8.0))
+        .bg(if pal.is_dark {
+            hexa(0x000000, 0.24)
+        } else {
+            hexa(0x0f172a, 0.05)
+        })
+        .border_l_2()
+        .border_color(pal.accent)
+        .cursor_pointer()
+        .hover(move |s| {
+            s.bg(if pal.is_dark {
+                hexa(0x000000, 0.36)
+            } else {
+                hexa(0x0f172a, 0.09)
+            })
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            let fb = MsgPreviewModalState {
+                title: t(lang, "Tin nhắn được trả lời", "Replied message").to_string(),
+                sender: owner_for_click.clone(),
+                body: q_msg.clone(),
+                url: extract_first_url(&q_msg).unwrap_or_default(),
+                ts: q_ts,
+                hint: t(
+                    lang,
+                    "Tin gốc nằm ngoài lịch sử đang mở",
+                    "Original message is outside loaded history",
+                )
+                .to_string(),
+                restore_item: None,
+            };
+            chat_actions::jump_to_with_preview(
+                st.clone(),
+                q_msg_id.clone(),
+                q_cli_id.clone(),
+                q_ts,
+                Some(fb),
+                cx,
+            );
+        })
+        .flex()
+        .flex_col()
+        .gap(px(1.5))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .truncate()
+                .child(owner_display),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(render_inline_preview_text(
+                    store,
+                    &preview,
+                    12.0,
+                    pal.muted,
+                    FontWeight::NORMAL,
+                    cx,
+                )),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch nội dung bong bóng theo từng loại tin nhắn
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_bubble_body(
+    store: &Entity<AppStore>,
+    idx: usize,
+    run: &[usize],
+    msg: &api::Message,
+    is_group: bool,
+    font_px: f32,
+    bubble_max_w: f32,
+    inner_text_max_w: f32,
+    thread_av: &str,
+    thread_name: &str,
+    members: &[api::GroupMember],
+    pal: Palette,
+    lang: Lang,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    // 1. Tin đã thu hồi
+    if msg.kind == "recall" || msg.kind == "chat.undo" {
+        return render_recalled_bubble(store, msg, pal, lang, font_px, inner_text_max_w, cx);
+    }
+
+    // 2. Sticker / Cụm sticker
+    if msg.sticker.is_some() {
+        return render_sticker_cluster(store, run, pal, cx);
+    }
+    if let Some(att) = msg.attachment.as_ref() {
+        if let Some(surl) = sticker_url_hint(att) {
+            return render_async_img(store, &surl, 130, 0, 124.0, 124.0, 10.0, pal, cx);
+        }
+    }
+
+    // 3. Bình chọn nhóm (Poll)
+    if let Some(poll) = poll_of(msg) {
+        return render_poll_bubble(store, poll, msg, members, bubble_max_w, pal, lang, cx);
+    }
+
+    // 4. Rich OA / ZInstant / Webcontent (trước attachment vì OA hay đính kèm link cũ)
+    if let Some(rich) = msg.rich.as_ref().filter(|r| r.renderable()) {
+        return render_rich_card(store, msg, rich, pal, window, cx);
+    }
+
+    // 5. Cụm ảnh Album (nhiều ảnh liên tiếp hoặc cùng group_layout_id)
+    if run.len() > 1 {
+        let photos: Vec<api::Message> = {
+            let s = store.read(cx);
+            run.iter()
+                .filter_map(|&k| s.messages.get(k).cloned())
+                .collect()
+        };
+        if photos.len() > 1 {
+            return render_photo_album(store, &photos, bubble_max_w, pal, font_px, cx);
+        }
+    }
+
+    // 6. Tệp đính kèm (Ảnh / GIF / Video / File / Voice / Location / Link / Contact / Call)
+    if let Some(att) = msg.attachment.as_ref() {
+        match att.kind.as_str() {
+            "image" | "gif" | "video" => {
+                let caption = api::photo_caption_of(msg);
+                return render_media_bubble(store, msg, att, &caption, bubble_max_w, pal, font_px, cx);
+            }
+            "file" => {
+                return render_file_bubble(store, idx, msg, att, inner_text_max_w, pal, lang, cx);
+            }
+            "voice" => {
+                return render_voice_bubble(store, idx, msg, att, pal, lang, cx);
+            }
+            "location" => {
+                let (sav, sname, _) = sender_avatar_for_msg(
+                    store.read(cx),
+                    msg,
+                    is_group,
+                    thread_av,
+                    thread_name,
+                    members,
+                );
+                return render_location_bubble(store, att, &sav, &sname, pal, lang, cx);
+            }
+            "link" => {
+                let target_url = if !att.href.trim().is_empty() {
+                    att.href.trim()
+                } else {
+                    att.url.trim()
+                };
+                if !target_url.is_empty() {
+                    let link_w = 340.0f32.min(inner_text_max_w);
+                    let mut col = div()
+                        .w(px(link_w))
+                        .max_w_full()
+                        .min_w(px(0.0))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0));
+                    if !msg.text.trim().is_empty() && !is_placeholder_text(&msg.text) {
+                        col = col.child(render_mention_rich_text(
+                            store,
+                            &msg.text,
+                            &msg.mentions,
+                            members,
+                            font_px,
+                            link_w,
+                            pal.text,
+                            pal,
+                            idx,
+                            cx,
+                        ));
+                    }
+                    col = col.child(render_link_preview_card(
+                        store,
+                        target_url,
+                        Some(&att.title),
+                        Some(&att.detail),
+                        Some(&att.thumb),
+                        pal,
+                        cx,
+                    ));
+                    return col.into_any_element();
+                }
+            }
+            "contact" => {
+                return render_contact_bubble(store, att, pal, lang, cx);
+            }
+            "call" => {
+                return render_call_bubble(store, msg, att, is_group, pal, lang);
+            }
+            _ => {}
+        }
+    }
+
+    // 7. ZStyle / RTF Document (`m.rtf`)
+    if let Some(doc) = msg.rtf.as_ref().filter(|d| d.is_renderable()) {
+        return render_rtf_document(store, doc, font_px, inner_text_max_w, pal, lang, cx);
+    }
+
+    // 8. Văn bản thường + @mentions + Zalo emoji sprites + link clickable + link preview + bank card
+    let text = if msg.text.trim().is_empty() {
+        if msg.kind.is_empty() {
+            t(lang, "[Tin nhắn]", "[Message]").to_string()
+        } else {
+            kind_fallback_text(&msg.kind)
         }
     } else {
-        // Người thật: nhóm khớp tên thành viên; 1-1/OA là chính người đối diện
-        // (uid = thread id). Không khớp → không bấm được (không bịa profile).
-        let person = if is_group {
-            members
-                .iter()
-                .find(|mm| !name.trim().is_empty() && mm.name == name)
-                .cloned()
-        } else {
-            ui.active.read().as_ref().map(|tid| api::GroupMember {
-                uid: tid.clone(),
-                name: name.clone(),
-                avatar: thread_avatar.clone(),
-                ..Default::default()
+        msg.text.clone()
+    };
+
+    let mut col = div()
+        .max_w(px(inner_text_max_w))
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0));
+    col = col.child(render_mention_rich_text(
+        store,
+        &text,
+        &msg.mentions,
+        members,
+        font_px,
+        inner_text_max_w,
+        pal.text,
+        pal,
+        idx,
+        cx,
+    ));
+
+    if let Some(bank) = parse_bank_syntax(&text) {
+        col = col.child(render_bank_card(store, &bank, pal, lang, cx));
+    } else if let Some(first_url) = extract_first_url(&text) {
+        col = col.child(render_link_preview_card(
+            store,
+            &first_url,
+            None,
+            None,
+            None,
+            pal,
+            cx,
+        ));
+    }
+
+    col.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Tin thu hồi (`chat.undo` / `recall`)
+// ---------------------------------------------------------------------------
+
+fn render_recalled_bubble(
+    store: &Entity<AppStore>,
+    msg: &api::Message,
+    pal: Palette,
+    lang: Lang,
+    font_px: f32,
+    max_inner_w: f32,
+    cx: &mut App,
+) -> AnyElement {
+    let orig = recalled_orig_text(msg);
+    let key = if !msg.id.is_empty() {
+        msg.id.clone()
+    } else {
+        format!("ts-{}", msg.ts)
+    };
+    let is_open = recalled_expanded()
+        .read()
+        .map(|s| s.contains(&key))
+        .unwrap_or(false);
+
+    let mut top = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px((font_px - 1.0).max(12.0)))
+        .italic()
+        .text_color(pal.muted)
+        .child(icon(IconKind::Refresh, 12.5, pal.faint))
+        .child(t(lang, "Tin nhắn đã được thu hồi", "Message recalled"));
+
+    if orig.is_some() {
+        let k = key.clone();
+        let st = store.clone();
+        let seed = hash_u64(&key);
+        top = top.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("rec-tog-{seed:x}"))))
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(6.0))
+                .bg(pal.accent_soft)
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if let Ok(mut set) = recalled_expanded().write() {
+                        if !set.remove(&k) {
+                            set.insert(k.clone());
+                        }
+                    }
+                    st.update(cx, |_, cx| cx.notify());
+                })
+                .child(if is_open {
+                    t(lang, "Ẩn gốc", "Hide original")
+                } else {
+                    t(lang, "Xem gốc", "View original")
+                }),
+        );
+    }
+
+    let mut wrap = div().flex().flex_col().gap(px(4.0)).child(top);
+    if is_open {
+        if let Some(orig_txt) = orig {
+            wrap = wrap.child(
+                div()
+                    .p(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .child(render_bubble_rich_text(
+                        store,
+                        &orig_txt,
+                        (font_px - 1.0).max(12.0),
+                        (max_inner_w - 16.0).max(140.0),
+                        pal.text2,
+                        pal,
+                        cx,
+                    )),
+            );
+        }
+    }
+    wrap.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Sticker & Cụm Sticker (120Hz animated sprite qua media_cache)
+// ---------------------------------------------------------------------------
+
+fn render_sticker_cluster(
+    store: &Entity<AppStore>,
+    run: &[usize],
+    pal: Palette,
+    cx: &mut App,
+) -> AnyElement {
+    let items: Vec<(usize, i64, i64)> = {
+        let s = store.read(cx);
+        run.iter()
+            .filter_map(|&k| {
+                let m = s.messages.get(k)?;
+                let (sid, cat) = m.sticker?;
+                Some((k, sid, cat))
             })
-        };
-        match person {
-            Some(p) => rsx! {
-                span {
-                    class: "msg-av-open",
-                    title: t(lang, "Xem trang cá nhân", "View profile"),
-                    onclick: move |_| {
-                        crate::open_person_card(ui, p.clone());
+            .collect()
+    };
+
+    let size_px = if items.len() > 1 { 108.0 } else { 132.0 };
+    let mut wrap = div().flex().flex_wrap().items_end().gap(px(6.0));
+    for (k, sid, cat) in items {
+        let st = store.clone();
+        let inst_key = format!("chat-{k}-{sid}");
+        wrap = wrap.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("stk-{k}-{sid}"))))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if cat > 0 {
+                        media_actions::open_sticker_pack_preview(st.clone(), cat, cx);
+                    }
+                })
+                .child(render_sticker_img_interactive(
+                    store, &inst_key, sid, size_px, pal, cx,
+                )),
+        );
+    }
+    wrap.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Ảnh / GIF / Video đơn & Album nhiều ảnh
+// ---------------------------------------------------------------------------
+
+fn compute_media_box(
+    dims: Option<(u32, u32)>,
+    rot: u32,
+    has_caption: bool,
+    max_bubble_w: f32,
+) -> (f32, f32) {
+    let (mut w, mut h) = match dims {
+        Some((dw, dh)) if dw > 0 && dh > 0 => (dw as f32, dh as f32),
+        _ => (340.0, 255.0),
+    };
+    if m::rot_flipped(rot) {
+        std::mem::swap(&mut w, &mut h);
+    }
+    let max_w = 380.0f32.min(max_bubble_w).max(180.0);
+    let max_h = 420.0f32;
+    let min_w = (if has_caption { 240.0f32 } else { 140.0f32 }).min(max_w);
+    let scale = (max_w / w).min(max_h / h);
+    let mut sw = (w * scale).min(max_w);
+    let mut sh = (h * scale).min(max_h);
+    if sw < min_w {
+        let up = min_w / sw.max(1.0);
+        sw = min_w;
+        sh = (sh * up).min(max_h);
+    }
+    (sw.clamp(min_w, max_w).round(), sh.clamp(100.0, max_h).round())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_media_bubble(
+    store: &Entity<AppStore>,
+    msg: &api::Message,
+    att: &api::Attachment,
+    caption: &str,
+    bubble_max_w: f32,
+    pal: Palette,
+    font_px: f32,
+    cx: &mut App,
+) -> AnyElement {
+    let ms = m::media_src(&att.kind, &att.thumb, &att.url, &att.href);
+    let is_video = att.kind == "video" || ms.video;
+    let is_gif = att.kind == "gif";
+    let thumb_url = if is_video && !ms.poster.is_empty() {
+        ms.poster.clone()
+    } else if !ms.preview.is_empty() {
+        ms.preview.clone()
+    } else if !ms.full.is_empty() {
+        ms.full.clone()
+    } else if !att.thumb.trim().is_empty() {
+        att.thumb.trim().to_string()
+    } else if !att.url.trim().is_empty() {
+        att.url.trim().to_string()
+    } else {
+        att.href.trim().to_string()
+    };
+    let full_url = if !ms.full.is_empty() {
+        ms.full.clone()
+    } else {
+        thumb_url.clone()
+    };
+    let rot = {
+        let s = store.read(cx);
+        s.media_rot
+            .get(&full_url)
+            .or_else(|| s.media_rot.get(&thumb_url))
+            .copied()
+            .unwrap_or(0)
+    };
+    let has_caption = !caption.trim().is_empty() && !is_placeholder_text(caption);
+    let width_hint = if is_video { 480 } else { 960 };
+    let loaded_img =
+        crate::ui::common::request_image_for_store(store, &thumb_url, width_hint, rot, cx);
+    let raw_dims = m::media_dims(&msg.raw);
+    let natural_dims = loaded_img
+        .as_ref()
+        .map(|im| {
+            let sz = im.size(0);
+            (sz.width.0.max(1) as u32, sz.height.0.max(1) as u32)
+        })
+        .or(raw_dims);
+    let is_hd = !is_video
+        && !is_gif
+        && raw_dims
+            .or(natural_dims)
+            .is_some_and(|(dw, dh)| dw >= 1200 || dh >= 1200);
+    let (w, h) = compute_media_box(natural_dims, rot, has_caption, bubble_max_w);
+    let seed = hash_u64(&format!("{}-{}", msg.id, full_url));
+    let st = store.clone();
+    let click_item = LightboxItem::media(full_url.clone(), thumb_url.clone(), is_video);
+
+    let img_body: AnyElement = if let Some(arc_img) = loaded_img {
+        img(ImageSource::Render(arc_img))
+            .w(px(w))
+            .h(px(h))
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        div()
+            .w(px(w))
+            .h(px(h))
+            .bg(pal.surface2)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon(IconKind::Image, 24.0, pal.faint))
+            .into_any_element()
+    };
+
+    let mut stage = div()
+        .id(ElementId::Name(SharedString::from(format!("media-{seed:x}"))))
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            chat_actions::open_media_lightbox(st.clone(), click_item.clone(), cx);
+        })
+        .child(img_body);
+
+    if is_video {
+        stage = stage
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .bg(hexa(0x000000, 0.24))
+                    .hover(|s| s.bg(hexa(0x000000, 0.38)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .size(px(46.0))
+                            .rounded_full()
+                            .bg(hexa(0x070a10, 0.76))
+                            .border_1()
+                            .border_color(hexa(0xffffff, 0.38))
+                            .shadow_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(IconKind::Play, 20.0, hex(0xffffff))),
+                    ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .left(px(8.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(hexa(0x070a10, 0.72))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(0xffffff))
+                    .child("VIDEO"),
+            );
+    } else {
+        stage = stage.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .bg(gpui::transparent_black())
+                .hover(|s| s.bg(hexa(0x000000, 0.12))),
+        );
+        if is_gif || is_hd {
+            stage = stage.child(
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .left(px(8.0))
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(5.0))
+                    .bg(hexa(0x070a10, 0.68))
+                    .text_size(px(10.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(0xffffff))
+                    .child(if is_gif { "GIF" } else { "HD" }),
+            );
+        }
+    }
+
+    let mut col = div().w(px(w)).flex().flex_col().child(stage);
+    if has_caption {
+        col = col.child(
+            div()
+                .w(px(w))
+                .px(px(12.0))
+                .pt(px(9.0))
+                .pb(px(2.0))
+                .child(render_bubble_rich_text(
+                    store,
+                    caption,
+                    font_px,
+                    (w - 24.0).max(140.0),
+                    pal.text,
+                    pal,
+                    cx,
+                )),
+        );
+    }
+    col.into_any_element()
+}
+
+/// Chia chỉ số ảnh album thành các hàng luôn lấp đầy 100% chiều rộng khung (khớp Zalo PC/Web),
+/// tuyệt đối không còn khoảng trống đen thừa bên phải/dưới như `flex_wrap` lẻ cột.
+fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
+    // Trả về danh sách `(số_ảnh_trong_hàng, chiều_cao_hàng_px)` tổng bằng `count`.
+    match count {
+        0 => Vec::new(),
+        1 => vec![(1, 240.0)],
+        2 => vec![(2, if first_is_wide { 186.0 } else { 236.0 })],
+        3 => {
+            if first_is_wide {
+                // 1 ảnh ngang lớn trên + 2 ảnh đều nhau dưới
+                vec![(1, 196.0), (2, 162.0)]
+            } else {
+                // 3 ảnh dọc/vuông xếp khít 1 hàng 3 cột đều nhau
+                vec![(3, 174.0)]
+            }
+        }
+        4 => vec![(2, 162.0), (2, 162.0)],
+        5 => vec![(2, 164.0), (3, 128.0)],
+        n => {
+            let mut rows = Vec::new();
+            let mut rem = n;
+            // Nếu chia 3 dư 1 (vd. 7, 10 ảnh): ưu tiên 2 hàng 2 ảnh + các hàng 3 ảnh để không bao giờ lẻ 1 ô nhỏ.
+            if rem % 3 == 1 && rem >= 4 {
+                rows.push((2, 156.0));
+                rows.push((2, 156.0));
+                rem -= 4;
+            } else if rem % 3 == 2 {
+                rows.push((2, 156.0));
+                rem -= 2;
+            }
+            while rem >= 3 {
+                rows.push((3, 124.0));
+                rem -= 3;
+            }
+            if rem > 0 {
+                rows.push((rem, 156.0));
+            }
+            rows
+        }
+    }
+}
+
+fn render_photo_album(
+    store: &Entity<AppStore>,
+    photos: &[api::Message],
+    bubble_max_w: f32,
+    pal: Palette,
+    font_px: f32,
+    cx: &mut App,
+) -> AnyElement {
+    let total_w: f32 = 368.0f32.min(bubble_max_w).max(200.0);
+    const GAP: f32 = 2.0;
+
+    let count = photos.len();
+    let first_is_wide = photos
+        .first()
+        .and_then(|pm| m::media_dims(&pm.raw))
+        .is_some_and(|(dw, dh)| dw > 0 && dh > 0 && (dw as f32) > (dh as f32) * 1.12);
+
+    let row_plan = album_row_plan(count, first_is_wide);
+    let mut grid = div()
+        .w(px(total_w))
+        .flex()
+        .flex_col()
+        .gap(px(GAP));
+
+    let mut album_caption = String::new();
+    let mut cursor = 0usize;
+    for (row_cols, row_h) in row_plan {
+        if cursor >= count || row_cols == 0 {
+            break;
+        }
+        let end = (cursor + row_cols).min(count);
+        let actual_cols = end - cursor;
+        let total_gap = GAP * (actual_cols.saturating_sub(1) as f32);
+        let base_w = ((total_w - total_gap) / (actual_cols as f32)).floor();
+        let mut used_w = 0.0f32;
+        let mut row_el = div()
+            .w(px(total_w))
+            .flex()
+            .items_center()
+            .gap(px(GAP));
+
+        for (ci, pm) in photos[cursor..end].iter().enumerate() {
+            let pi = cursor + ci;
+            let tile_w = if ci + 1 == actual_cols {
+                (total_w - total_gap - used_w).max(base_w)
+            } else {
+                used_w += base_w;
+                base_w
+            };
+            let cap = api::photo_caption_of(pm);
+            if !cap.trim().is_empty() && !is_placeholder_text(&cap) {
+                album_caption = cap;
+            }
+            let Some(att) = pm.attachment.as_ref() else {
+                continue;
+            };
+            let ms = m::media_src(&att.kind, &att.thumb, &att.url, &att.href);
+            let is_video = att.kind == "video" || ms.video;
+            let thumb = if is_video && !ms.poster.is_empty() {
+                ms.poster.clone()
+            } else if !ms.preview.is_empty() {
+                ms.preview.clone()
+            } else if !ms.full.is_empty() {
+                ms.full.clone()
+            } else if !att.thumb.trim().is_empty() {
+                att.thumb.trim().to_string()
+            } else {
+                att.url.trim().to_string()
+            };
+            let full = if !ms.full.is_empty() {
+                ms.full.clone()
+            } else {
+                thumb.clone()
+            };
+            let rot = store
+                .read(cx)
+                .media_rot
+                .get(&full)
+                .copied()
+                .unwrap_or(0);
+            let item = LightboxItem::media(full.clone(), thumb.clone(), is_video);
+            let st = store.clone();
+            let seed = hash_u64(&format!("{}-{}-{}", pm.id, pi, full));
+
+            let mut tile = div()
+                .id(ElementId::Name(SharedString::from(format!("alb-{seed:x}"))))
+                .relative()
+                .w(px(tile_w))
+                .h(px(row_h))
+                .flex_shrink_0()
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::open_media_lightbox(st.clone(), item.clone(), cx);
+                })
+                .child(render_async_img(
+                    store,
+                    &thumb,
+                    480,
+                    rot,
+                    tile_w,
+                    row_h,
+                    0.0,
+                    pal,
+                    cx,
+                ));
+
+            if is_video {
+                tile = tile.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .bg(hexa(0x000000, 0.25))
+                        .hover(|s| s.bg(hexa(0x000000, 0.38)))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(34.0))
+                                .rounded_full()
+                                .bg(hexa(0x070a10, 0.74))
+                                .border_1()
+                                .border_color(hexa(0xffffff, 0.35))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(IconKind::Play, 15.0, hex(0xffffff))),
+                        ),
+                );
+            } else {
+                tile = tile.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .bg(gpui::transparent_black())
+                        .hover(|s| s.bg(hexa(0x000000, 0.12))),
+                );
+            }
+
+            row_el = row_el.child(tile);
+        }
+        grid = grid.child(row_el);
+        cursor = end;
+    }
+
+    let mut wrap = div().w(px(total_w)).flex().flex_col().child(grid);
+    if !album_caption.is_empty() {
+        wrap = wrap.child(
+            div()
+                .w(px(total_w))
+                .px(px(12.0))
+                .pt(px(9.0))
+                .pb(px(2.0))
+                .child(render_bubble_rich_text(
+                    store,
+                    &album_caption,
+                    font_px,
+                    (total_w - 24.0).max(140.0),
+                    pal.text,
+                    pal,
+                    cx,
+                )),
+        );
+    }
+    wrap.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// File Bubble (`share.file` & `chat.file` — sửa triệt để #0004 & #0007)
+// ---------------------------------------------------------------------------
+
+fn file_ext_label(title: &str, url: &str) -> String {
+    let pick = |s: &str| {
+        let base = s.split('?').next().unwrap_or(s);
+        let seg = base.rsplit('/').next().unwrap_or(base);
+        seg.rsplit_once('.')
+            .map(|(_, e)| e.trim().to_ascii_uppercase())
+            .filter(|e| !e.is_empty() && e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()))
+    };
+    pick(title)
+        .or_else(|| pick(url))
+        .unwrap_or_else(|| "FILE".to_string())
+}
+
+fn file_ext_color(ext: &str) -> Hsla {
+    match ext {
+        "PDF" => hex(0xdc2626),
+        "DOC" | "DOCX" | "MD" | "TXT" | "RTF" => hex(0x2563eb),
+        "XLS" | "XLSX" | "CSV" => hex(0x16a34a),
+        "PPT" | "PPTX" | "ZIP" | "RAR" | "7Z" => hex(0xea580c),
+        "PNG" | "JPG" | "JPEG" | "WEBP" | "GIF" | "SVG" => hex(0x7c3aed),
+        _ => hex(0x0891b2),
+    }
+}
+
+fn ensure_local_file_lookup(store: &Entity<AppStore>, title: &str, url: &str, cx: &mut App) {
+    let key = if !url.is_empty() {
+        url.to_string()
+    } else {
+        title.to_string()
+    };
+    if key.is_empty() {
+        return;
+    }
+    let already = file_disk_checked()
+        .read()
+        .map(|s| s.contains(&key))
+        .unwrap_or(true);
+    if already {
+        return;
+    }
+    if let Ok(mut set) = file_disk_checked().write() {
+        if !set.insert(key.clone()) {
+            return;
+        }
+    }
+    let title_bg = title.to_string();
+    let url_bg = url.to_string();
+    let weak = store.downgrade();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(Some(path)) =
+            spawn_bg(async move { api::lookup_saved_file(&title_bg, &url_bg).await }).await
+        {
+            if !path.is_empty() {
+                let _ = weak.update(cx, |s, cx| {
+                    s.saved_files.insert(key, path);
+                    cx.notify();
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_file_bubble(
+    store: &Entity<AppStore>,
+    idx: usize,
+    _msg: &api::Message,
+    att: &api::Attachment,
+    inner_text_max_w: f32,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let url = if att.href.trim().is_empty() {
+        att.url.trim().to_string()
+    } else {
+        att.href.trim().to_string()
+    };
+    let name = m::file_name_hint("file", &att.title, &url);
+    let ext = file_ext_label(&att.title, &url);
+    let badge_bg = file_ext_color(&ext);
+    let size = fmt_size(att.size);
+    let savable = !url.is_empty();
+
+    let (local_path, is_downloading) = {
+        let s = store.read(cx);
+        let lp = s
+            .saved_files
+            .get(&url)
+            .or_else(|| s.saved_files.get(&att.title))
+            .cloned()
+            .filter(|p| !p.is_empty() && crate::app::is_openable_local(p))
+            .unwrap_or_default();
+        let dl = !url.is_empty() && s.downloading_files.contains(&url);
+        (lp, dl)
+    };
+    if local_path.is_empty() {
+        ensure_local_file_lookup(store, &att.title, &url, cx);
+    }
+
+    let has_local = !local_path.is_empty();
+    let status_text = if is_downloading {
+        t(lang, "Đang tải về máy…", "Downloading…").to_string()
+    } else if has_local {
+        if size.is_empty() {
+            t(lang, "Đã tải về máy — bấm để mở", "Downloaded — click to open").to_string()
+        } else {
+            format!(
+                "{size} · {}",
+                t(lang, "Đã tải — bấm để mở", "Downloaded — click to open")
+            )
+        }
+    } else if !savable {
+        if size.is_empty() {
+            t(
+                lang,
+                "Tệp không còn tồn tại trên máy chủ",
+                "File no longer available on server",
+            )
+            .to_string()
+        } else {
+            format!(
+                "{size} · {}",
+                t(lang, "không còn link tải", "download link expired")
+            )
+        }
+    } else if size.is_empty() {
+        t(
+            lang,
+            "Tệp đính kèm — bấm để tải & mở",
+            "Attachment — click to download & open",
+        )
+        .to_string()
+    } else {
+        size
+    };
+
+    let mut wrap = div()
+        .w(px(304.0f32.min(inner_text_max_w)))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.0));
+
+    // Ảnh xem trước kèm file (nếu có)
+    if !att.thumb.trim().is_empty() {
+        let st_lb = store.clone();
+        let thumb_u = att.thumb.clone();
+        wrap = wrap.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("fthumb-{idx}"))))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::open_media_lightbox(
+                        st_lb.clone(),
+                        LightboxItem::photo(thumb_u.clone()),
+                        cx,
+                    );
+                })
+                .child(render_async_img(
+                    store,
+                    &att.thumb,
+                    320,
+                    0,
+                    290.0,
+                    124.0,
+                    8.0,
+                    pal,
+                    cx,
+                )),
+        );
+    }
+
+    let st_open = store.clone();
+    let u_open = url.clone();
+    let n_open = name.clone();
+    let lp_open = local_path.clone();
+    let full_file_title = if att.title.trim().is_empty() {
+        name.clone()
+    } else {
+        att.title.clone()
+    };
+    let full_title_tip = full_file_title.clone();
+
+    let mut card = div()
+        .id(ElementId::Name(SharedString::from(format!("file-row-{idx}"))))
+        .w_full()
+        .p(px(9.0))
+        .rounded(px(11.0))
+        .bg(if pal.is_dark {
+            hexa(0x0b0f17, 0.55)
+        } else {
+            pal.surface2
+        })
+        .border_1()
+        .border_color(if has_local {
+            hexa(0x22c55e, 0.35)
+        } else {
+            pal.border_strong
+        })
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .tooltip(move |window, cx| Tooltip::new(full_title_tip.clone()).build(window, cx))
+        .when(has_local || savable, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.border_color(pal.accent2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::open_or_download_file(
+                        st_open.clone(),
+                        u_open.clone(),
+                        n_open.clone(),
+                        lp_open.clone(),
+                        true,
+                        cx,
+                    );
+                })
+        })
+        .child(
+            div()
+                .size(px(38.0))
+                .rounded(px(9.0))
+                .bg(badge_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hex(0xffffff))
+                .child(ext),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .truncate()
+                        .child(full_file_title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if is_downloading {
+                            pal.accent_fg
+                        } else if has_local {
+                            pal.green
+                        } else {
+                            pal.muted
+                        })
+                        .truncate()
+                        .child(status_text),
+                ),
+        );
+
+    let mut acts = div().flex().items_center().gap(px(4.0)).flex_shrink_0();
+    if has_local {
+        let lp = local_path.clone();
+        let lp_dir = local_path.clone();
+        acts = acts
+            .child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("file-open-{idx}"))))
+                    .size(px(28.0))
+                    .rounded(px(7.0))
+                    .bg(pal.surface3)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.accent_soft))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(lang, "Mở tệp", "Open file")).build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::open_local(&lp);
+                    })
+                    .child(icon(IconKind::ExternalLink, 14.0, pal.green)),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("file-folder-{idx}"))))
+                    .size(px(28.0))
+                    .rounded(px(7.0))
+                    .bg(pal.surface3)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.accent_soft))
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(lang, "Mở trong thư mục", "Open in folder"))
+                            .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::reveal_in_folder(&lp_dir);
+                    })
+                    .child(icon(IconKind::Folder, 14.0, pal.text2)),
+            );
+    } else if savable {
+        let st_dl = store.clone();
+        let u_dl = url.clone();
+        let n_dl = name.clone();
+        acts = acts.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("file-dl-{idx}"))))
+                .size(px(28.0))
+                .rounded(px(7.0))
+                .bg(pal.surface3)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent_soft))
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Tải xuống", "Download")).build(window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if !is_downloading {
+                        chat_actions::open_or_download_file(
+                            st_dl.clone(),
+                            u_dl.clone(),
+                            n_dl.clone(),
+                            String::new(),
+                            false,
+                            cx,
+                        );
+                    }
+                })
+                .child(icon(
+                    if is_downloading {
+                        IconKind::Sync
+                    } else {
+                        IconKind::Download
                     },
-                    Avatar { src, name, size: 28, group: false }
+                    14.0,
+                    pal.accent_fg,
+                )),
+        );
+    }
+
+    card = card.child(acts);
+    wrap.child(card).into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Voice Bubble (waveform + duration + phát âm thanh native)
+// ---------------------------------------------------------------------------
+
+fn render_voice_bubble(
+    store: &Entity<AppStore>,
+    idx: usize,
+    msg: &api::Message,
+    att: &api::Attachment,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let url = if !att.href.trim().is_empty() {
+        att.href.trim().to_string()
+    } else {
+        att.url.trim().to_string()
+    };
+    let dur = voice_duration(msg);
+    let dur_label = if dur > 0 {
+        mmss(dur)
+    } else {
+        t(lang, "Thoại", "Voice").to_string()
+    };
+    let is_playing = !url.is_empty()
+        && store.read(cx).playing_voice_url.as_deref() == Some(url.as_str());
+
+    let st = store.clone();
+    let play_url = url.clone();
+    let msg_id = msg.id.clone();
+    let dur_secs: u64 = if dur > 0 { dur as u64 } else { 10 }.clamp(2, 600);
+
+    // Waveform định tính từ hash URL/ts
+    let seed = hash_u64(&format!("{}-{}", msg.id, msg.ts));
+    let mut wave = div().flex().items_center().gap(px(2.5)).h(px(24.0));
+    for i in 0..18u64 {
+        let v = ((seed.wrapping_mul(31).wrapping_add(i * 17)) % 16) as f32;
+        let h = 6.0 + v;
+        wave = wave.child(
+            div()
+                .w(px(3.0))
+                .h(px(h))
+                .rounded_full()
+                .bg(if is_playing && i < 10 {
+                    pal.accent2
+                } else {
+                    pal.faint
+                }),
+        );
+    }
+
+    div()
+        .id(ElementId::Name(SharedString::from(format!("voice-{idx}"))))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .min_w(px(200.0))
+        .py(px(2.0))
+        .child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("voice-btn-{idx}"))))
+                .size(px(34.0))
+                .rounded_full()
+                .bg(pal.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if play_url.is_empty() {
+                        st.update(cx, |s, cx| {
+                            s.show_toast(
+                                t(lang, "Không tìm thấy tệp âm thanh", "Voice audio URL unavailable"),
+                                true,
+                                cx,
+                            );
+                        });
+                        return;
+                    }
+                    let currently_playing =
+                        st.read(cx).playing_voice_url.as_deref() == Some(play_url.as_str());
+                    if currently_playing {
+                        system::sound::stop_preview();
+                        st.update(cx, |s, cx| {
+                            s.playing_voice_url = None;
+                            cx.notify();
+                        });
+                    } else {
+                        system::sound::stop_preview();
+                        let u_target = play_url.clone();
+                        st.update(cx, |s, cx| {
+                            s.playing_voice_url = Some(u_target.clone());
+                            cx.notify();
+                        });
+                        let st_bg = st.clone();
+                        let u_dl = play_url.clone();
+                        let u_timer = play_url.clone();
+                        let hint = format!("voice-{}.aac", if msg_id.is_empty() { "clip" } else { &msg_id });
+                        cx.spawn(async move |cx: &mut AsyncApp| {
+                            let res = spawn_bg(async move {
+                                api::save_media(&u_dl, &hint).await
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok(path)) => {
+                                    let still_active = st_bg.read_with(cx, |s, _| {
+                                        s.playing_voice_url.as_deref() == Some(u_timer.as_str())
+                                    });
+                                    if !still_active {
+                                        return;
+                                    }
+                                    let p = PathBuf::from(path);
+                                    system::sound::play_preview(&p);
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_secs(dur_secs + 1))
+                                        .await;
+                                    st_bg.update(cx, |s, cx| {
+                                        if s.playing_voice_url.as_deref() == Some(u_timer.as_str())
+                                        {
+                                            s.playing_voice_url = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                                Ok(Err(e)) => {
+                                    st_bg.update(cx, |s, cx| {
+                                        s.playing_voice_url = None;
+                                        s.show_toast(e, true, cx);
+                                    });
+                                }
+                                Err(e) => {
+                                    st_bg.update(cx, |s, cx| {
+                                        s.playing_voice_url = None;
+                                        s.show_toast(e.to_string(), true, cx);
+                                    });
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                })
+                .child(icon(
+                    if is_playing {
+                        IconKind::Pause
+                    } else {
+                        IconKind::Play
+                    },
+                    15.0,
+                    pal.accent_ink,
+                )),
+        )
+        .child(wave)
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text2)
+                .child(dur_label),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Location Bubble
+// ---------------------------------------------------------------------------
+
+fn render_location_bubble(
+    store: &Entity<AppStore>,
+    att: &api::Attachment,
+    sender_avatar: &str,
+    sender_name: &str,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let maps_url = if !att.url.trim().is_empty() {
+        att.url.clone()
+    } else {
+        format!(
+            "https://www.google.com/maps/search/?api=1&query={}",
+            urlencoding(&att.title)
+        )
+    };
+    let map_src = if !att.thumb.trim().is_empty() {
+        att.thumb.clone()
+    } else if let Some((lat, lon)) = parse_lat_lon(att) {
+        let (tx, ty) = lat_lon_to_tile(lat, lon, 15);
+        format!("https://tile.openstreetmap.org/15/{tx}/{ty}.png")
+    } else {
+        String::new()
+    };
+    let pin_label = if sender_name.trim().is_empty() {
+        t(lang, "Vị trí", "Location").to_string()
+    } else {
+        sender_name.to_string()
+    };
+    let seed = hash_u64(&maps_url);
+    let open_u = maps_url.clone();
+    let copy_addr = att.title.clone();
+    let st_copy = store.clone();
+
+    let mut stage = div()
+        .id(ElementId::Name(SharedString::from(format!("loc-map-{seed:x}"))))
+        .relative()
+        .w(px(286.0))
+        .h(px(142.0))
+        .rounded(px(10.0))
+        .overflow_hidden()
+        .bg(pal.surface2)
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            crate::app::open_external(&open_u);
+        });
+
+    if !map_src.is_empty() {
+        stage = stage.child(render_async_img(
+            store, &map_src, 320, 0, 286.0, 142.0, 10.0, pal, cx,
+        ));
+    }
+
+    stage = stage
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .p(px(2.5))
+                        .rounded_full()
+                        .bg(pal.accent)
+                        .shadow_md()
+                        .child(render_avatar(
+                            store,
+                            sender_avatar,
+                            &pin_label,
+                            30.0,
+                            false,
+                            pal,
+                            cx,
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(6.0))
+                .right(px(6.0))
+                .px(px(7.0))
+                .py(px(2.5))
+                .rounded_full()
+                .bg(hexa(0x070a10, 0.72))
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hex(0xffffff))
+                .child(icon(IconKind::MapPin, 11.0, hex(0xffffff)))
+                .child("Google Maps"),
+        );
+
+    let open_u2 = maps_url;
+    div()
+        .w(px(286.0))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(stage)
+        .child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("loc-meta-{seed:x}"))))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    crate::app::open_external(&open_u2);
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(if att.title.trim().is_empty() {
+                                    t(lang, "Vị trí đã chia sẻ", "Shared location").to_string()
+                                } else {
+                                    att.title.clone()
+                                }),
+                        )
+                        .when(!att.detail.is_empty() && att.detail != att.title, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(att.detail.clone()),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!("loc-cp-{seed:x}"))))
+                        .size(px(26.0))
+                        .rounded(px(7.0))
+                        .bg(pal.surface2)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            chat_actions::copy_text(st_copy.clone(), copy_addr.clone(), cx);
+                        })
+                        .child(icon(IconKind::Copy, 13.0, pal.muted)),
+                ),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Contact / Namecard Bubble
+// ---------------------------------------------------------------------------
+
+fn render_contact_bubble(
+    store: &Entity<AppStore>,
+    att: &api::Attachment,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let phone = att.detail.trim().to_string();
+    let uid = att.href.trim().to_string();
+    let qr_url = att.url.trim().to_string();
+    let name = att.title.clone();
+    let seed = hash_u64(&format!("{}-{}-{}", name, uid, phone));
+
+    let mut top = div()
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(render_avatar(store, &att.thumb, &name, 44.0, false, pal, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(10.5))
+                        .text_color(pal.accent_fg)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(icon(IconKind::Contacts, 11.5, pal.accent_fg))
+                        .child(t(lang, "Danh thiếp Zalo", "Zalo Contact")),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .truncate()
+                        .child(name),
+                )
+                .when(!phone.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.muted)
+                            .child(phone.clone()),
+                    )
+                }),
+        );
+
+    if !qr_url.is_empty() {
+        let st_qr = store.clone();
+        let q = qr_url.clone();
+        top = top.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("vc-qr-{seed:x}"))))
+                .cursor_pointer()
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::open_media_lightbox(
+                        st_qr.clone(),
+                        LightboxItem::photo(q.clone()),
+                        cx,
+                    );
+                })
+                .child(render_async_img(store, &qr_url, 96, 0, 46.0, 46.0, 6.0, pal, cx)),
+        );
+    }
+
+    let mut acts = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .pt(px(8.0))
+        .border_t_1()
+        .border_color(pal.border);
+
+    if !phone.is_empty() {
+        let st_cp = store.clone();
+        let p = phone;
+        acts = acts.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("vc-cp-{seed:x}"))))
+                .flex_1()
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface3))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::copy_text(st_cp.clone(), p.clone(), cx);
+                })
+                .child(icon(IconKind::Copy, 12.0, pal.text2))
+                .child(t(lang, "Sao chép SĐT", "Copy phone")),
+        );
+    }
+
+    if !uid.is_empty() && uid != "0" {
+        let st_chat = store.clone();
+        let target = uid;
+        acts = acts.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("vc-msg-{seed:x}"))))
+                .flex_1()
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(pal.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.accent_ink)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::open_direct_chat(st_chat.clone(), target.clone(), cx);
+                })
+                .child(icon(IconKind::Chat, 12.0, pal.accent_ink))
+                .child(t(lang, "Nhắn tin", "Message")),
+        );
+    }
+
+    div()
+        .w(px(278.0))
+        .max_w_full()
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(top)
+        .child(acts)
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Bank Card Bubble (VietQR)
+// ---------------------------------------------------------------------------
+
+fn render_bank_card(
+    store: &Entity<AppStore>,
+    bank: &BankCardInfo,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let qr_url = bank.vietqr_url();
+    let seed = hash_u64(&format!("{}-{}", bank.bin, bank.account_no));
+    let st_cp = store.clone();
+    let acc_copy = bank.account_no.clone();
+
+    let mut row = div()
+        .mt(px(4.0))
+        .p(px(10.0))
+        .rounded(px(11.0))
+        .bg(if pal.is_dark {
+            hexa(0x0b0f17, 0.65)
+        } else {
+            pal.surface2
+        })
+        .border_1()
+        .border_color(pal.border_strong)
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(pal.accent_soft)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(pal.accent_fg)
+                                .child(bank.short_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text2)
+                                .truncate()
+                                .child(bank.bank_name.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.text)
+                        .child(bank.account_no.clone()),
+                )
+                .when(!bank.holder.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .child(bank.holder.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!("bnk-cp-{seed:x}"))))
+                        .mt(px(3.0))
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(7.0))
+                        .bg(pal.surface3)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.accent_soft))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            chat_actions::copy_text(st_cp.clone(), acc_copy.clone(), cx);
+                        })
+                        .child(icon(IconKind::Copy, 11.5, pal.text2))
+                        .child(t(lang, "Sao chép STK", "Copy account")),
+                ),
+        );
+
+    if !qr_url.is_empty() {
+        let st_lb = store.clone();
+        let q = qr_url.clone();
+        row = row.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("bnk-qr-{seed:x}"))))
+                .cursor_pointer()
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .bg(hex(0xffffff))
+                .p(px(3.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::open_media_lightbox(
+                        st_lb.clone(),
+                        LightboxItem::photo(q.clone()),
+                        cx,
+                    );
+                })
+                .child(render_async_img(store, &qr_url, 120, 0, 68.0, 68.0, 6.0, pal, cx)),
+        );
+    }
+
+    row.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Call Bubble (1-1 & Nhóm — hiển thị tên người gọi nhóm, sửa #0013)
+// ---------------------------------------------------------------------------
+
+fn render_call_bubble(
+    store: &Entity<AppStore>,
+    msg: &api::Message,
+    att: &api::Attachment,
+    is_group: bool,
+    pal: Palette,
+    lang: Lang,
+) -> AnyElement {
+    let dl = att.detail.to_lowercase();
+    let miss = dl.contains("misscall");
+    let is_video = dl.contains("|video");
+    let title = if is_group {
+        if miss {
+            if is_video {
+                t(lang, "Cuộc gọi video nhóm nhỡ", "Missed group video call")
+            } else {
+                t(lang, "Cuộc gọi nhóm nhỡ", "Missed group call")
+            }
+        } else if is_video {
+            t(lang, "Cuộc gọi video nhóm", "Group video call")
+        } else {
+            t(lang, "Cuộc gọi nhóm", "Group call")
+        }
+    } else if miss {
+        if msg.mine {
+            t(lang, "Cuộc gọi nhỡ", "Missed call")
+        } else {
+            t(lang, "Bạn bị nhỡ", "Missed call")
+        }
+    } else if is_video {
+        if msg.mine {
+            t(lang, "Cuộc gọi video đi", "Outgoing video call")
+        } else {
+            t(lang, "Cuộc gọi video đến", "Incoming video call")
+        }
+    } else if msg.mine {
+        t(lang, "Cuộc gọi thoại đi", "Outgoing voice call")
+    } else {
+        t(lang, "Cuộc gọi thoại đến", "Incoming voice call")
+    };
+
+    let dur = if att.size > 0 {
+        mmss(att.size)
+    } else {
+        String::new()
+    };
+    let caller = if is_group && !msg.sender.trim().is_empty() {
+        msg.sender.trim().to_string()
+    } else {
+        String::new()
+    };
+    let ico_kind = if is_group && !is_video {
+        IconKind::Users
+    } else if is_video {
+        IconKind::Video
+    } else {
+        IconKind::Phone
+    };
+    let tone = if miss { pal.danger } else { pal.accent_fg };
+    let st = store.clone();
+    let seed = hash_u64(&format!("{}-{}", msg.id, msg.ts));
+
+    let sub_label = if is_group {
+        if is_video {
+            t(lang, "Cuộc gọi video nhóm", "Group video call")
+        } else {
+            t(lang, "Cuộc gọi nhóm", "Group call")
+        }
+    } else if is_video {
+        t(lang, "Cuộc gọi video", "Video call")
+    } else {
+        t(lang, "Cuộc gọi thoại", "Voice call")
+    };
+
+    div()
+        .w(px(230.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if miss { pal.danger } else { pal.text })
+                .child(title),
+        )
+        .when(!caller.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(caller),
+            )
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .text_color(pal.text2)
+                .child(icon(ico_kind, 14.0, tone))
+                .child(sub_label)
+                .when(!dur.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_color(pal.muted)
+                            .child(format!("· {dur}")),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("call-ag-{seed:x}"))))
+                .mt(px(2.0))
+                .py(px(6.0))
+                .rounded(px(8.0))
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.border_strong)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent_soft))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    call_actions::start_call(st.clone(), is_video, cx);
+                })
+                .child(icon(
+                    if is_video { IconKind::Video } else { IconKind::Phone },
+                    13.5,
+                    pal.accent_fg,
+                ))
+                .child(if is_group {
+                    t(lang, "Gọi nhóm", "Group call")
+                } else {
+                    t(lang, "Gọi lại", "Call back")
+                }),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Poll Bubble (đọc trực tiếp `store.poll_cache` + quick vote + Xem chi tiết)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_poll_bubble(
+    store: &Entity<AppStore>,
+    initial: api::PollInfo,
+    msg: &api::Message,
+    members: &[api::GroupMember],
+    bubble_max_w: f32,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let pid = initial.poll_id;
+    if pid > 0 {
+        let should_fetch = poll_fetched_once()
+            .write()
+            .map(|mut s| s.insert(pid))
+            .unwrap_or(false);
+        if should_fetch {
+            social_actions::poll_refresh_cache(store.clone(), pid, cx);
+        }
+    }
+
+    let cur = store
+        .read(cx)
+        .poll_cache
+        .get(&pid)
+        .cloned()
+        .unwrap_or(initial);
+    let total = cur
+        .total_votes
+        .max(cur.options.iter().map(|o| o.votes).sum::<i64>());
+    let creator = poll_creator_of(&msg.raw);
+    let empty_extra: HashMap<String, api::UserMini> = HashMap::new();
+    let _ = members;
+
+    // Tự batch-resolve các voter trong bubble bình chọn còn thiếu tên/avatar (chạy đúng 1 lần mỗi UID).
+    {
+        static VOTER_FETCHED: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
+        let mut missing_voters = Vec::new();
+        {
+            let s = store.read(cx);
+            for opt in &cur.options {
+                for vuid in opt.voters.iter().take(4) {
+                    let (vn, vav) =
+                        crate::ui::common::resolve_person_identity(s, vuid, "", &empty_extra);
+                    if crate::ui::common::person_needs_profile_fetch(vuid, &vn, &vav) {
+                        if let Ok(mut guard) =
+                            VOTER_FETCHED.get_or_init(|| std::sync::Mutex::new(HashSet::new())).lock()
+                        {
+                            if guard.insert(vuid.clone()) {
+                                missing_voters.push(vuid.clone());
+                            }
+                        }
+                    }
                 }
-            },
-            None => rsx! {
-                Avatar { src, name, size: 28, group: false }
-            },
+            }
+        }
+        if !missing_voters.is_empty() {
+            let st_vf = store.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let fetched = crate::app::spawn_bg(async move {
+                    api::resolve_user_profiles_batch(missing_voters).await
+                })
+                .await
+                .unwrap_or_default();
+                if !fetched.is_empty() {
+                    st_vf.update(cx, |_, cx| cx.notify());
+                }
+            })
+            .detach();
         }
     }
-}
 
-// ---------------------------------------------------------------------------
-// Text bubble helper (sprite emoji nhất quán)
-// ---------------------------------------------------------------------------
+    let modal_state = api::PollModalState {
+        poll: cur.clone(),
+        msg: msg.clone(),
+        creator,
+    };
 
-#[component]
-pub fn TextBubble(text: String, size: u32) -> Element {
-    rsx! {
-        EmojiText { text, size }
+    let st_card = store.clone();
+    let st_btn = store.clone();
+    let modal_for_card = modal_state.clone();
+    let modal_for_btn = modal_state;
+
+    let mut head = div().flex().items_center().flex_wrap().gap(px(6.0)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(if cur.closed { pal.muted } else { pal.accent_fg })
+            .child(icon(IconKind::Poll, 12.5, if cur.closed { pal.muted } else { pal.accent_fg }))
+            .child(if cur.closed {
+                t(lang, "Bình chọn đã khoá", "Poll closed")
+            } else {
+                t(lang, "Bình chọn nhóm", "Group poll")
+            }),
+    );
+    if cur.allow_multi {
+        head = head.child(
+            div()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(pal.surface2)
+                .text_size(px(10.0))
+                .text_color(pal.muted)
+                .child(t(lang, "Chọn nhiều", "Multiple choice")),
+        );
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn parse_quote_object_va_string() {
-        let q = parse_quote(&json!({ "quote": { "owner": "An", "msg": "tin gốc", "ts": 1700000000000i64 } }))
-            .expect("quote object");
-        assert_eq!(q.owner, "An");
-        assert_eq!(q.msg, "tin gốc");
-        assert_eq!(q.ts, 1700000000000);
-
-        let inner = json!({ "fromD": "Bình", "text": "nhắn", "ts": "1700000001000" });
-        let q2 = parse_quote(&json!({ "quoted": inner.to_string() })).expect("quote string");
-        assert_eq!(q2.owner, "Bình");
-        assert_eq!(q2.msg, "nhắn");
-        assert_eq!(q2.ts, 1700000001000);
-
-        assert!(parse_quote(&json!({ "text": "không quote" })).is_none());
-        assert!(parse_quote(&json!({ "quote": "" })).is_none());
+    if cur.is_anonymous {
+        head = head.child(
+            div()
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(pal.surface2)
+                .text_size(px(10.0))
+                .text_color(pal.muted)
+                .child(t(lang, "Ẩn danh", "Anonymous")),
+        );
     }
 
-    #[test]
-    fn voice_duration_va_mmss() {
-        let m = api::Message {
-            raw: json!({ "href": "https://x/y", "duration": 75 }).to_string(),
-            ..Default::default()
+    let mut opts_col = div().flex().flex_col().gap(px(5.0));
+    for opt in &cur.options {
+        let oid = opt.id;
+        let voted = opt.voted;
+        let pct = if total > 0 {
+            ((opt.votes * 100) / total).clamp(0, 100) as f32
+        } else {
+            0.0
         };
-        assert_eq!(voice_duration(&m), 75);
-        assert_eq!(mmss(75), "1:15");
-        assert_eq!(mmss(0), "0:00");
+        let st_vote = store.clone();
+        let cur_snapshot = cur.clone();
+        let can_vote = !cur.closed && cur.poll_id > 0;
+
+        let mut voters_row = div().flex().items_center().pl(px(5.0));
+        if !cur.is_anonymous && !opt.voters.is_empty() {
+            for (ai, vuid) in opt.voters.iter().take(3).enumerate() {
+                let (vname, vav) = crate::ui::common::resolve_person_identity(
+                    store.read(cx),
+                    vuid,
+                    "",
+                    &empty_extra,
+                );
+                voters_row = voters_row.child(
+                    div()
+                        .when(ai > 0, |el| el.ml(px(-5.0)))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if voted {
+                            hexa(0x0b7cff, 0.45)
+                        } else {
+                            pal.surface2
+                        })
+                        .child(render_avatar(store, &vav, &vname, 17.0, false, pal, cx)),
+                );
+            }
+        }
+
+        let bar_w = (290.0 * (pct / 100.0)).clamp(0.0, 290.0);
+
+        opts_col = opts_col.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "poll-{pid}-opt-{oid}"
+                ))))
+                .relative()
+                .w_full()
+                .overflow_hidden()
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(if voted { pal.accent2 } else { pal.border })
+                .when(can_vote, |el| {
+                    el.cursor_pointer()
+                        .hover(move |s| s.border_color(pal.accent2))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let mut ids: Vec<i64> = cur_snapshot
+                                .options
+                                .iter()
+                                .filter(|o| o.voted)
+                                .map(|o| o.id)
+                                .collect();
+                            if cur_snapshot.allow_multi {
+                                if let Some(pos) = ids.iter().position(|x| *x == oid) {
+                                    ids.remove(pos);
+                                } else {
+                                    ids.push(oid);
+                                }
+                            } else {
+                                ids.clear();
+                                if !voted {
+                                    ids.push(oid);
+                                }
+                            }
+                            social_actions::poll_vote_now(st_vote.clone(), pid, ids, cx);
+                        })
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(bar_w))
+                        .bg(if voted {
+                            pal.accent_soft
+                        } else if pal.is_dark {
+                            hexa(0xffffff, 0.05)
+                        } else {
+                            hexa(0x0f172a, 0.05)
+                        }),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(
+                            div()
+                                .size(px(16.0))
+                                .rounded_full()
+                                .bg(if voted { pal.accent } else { gpui::transparent_black() })
+                                .border_1()
+                                .border_color(if voted { pal.accent } else { pal.border_strong })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .when(voted, |el| el.child(icon(IconKind::Check, 10.0, pal.accent_ink))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .font_weight(if voted {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(pal.text)
+                                .child(opt.content.clone()),
+                        )
+                        .child(voters_row)
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if voted { pal.accent_fg } else { pal.muted })
+                                .child(opt.votes.to_string()),
+                        ),
+                ),
+        );
     }
 
-    fn member(name: &str, avatar: &str) -> api::GroupMember {
-        api::GroupMember {
-            uid: format!("u-{name}"),
-            name: name.into(),
-            avatar: avatar.into(),
-            ..Default::default()
+    let vote_summary = if lang.is_en() {
+        if total == 1 {
+            "1 vote".to_string()
+        } else {
+            format!("{total} votes")
+        }
+    } else {
+        format!("{total} lượt bình chọn")
+    };
+
+    let has_voted = cur.options.iter().any(|o| o.voted);
+
+    div()
+        .id(ElementId::Name(SharedString::from(format!("poll-card-{pid}-{}", msg.ts))))
+        .w(px(330.0f32.min(bubble_max_w)))
+        .max_w_full()
+        .p(px(12.0))
+        .rounded(px(14.0))
+        .bg(pal.surface)
+        .border_1()
+        .border_color(pal.border_strong)
+        .shadow_sm()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            social_actions::open_poll_detail(st_card.clone(), modal_for_card.clone(), cx);
+        })
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(head)
+        .child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text)
+                .child(cur.question.clone()),
+        )
+        .child(opts_col)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .child(vote_summary),
+                )
+                .child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "poll-det-{pid}-{}",
+                            msg.ts
+                        ))))
+                        .px(px(10.0))
+                        .py(px(4.5))
+                        .rounded(px(8.0))
+                        .bg(pal.accent_soft)
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.accent_fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            social_actions::open_poll_detail(
+                                st_btn.clone(),
+                                modal_for_btn.clone(),
+                                cx,
+                            );
+                        })
+                        .child(if has_voted && !cur.closed {
+                            t(lang, "Đổi lựa chọn", "Change vote")
+                        } else {
+                            t(lang, "Xem chi tiết", "View details")
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Reminder Bubble Row
+// ---------------------------------------------------------------------------
+
+fn render_reminder_row(
+    store: &Entity<AppStore>,
+    idx: usize,
+    msg: &api::Message,
+    rem: ReminderDetailState,
+    pal: Palette,
+    lang: Lang,
+) -> AnyElement {
+    let st = store.clone();
+    let rem_click = rem.clone();
+    div()
+        .w_full()
+        .py(px(6.0))
+        .px(px(14.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("rem-card-{idx}-{}", msg.ts))))
+                .w(px(340.0))
+                .max_w_full()
+                .p(px(11.0))
+                .rounded(px(13.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border_strong)
+                .shadow_sm()
+                .cursor_pointer()
+                .hover(move |s| s.border_color(pal.accent2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st.update(cx, |s, cx| {
+                        s.reminder_detail = Some(rem_click.clone());
+                        cx.notify();
+                    });
+                })
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(36.0))
+                        .rounded(px(10.0))
+                        .bg(pal.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(icon(IconKind::Clock, 18.0, pal.accent_fg)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent_fg)
+                                .child(rem.repeat_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(rem.title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.muted)
+                                .child(rem.due_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(pal.surface2)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.accent_fg)
+                        .child(t(lang, "Xem", "View")),
+                ),
+        )
+        .into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// System Note Row (`msginfo.actionlist` / system events)
+// ---------------------------------------------------------------------------
+
+fn system_highlights(raw: &str) -> Vec<(String, u8, String)> {
+    let t = raw.trim_start();
+    let Ok(v) = serde_json::from_str::<Value>(t) else {
+        return Vec::new();
+    };
+    let params = v.get("params").cloned().unwrap_or_default();
+    let params = if params.is_object() {
+        params
+    } else if let Some(s) = params.as_str() {
+        serde_json::from_str::<Value>(s).unwrap_or_default()
+    } else {
+        return Vec::new();
+    };
+    let arr = params
+        .get("highLightsV2")
+        .or_else(|| params.pointer("/customMsg/highLightsV2"))
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    arr.iter()
+        .filter_map(|h| {
+            let name = h.get("dpn").and_then(|x| x.as_str())?.to_string();
+            let ty = h.get("type").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
+            let uid = h.get("uid").map(|x| x.to_string()).unwrap_or_default();
+            Some((name, ty, uid))
+        })
+        .collect()
+}
+
+fn jump_to_referenced_msg(store: Entity<AppStore>, needle: &str, cx: &mut App) {
+    let (lang, target) = {
+        let s = store.read(cx);
+        let n = needle.trim().to_lowercase();
+        let found = if n.is_empty() {
+            None
+        } else {
+            s.messages
+                .iter()
+                .rev()
+                .find(|mm| mm.text.trim().to_lowercase() == n)
+                .or_else(|| {
+                    s.messages
+                        .iter()
+                        .rev()
+                        .find(|mm| mm.text.trim().to_lowercase().contains(&n))
+                })
+                .cloned()
+        };
+        (s.lang(), found)
+    };
+
+    if let Some(m) = target {
+        chat_actions::jump_to(store, m.id, m.cli_id, m.ts, cx);
+    } else {
+        store.update(cx, |s, cx| {
+            s.show_toast(
+                t(
+                    lang,
+                    "Tin nhắn được nhắc tới không còn trong hội thoại",
+                    "Referenced message is no longer in this conversation",
+                ),
+                false,
+                cx,
+            );
+        });
+    }
+}
+
+fn render_system_note(
+    store: &Entity<AppStore>,
+    msg: &api::Message,
+    chat_w: f32,
+    pal: Palette,
+    lang: Lang,
+) -> AnyElement {
+    let text = if msg.text.trim().is_empty() {
+        t(lang, "[Tin nhắn hệ thống]", "[System message]").to_string()
+    } else {
+        msg.text.clone()
+    };
+    let hls = system_highlights(&msg.raw);
+    let mut segments: Vec<(String, Option<(String, u8, String)>)> = Vec::new();
+    let mut rest = text;
+    for (name, ty, uid) in &hls {
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(pos) = rest.find(name.as_str()) {
+            if pos > 0 {
+                segments.push((rest[..pos].to_string(), None));
+            }
+            segments.push((name.clone(), Some((name.clone(), *ty, uid.clone()))));
+            rest = rest[pos + name.len()..].to_string();
+        }
+    }
+    if !rest.is_empty() {
+        segments.push((rest, None));
+    }
+
+    let low_text = msg.text.to_lowercase();
+    let is_unpin = low_text.contains("bỏ ghim") || low_text.contains("unpinned");
+    let is_pin = !is_unpin && (low_text.contains("đã ghim") || low_text.contains("pinned"));
+    let is_rem_deleted = msg.kind == "chat.webcontent"
+        && (msg.raw.contains("templateId=11397")
+            || msg.raw.contains("action.group.create.reminder")
+            || low_text.contains("xóa nhắc hẹn"));
+    let is_rem_notice = is_rem_deleted || low_text.contains("nhắc hẹn") || low_text.contains("reminder");
+    let is_task_notice =
+        low_text.contains("nhắc việc") || low_text.contains("giao việc") || low_text.contains("công việc");
+
+    // Nếu payload không có `highLightsV2` (vd tin ghim dạng `{"title": "Nam Phan đã ghim tin nhắn ..."}`),
+    // tách nhẹ tên người thao tác + đoạn trích dẫn để tô đậm khớp Zalo Web.
+    if hls.is_empty() && (is_pin || is_unpin) {
+        let raw_t = msg.text.trim();
+        for sep in [
+            " đã bỏ ghim tin nhắn ",
+            " đã ghim tin nhắn ",
+            " unpinned a message ",
+            " pinned a message ",
+        ] {
+            if let Some(p) = raw_t.find(sep) {
+                let actor = raw_t[..p].trim();
+                let snippet = raw_t[p + sep.len()..].trim();
+                if !actor.is_empty() {
+                    segments.clear();
+                    segments.push((actor.to_string(), Some((actor.to_string(), 2, String::new()))));
+                    segments.push((sep.to_string(), None));
+                    if !snippet.is_empty() {
+                        segments.push((
+                            snippet.to_string(),
+                            Some((snippet.to_string(), 1, String::new())),
+                        ));
+                    }
+                    break;
+                }
+            }
         }
     }
 
-    #[test]
-    fn avatar_theo_thanh_vien_khong_dung_avatar_nhom() {
-        let members = vec![member("Nguyễn Văn An", "https://cdn.zadn.vn/an.png")];
-        // Khớp thành viên → avatar của đúng người đó.
-        let (src, name, initial) =
-            sender_avatar_src("Nguyễn Văn An", true, "https://cdn.zadn.vn/grp.png", "Nhóm A", &members);
-        assert_eq!(src, "https://cdn.zadn.vn/an.png");
-        assert_eq!(name, "Nguyễn Văn An");
-        assert_eq!(initial, "A");
+    let ref_name = if !is_rem_deleted {
+        hls.iter()
+            .find(|h| h.1 == 1)
+            .map(|h| h.0.clone())
+            .or_else(|| {
+                if is_pin {
+                    segments
+                        .iter()
+                        .find_map(|(_, h)| h.as_ref().filter(|x| x.1 == 1).map(|x| x.0.clone()))
+                } else {
+                    None
+                }
+            })
+    } else {
+        None
+    };
 
-        // Không khớp → initials, KHÔNG rớt về avatar nhóm (bug cũ).
-        let (src, name, initial) =
-            sender_avatar_src("Trần Bình", true, "https://cdn.zadn.vn/grp.png", "Nhóm A", &members);
-        assert!(src.is_empty());
-        assert_eq!(name, "Trần Bình");
-        assert_eq!(initial, "B");
+    let seed = hash_u64(&format!("{}-{}", msg.id, msg.ts));
+    let mut pill = div()
+        .max_w(px((chat_w - 32.0).clamp(240.0, 540.0)))
+        .px(px(13.0))
+        .py(px(5.0))
+        .rounded_full()
+        .bg(if pal.is_dark {
+            hexa(0x161d2b, 0.82)
+        } else {
+            hexa(0xffffff, 0.92)
+        })
+        .border_1()
+        .border_color(if pal.is_dark {
+            hexa(0xffffff, 0.06)
+        } else {
+            hexa(0x0f172a, 0.07)
+        })
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap(px(4.0))
+        .text_size(px(12.0))
+        .text_color(pal.muted);
 
-        // Thành viên khớp tên nhưng thiếu ảnh → initials.
-        let members = vec![member("Trần Bình", "")];
-        let (src, _, initial) =
-            sender_avatar_src("Trần Bình", true, "https://cdn.zadn.vn/grp.png", "Nhóm A", &members);
-        assert!(src.is_empty());
-        assert_eq!(initial, "B");
-
-        // Nhóm + sender rỗng → "?" — vẫn không dùng avatar nhóm.
-        let (src, name, initial) =
-            sender_avatar_src("", true, "https://cdn.zadn.vn/grp.png", "Nhóm A", &members);
-        assert!(src.is_empty());
-        assert!(name.is_empty());
-        assert_eq!(initial, "?");
+    if is_unpin {
+        pill = pill.child(icon(IconKind::PinOff, 13.0, hex(0xf97316)));
+    } else if is_pin {
+        pill = pill.child(icon(IconKind::Pin, 13.0, hex(0xf97316)));
+    } else if is_rem_notice {
+        pill = pill.child(icon(IconKind::Clock, 13.0, pal.accent_fg));
+    } else if is_task_notice {
+        pill = pill.child(icon(IconKind::Check, 13.0, pal.green));
     }
 
-    #[test]
-    fn avatar_1v1_va_oa_dung_avatar_thread() {
-        // 1-1: avatar thread là người đối thoại — kể cả sender rỗng.
-        let (src, name, initial) =
-            sender_avatar_src("", false, "https://cdn.zadn.vn/oa.png", "Zalo OA", &[]);
-        assert_eq!(src, "https://cdn.zadn.vn/oa.png");
-        assert_eq!(name, "Zalo OA");
-        assert_eq!(initial, "O");
-
-        // Sender có tên (tin group 1-1 đồng bộ) → ưu tiên tên sender cho label.
-        let (src, name, _) =
-            sender_avatar_src("An", false, "https://cdn.zadn.vn/oa.png", "Zalo OA", &[]);
-        assert_eq!(src, "https://cdn.zadn.vn/oa.png");
-        assert_eq!(name, "An");
+    for (si, (seg, hl)) in segments.into_iter().enumerate() {
+        if let Some((name, ty, uid)) = hl {
+            let is_person = ty == 0 && !uid.is_empty() && uid != "0";
+            if is_person {
+                let st = store.clone();
+                let member = api::GroupMember {
+                    uid,
+                    name: name.clone(),
+                    ..Default::default()
+                };
+                pill = pill.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "sys-hl-{seed:x}-{si}"
+                        ))))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            social_actions::open_person_card(st.clone(), member.clone(), cx);
+                        })
+                        .child(name),
+                );
+            } else {
+                pill = pill.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text2)
+                        .child(name),
+                );
+            }
+        } else {
+            pill = pill.child(seg);
+        }
     }
 
-    #[test]
-    fn parse_bank_syntax_and_decor_style_detect_correctly() {
-        let b = parse_bank_syntax("ACB 123456\nNguyen Van A").expect("bank detected");
-        assert_eq!(b.bin, "970416");
-        assert_eq!(b.short_name, "ACB");
-        assert_eq!(b.account_no, "123456");
-        assert_eq!(b.holder, "Nguyen Van A");
-        assert!(b.vietqr_url().contains("970416-123456-compact.png"));
-
-        let b2 = parse_bank_syntax("STK: 0123456789 Vietcombank").expect("vcb detected");
-        assert_eq!(b2.bin, "970436");
-        assert_eq!(b2.account_no, "0123456789");
-
-        // Tin nhắn bình thường không được nhận nhầm ngân hàng.
-        assert!(parse_bank_syntax("Hẹn 12:30 ngày 05/12 nha").is_none());
-        assert!(parse_bank_syntax("https://example.com/123456").is_none());
-
-        // Nhận diện decorInfo (`typoId`).
-        let raw = r#"{"text":"Ee","propertyExt":{"ext":"{\"decorInfo\":{\"decorType\":4,\"typoId\":15433}}"}}"#;
-        assert!(decor_class_of(raw).is_some());
-        assert!(decor_class_of("tin thường").is_none());
+    if is_rem_deleted {
+        let st = store.clone();
+        pill = pill.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("sys-new-{seed:x}"))))
+                .pl(px(4.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st.update(cx, |s, cx| {
+                        s.show_info = true;
+                        s.info_tab = 2;
+                        cx.notify();
+                    });
+                    social_actions::load_info_now(st.clone(), cx);
+                })
+                .child(t(lang, "Tạo mới", "Create new")),
+        );
+    } else if let Some(rn) = ref_name {
+        let st = store.clone();
+        pill = pill.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("sys-ref-{seed:x}"))))
+                .pl(px(4.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    jump_to_referenced_msg(st.clone(), &rn, cx);
+                })
+                .child(t(lang, "Xem", "View")),
+        );
     }
 
-    #[test]
-    fn animated_sticker_alternates_keyframes_on_every_hover() {
-        let idle = sticker_strip_style(10, 130, 0);
-        assert_eq!(idle, "width:1300px;height:130px;");
-        assert!(!idle.contains("animation:"));
+    div()
+        .w_full()
+        .py(px(5.0))
+        .px(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(pill)
+        .into_any_element()
+}
 
-        let run1 = sticker_strip_style(10, 130, 1);
-        let run2 = sticker_strip_style(10, 130, 2);
-        let run3 = sticker_strip_style(10, 130, 3);
-        assert!(run1.contains("animation:stk-strip-run-a 780ms steps(10, end) 2;"));
-        assert!(run2.contains("animation:stk-strip-run-b 780ms steps(10, end) 2;"));
-        assert!(run3.contains("animation:stk-strip-run-a 780ms steps(10, end) 2;"));
-        assert_ne!(run1, run2);
+// ---------------------------------------------------------------------------
+// ZStyle / RTF Document (`m.rtf`)
+// ---------------------------------------------------------------------------
+
+fn render_rtf_document(
+    store: &Entity<AppStore>,
+    doc: &zalo_app::rtf::RtfDocument,
+    base_font_px: f32,
+    inner_text_max_w: f32,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let card_bg = doc.card_bg.as_deref().and_then(extract_card_bg_color);
+    let default_fg = doc
+        .card_fg
+        .as_deref()
+        .and_then(parse_hex_color)
+        .unwrap_or_else(|| {
+            if card_bg.is_some() {
+                hex(0xffffff)
+            } else {
+                pal.text
+            }
+        });
+
+    let mut wrap = div().flex().flex_col().gap(px(4.0));
+    if let Some(bg) = card_bg {
+        wrap = wrap.p(px(10.0)).rounded(px(11.0)).bg(bg);
     }
 
-    #[test]
-    fn voice_bubble_sanitizes_and_escapes_malicious_dom_id() {
-        let evil = "x');alert(1)//";
-        let audio_id = voice_audio_dom_id(evil, 42);
-        assert_eq!(audio_id, "va-xalert1");
-        assert!(audio_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'));
-
-        let js_play = voice_toggle_js(&audio_id, true);
-        assert!(js_play.contains("document.getElementById(\"va-xalert1\")"));
-        assert!(!js_play.contains("');"));
-        assert!(!js_play.contains("alert(1)"));
-
-        // Direct call with unsanitized input is also sanitized and JSON-quoted.
-        let js_pause = voice_toggle_js(evil, false);
-        assert!(js_pause.contains("document.getElementById(\"xalert1\")"));
-        assert!(!js_pause.contains("alert(1)"));
-
-        // Purely invalid message id falls back safely to timestamp.
-        assert_eq!(voice_audio_dom_id("'\");<>", 12345), "va-12345");
+    if doc.urgency > 0 {
+        let (lbl, badge_bg) = if doc.urgency >= 2 {
+            (t(lang, "Khẩn cấp", "Urgent"), pal.danger)
+        } else {
+            (t(lang, "Quan trọng", "Important"), pal.amber)
+        };
+        wrap = wrap.child(
+            div()
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(badge_bg)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(hex(0xffffff))
+                        .child(lbl),
+                ),
+        );
     }
+
+    let mut ord_counter = 0usize;
+    for line in &doc.lines {
+        if line.list == zalo_app::rtf::RtfListKind::Ordered {
+            ord_counter += 1;
+        } else {
+            ord_counter = 0;
+        }
+
+        let mut row = div()
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .pl(px(line.indent as f32));
+
+        match line.list {
+            zalo_app::rtf::RtfListKind::Unordered => {
+                row = row.child(
+                    div()
+                        .pr(px(6.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(default_fg)
+                        .child("•"),
+                );
+            }
+            zalo_app::rtf::RtfListKind::Ordered => {
+                row = row.child(
+                    div()
+                        .pr(px(6.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(default_fg)
+                        .child(format!("{ord_counter}.")),
+                );
+            }
+            zalo_app::rtf::RtfListKind::None => {}
+        }
+
+        if line.runs.is_empty() {
+            wrap = wrap.child(div().h(px(10.0)));
+            continue;
+        }
+
+        for run in &line.runs {
+            let fg = run
+                .color
+                .as_deref()
+                .and_then(parse_hex_color)
+                .unwrap_or(default_fg);
+            let fsz = run.font_size.map(|s| s as f32).unwrap_or(base_font_px);
+            let mut span = div().text_size(px(fsz)).text_color(fg);
+            if run.bold {
+                span = span.font_weight(FontWeight::BOLD);
+            }
+            if run.italic {
+                span = span.italic();
+            }
+            if run.underline {
+                span = span.underline();
+            }
+            if run.strike {
+                span = span.line_through();
+            }
+            if let Some(bg) = run.bg_color.as_deref().and_then(parse_hex_color) {
+                span = span.px(px(3.0)).rounded(px(4.0)).bg(bg);
+            }
+            row = row.child(span.child(render_bubble_rich_text(
+                store,
+                &run.text,
+                fsz,
+                inner_text_max_w,
+                fg,
+                pal,
+                cx,
+            )));
+        }
+
+        wrap = wrap.child(row);
+    }
+
+    wrap.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Sprite Emoji & Reaction bất đồng bộ (KHÔNG BAO GIỜ chặn UI thread)
+// ---------------------------------------------------------------------------
+
+fn render_async_emoji_sprite(
+    store: &Entity<AppStore>,
+    pos: &str,
+    size_px: f32,
+    pal: Palette,
+    cx: &mut App,
+) -> AnyElement {
+    if let Some(cell) = request_emoji_for_store(store, pos, cx) {
+        return div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .mx(px(1.0))
+            .size(px(size_px))
+            .flex_shrink_0()
+            .child(
+                img(ImageSource::Render(cell))
+                    .size(px(size_px))
+                    .object_fit(ObjectFit::Contain),
+            )
+            .into_any_element();
+    }
+    // Chỉ dùng sprite emoji Zalo (không nháy sang font emoji hệ thống trong ~10ms chờ giải mã).
+    div()
+        .mx(px(1.0))
+        .size(px(size_px))
+        .rounded_full()
+        .bg(hexa(0x94a3b8, if pal.is_dark { 0.10 } else { 0.12 }))
+        .flex_shrink_0()
+        .into_any_element()
+}
+
+/// Escape HTML an toàn để truyền văn bản thuần vào `TextView::html(...).selectable(true)`
+/// (cho phép rê chuột bôi đen & `Ctrl+C` copy trực tiếp từng đoạn trong bong bóng chat).
+fn escape_html_plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Tách URL dài không khoảng trắng (vd. GitLab MR / Google Docs) thành các đoạn nhỏ theo `/`, `-`, `?`, `&`
+/// hoặc tối đa 28 ký tự để `flex_wrap` xuống dòng gọn bên trong bong bóng, không tràn ngang.
+fn split_url_wrap_chunks(url: &str) -> Vec<&str> {
+    if url.len() <= 28 {
+        return vec![url];
+    }
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut chars_in_seg = 0usize;
+    for (idx, ch) in url.char_indices() {
+        chars_in_seg += 1;
+        let is_break = matches!(ch, '/' | '?' | '&' | '=' | '#' | '-') && chars_in_seg >= 6;
+        if is_break || chars_in_seg >= 28 {
+            let end = idx + ch.len_utf8();
+            out.push(&url[start..end]);
+            start = end;
+            chars_in_seg = 0;
+        }
+    }
+    if start < url.len() {
+        out.push(&url[start..]);
+    }
+    out
+}
+
+/// Ước lượng độ rộng tự nhiên cho 1 dòng text để `TextView::html` (mặc định giãn `w_full`)
+/// co gọn vừa khít nội dung như bong bóng nhắn tin ngắn (vd "Cuộc gọi nhóm đã kết thúc")
+/// thay vì bị kéo dài dư thừa sang phải, trong khi vẫn tự bó sát vào `max_inner_w` trên cửa sổ hẹp.
+fn estimate_plain_line_px(line: &str, font_px: f32, max_inner_w: f32) -> f32 {
+    let mut units = 0.0f32;
+    for ch in line.chars() {
+        units += match ch {
+            ' ' | 'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '\'' => 0.36,
+            'm' | 'w' | 'M' | 'W' => 0.90,
+            c if c.is_uppercase() => 0.74,
+            c if !c.is_ascii() && (c as u32) > 0x2000 => 1.05,
+            _ => 0.59,
+        };
+    }
+    let cap = max_inner_w.clamp(120.0, 514.0);
+    (units * font_px + 20.0).clamp(44.0, cap)
+}
+
+/// Dựng 1 dòng văn bản thường hỗ trợ bôi đen chọn chữ bằng chuột + `Ctrl+C`.
+fn render_selectable_plain_line(
+    id: ElementId,
+    line: &str,
+    font_px: f32,
+    max_inner_w: f32,
+    line_h: gpui::Pixels,
+    color: Hsla,
+) -> AnyElement {
+    let escaped = escape_html_plain(line);
+    let fit_w = estimate_plain_line_px(line, font_px, max_inner_w);
+    div()
+        .w(px(fit_w))
+        .max_w_full()
+        .min_w(px(0.0))
+        .child(
+            TextView::html(id, escaped)
+                .selectable(true)
+                .text_size(px(font_px))
+                .line_height(line_h)
+                .text_color(color),
+        )
+        .into_any_element()
+}
+
+/// Đẩy các token emoji + chữ + URL của 1 đoạn inline vào hàng `flex_wrap`.
+#[allow(clippy::too_many_arguments)]
+fn push_inline_parts_into_row(
+    mut row: gpui::Div,
+    store: &Entity<AppStore>,
+    text_seg: &str,
+    font_px: f32,
+    line_h: gpui::Pixels,
+    emoji_px: f32,
+    color: Hsla,
+    pal: Palette,
+    seed: u64,
+    line_idx: usize,
+    tok_idx: &mut usize,
+    cx: &mut App,
+) -> gpui::Div {
+    let emoji_parts = api::tokenize_emoji(text_seg);
+    for part in emoji_parts {
+        match part {
+            api::EmojiPart::Emoji { pos } => {
+                row = row.child(render_async_emoji_sprite(store, &pos, emoji_px, pal, cx));
+                *tok_idx += 1;
+            }
+            api::EmojiPart::Text(seg) => {
+                for piece in split_urls(&seg) {
+                    match piece {
+                        TextLinkPart::Plain(plain) => {
+                            if !plain.is_empty() {
+                                // Gộp nhiều khoảng trắng ASCII liên tiếp thành 1 dấu cách giống trình duyệt
+                                // (`white-space: normal` trên chat.zalo.me) để tránh dãn cách chữ kỳ lạ quanh `@mention`.
+                                let mut collapsed = String::with_capacity(plain.len());
+                                let mut prev_sp = false;
+                                for ch in plain.chars() {
+                                    if ch == ' ' {
+                                        if !prev_sp {
+                                            collapsed.push(' ');
+                                            prev_sp = true;
+                                        }
+                                    } else {
+                                        collapsed.push(ch);
+                                        prev_sp = false;
+                                    }
+                                }
+                                for chunk in collapsed.split_inclusive(' ') {
+                                    row = row.child(
+                                        div()
+                                            .max_w_full()
+                                            .min_w(px(0.0))
+                                            .text_color(color)
+                                            .text_size(px(font_px))
+                                            .line_height(line_h)
+                                            .child(chunk.to_string()),
+                                    );
+                                }
+                            }
+                        }
+                        TextLinkPart::Url(url) => {
+                            let link_fg = pal.accent_fg;
+                            let link_hover_bg = pal.accent_soft;
+                            for (ci, uchunk) in split_url_wrap_chunks(url).into_iter().enumerate() {
+                                let url_owned = url.to_string();
+                                let link_id = ElementId::Name(SharedString::from(format!(
+                                    "bub-link-{seed:x}-{line_idx}-{}-{ci}",
+                                    *tok_idx
+                                )));
+                                row = row.child(
+                                    div()
+                                        .id(link_id)
+                                        .max_w_full()
+                                        .min_w(px(0.0))
+                                        .rounded(px(3.0))
+                                        .text_color(link_fg)
+                                        .text_size(px(font_px))
+                                        .line_height(line_h)
+                                        .underline()
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(link_hover_bg))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            crate::app::open_external(&url_owned);
+                                        })
+                                        .child(uchunk.to_string()),
+                                );
+                            }
+                        }
+                    }
+                    *tok_idx += 1;
+                }
+            }
+        }
+    }
+    row
+}
+
+/// Dựng văn bản tin nhắn với sprite emoji Zalo bất đồng bộ (`request_emoji_for_store`)
+/// + tự phóng to 38px cho tin chỉ gồm 1..=3 emoji + liên kết URL tự xuống dòng + bôi đen chọn copy.
+fn render_bubble_rich_text(
+    store: &Entity<AppStore>,
+    text: &str,
+    font_px: f32,
+    max_inner_w: f32,
+    color: Hsla,
+    pal: Palette,
+    cx: &mut App,
+) -> AnyElement {
+    // Tin chỉ gồm 1..=3 emoji/emoticon → phóng to sắc nét 38px đúng chuẩn Zalo PC.
+    if api::emoji_only_count(text).is_some() {
+        let mut row = div().flex().items_center().gap(px(4.0)).py(px(2.0));
+        for part in api::tokenize_emoji(text.trim()) {
+            if let api::EmojiPart::Emoji { pos } = part {
+                row = row.child(render_async_emoji_sprite(store, &pos, 38.0, pal, cx));
+            }
+        }
+        return row.into_any_element();
+    }
+
+    let seed = hash_u64(text);
+    let emoji_px = (font_px * 1.24).round().clamp(16.0, 24.0);
+    let line_h = px((font_px * 1.35).round());
+
+    let mut col = div()
+        .max_w(px(max_inner_w))
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(0.0))
+        .text_size(px(font_px))
+        .line_height(line_h)
+        .text_color(color);
+
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if line.is_empty() {
+            col = col.child(div().h(px((font_px * 0.48).round())));
+            continue;
+        }
+
+        let emoji_parts = api::tokenize_emoji(line);
+        let has_emoji = emoji_parts
+            .iter()
+            .any(|p| matches!(p, api::EmojiPart::Emoji { .. }));
+        let has_url = line.contains("http://") || line.contains("https://");
+
+        if !has_emoji && !has_url {
+            let line_id = ElementId::Name(SharedString::from(format!("bub-sel-{seed:x}-{line_idx}")));
+            col = col.child(render_selectable_plain_line(
+                line_id, line, font_px, max_inner_w, line_h, color,
+            ));
+            continue;
+        }
+
+        let row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .max_w_full()
+            .min_w(px(0.0))
+            .text_size(px(font_px))
+            .line_height(line_h);
+        let mut tok_idx = 0usize;
+        let row = push_inline_parts_into_row(
+            row, store, line, font_px, line_h, emoji_px, color, pal, seed, line_idx, &mut tok_idx, cx,
+        );
+        col = col.child(row);
+    }
+
+    col.into_any_element()
+}
+
+// ---------------------------------------------------------------------------
+// Văn bản kèm @mention bấm mở profile + Emoji sprite bất đồng bộ + Link wrap (#0005)
+// ---------------------------------------------------------------------------
+
+static HOVERED_MENTION_KEY: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+    std::sync::OnceLock::new();
+
+fn hovered_mention_key() -> &'static std::sync::Mutex<Option<String>> {
+    HOVERED_MENTION_KEY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_mention_rich_text(
+    store: &Entity<AppStore>,
+    text: &str,
+    mentions: &[api::MentionSpan],
+    members: &[api::GroupMember],
+    font_px: f32,
+    max_inner_w: f32,
+    color: Hsla,
+    pal: Palette,
+    msg_idx: usize,
+    cx: &mut App,
+) -> AnyElement {
+    let segs = split_mentions(text, mentions, members);
+    let has_mention = segs
+        .iter()
+        .any(|s| matches!(s, MentionSegment::Mention { .. }));
+
+    if !has_mention {
+        return render_bubble_rich_text(store, text, font_px, max_inner_w, color, pal, cx);
+    }
+
+    let seed = hash_u64(text) ^ (msg_idx as u64 * 131);
+    let emoji_px = (font_px * 1.24).round().clamp(16.0, 24.0);
+    let line_h = px((font_px * 1.35).round());
+
+    let mut col = div()
+        .max_w(px(max_inner_w))
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(0.0))
+        .text_size(px(font_px))
+        .line_height(line_h)
+        .text_color(color);
+
+    let new_row = || {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .w_full()
+            .max_w_full()
+            .min_w(px(0.0))
+            .text_size(px(font_px))
+            .line_height(line_h)
+    };
+
+    let mut cur_row = new_row();
+    let mut cur_has_content = false;
+    // Phân biệt dòng đã đẩy trực tiếp (`render_selectable_plain_line`) với dòng trống thật (`\n\n`)
+    // để không bao giờ chèn khe trống giả giữa 2 dòng Enter liên tiếp.
+    let mut prev_line_emitted = false;
+    let mut line_idx = 0usize;
+    let mut tok_idx = 0usize;
+
+    for (si, seg) in segs.into_iter().enumerate() {
+        match seg {
+            MentionSegment::Text(t) => {
+                let parts: Vec<&str> = t.split('\n').collect();
+                for (pi, piece) in parts.iter().enumerate() {
+                    if pi > 0 {
+                        if cur_has_content {
+                            col = col.child(cur_row);
+                        } else if !prev_line_emitted {
+                            col = col.child(div().h(px((font_px * 0.48).round())));
+                        }
+                        cur_row = new_row();
+                        cur_has_content = false;
+                        prev_line_emitted = false;
+                        line_idx += 1;
+                    }
+                    if !piece.is_empty() {
+                        // Nếu đoạn nằm trên dòng riêng không có @mention/URL/emoji → dùng TextView selectable!
+                        let has_emo = api::tokenize_emoji(piece)
+                            .iter()
+                            .any(|p| matches!(p, api::EmojiPart::Emoji { .. }));
+                        let has_url = piece.contains("http://") || piece.contains("https://");
+                        if pi > 0 && pi + 1 < parts.len() && !has_emo && !has_url {
+                            let lid = ElementId::Name(SharedString::from(format!(
+                                "mtn-sel-{seed:x}-{si}-{pi}"
+                            )));
+                            col = col.child(render_selectable_plain_line(
+                                lid, piece, font_px, max_inner_w, line_h, color,
+                            ));
+                            cur_has_content = false;
+                            prev_line_emitted = true;
+                        } else {
+                            cur_row = push_inline_parts_into_row(
+                                cur_row,
+                                store,
+                                piece,
+                                font_px,
+                                line_h,
+                                emoji_px,
+                                color,
+                                pal,
+                                seed ^ (si as u64 * 17),
+                                line_idx,
+                                &mut tok_idx,
+                                cx,
+                            );
+                            cur_has_content = true;
+                            prev_line_emitted = false;
+                        }
+                    }
+                }
+            }
+            MentionSegment::Mention {
+                text: label,
+                uid,
+                is_all,
+            } => {
+                let mem_match = members
+                    .iter()
+                    .find(|m| (!uid.is_empty() && m.uid == uid) || m.name == label.trim_start_matches('@'))
+                    .cloned();
+                let clickable_mention = !is_all && !uid.is_empty() && uid != "-1";
+                let mention_key = format!("{msg_idx}-{si}");
+                let is_mention_hovered = clickable_mention
+                    && hovered_mention_key()
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.clone())
+                        .is_some_and(|k| k == mention_key);
+                let chip_fg = if is_all {
+                    pal.amber
+                } else if is_mention_hovered {
+                    if pal.is_dark {
+                        hex(0xbae0ff)
+                    } else {
+                        hex(0x1d8aff)
+                    }
+                } else {
+                    pal.accent_fg
+                };
+                // Tách theo từng từ để tên @mention dài tự xuống dòng gọn trong bong bóng hẹp;
+                // dùng chung `HOVERED_MENTION_KEY` để khi hover bất kỳ từ nào thì toàn bộ tên sáng đồng bộ (không underline).
+                for (wi, word) in label.split_inclusive(' ').enumerate() {
+                    let st = store.clone();
+                    let st_hov = store.clone();
+                    let mkey_hov = mention_key.clone();
+                    let label_click = label.clone();
+                    let uid_click = uid.clone();
+                    let mem_click = mem_match.clone();
+                    cur_row = cur_row.child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "mtn-{msg_idx}-{si}-{wi}"
+                            ))))
+                            .max_w_full()
+                            .min_w(px(0.0))
+                            .text_size(px(font_px))
+                            .line_height(line_h)
+                            .font_weight(if is_all {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(chip_fg)
+                            .when(clickable_mention, |el| {
+                                el.cursor_pointer()
+                                    .on_hover(move |hovered, _window, cx| {
+                                        let changed = if let Ok(mut g) = hovered_mention_key().lock() {
+                                            if *hovered {
+                                                if g.as_deref() != Some(mkey_hov.as_str()) {
+                                                    *g = Some(mkey_hov.clone());
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else if g.as_deref() == Some(mkey_hov.as_str()) {
+                                                *g = None;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        };
+                                        if changed {
+                                            st_hov.update(cx, |_s, cx| cx.notify());
+                                        }
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let member = mem_click.clone().unwrap_or_else(|| api::GroupMember {
+                                            uid: uid_click.clone(),
+                                            name: label_click.trim_start_matches('@').to_string(),
+                                            ..Default::default()
+                                        });
+                                        social_actions::open_person_card(st.clone(), member, cx);
+                                    })
+                            })
+                            .child(word.to_string()),
+                    );
+                }
+                cur_has_content = true;
+                prev_line_emitted = false;
+            }
+        }
+    }
+
+    if cur_has_content {
+        col = col.child(cur_row);
+    }
+
+    col.into_any_element()
 }

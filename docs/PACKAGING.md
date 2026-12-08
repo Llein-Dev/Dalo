@@ -1,56 +1,48 @@
-# Cross-Platform Build & Packaging Guide (Zalux Rush)
+# Cross-Platform Build & Packaging Guide (Zalux Rush — GPUI)
 
-Zalux Rush (`zalux-r`) uses clean `#[cfg(target_os = ...)]` platform splits across `Cargo.toml`, `crates/zalo-app`, and `crates/zalo-media` so the same repository builds natively on **Linux**, **Windows**, and **macOS**.
+Zalux Rush (`zalux-r`) uses **GPUI** (`gpui-pre` + `gpui-component`) with pure Rust native rendering across **Linux** (Wayland/X11 + Vulkan), **Windows** (DirectX), and **macOS** (Metal), sharing `crates/zalo-core`, `crates/zalo-app`, and `crates/zalo-media` with zero WebView or GTK dependencies.
 
 ## Platform Architecture Summary
 
 | Subsystem | Linux | Windows | macOS |
 | :--- | :--- | :--- | :--- |
-| WebView / UI | WebKitGTK 4.1 + GTK3 | WebView2 (Win32) | WKWebView (AppKit) |
+| UI Engine | GPUI (Wayland / X11 + Vulkan Blade) | GPUI (Win32 + DirectX) | GPUI (AppKit + Metal) |
+| System Tray | `ksni` (pure DBus StatusNotifierItem) | Native tray | Native tray |
+| Dock Badge | `com.canonical.Unity.LauncherEntry` (`zbus`) | Taskbar badge | Dock badge |
 | Keyring | `sync-secret-service` (D-Bus) | `windows-native` (Credential Manager) | `apple-native` (Keychain) |
 | Data Dir | `$XDG_DATA_HOME/me.zalo.lite.unofficial` | `%APPDATA%\me.zalo.lite.unofficial` | `~/Library/Application Support/me.zalo.lite.unofficial` |
-| Image Thumbs / JPEG | `gdk-pixbuf` (zero-copy) | `image` (pure Rust) | `image` (pure Rust) |
-| Incoming Call Popup | Secondary window + `gtk-layer-shell` Overlay (Wayland) / X11 Dialog + Critical DBus notification | Always-on-top secondary window + Toast | Always-on-top secondary window + NSUserNotification |
+| Images / Stickers | `image` (PNG/JPEG/WebP/GIF) → `gpui::RenderImage` | `image` → `gpui::RenderImage` | `image` → `gpui::RenderImage` |
+| Incoming & Active Call Windows | Secondary GPUI native windows (120Hz `RenderImage` GPU video) | Secondary GPUI native windows | Secondary GPUI native windows |
 | Video Decode | `libavcodec.so` FFI (0-frame) → `ffmpeg` fallback | `ffmpeg.exe` pipe fallback | `libavcodec.dylib` FFI → `ffmpeg` fallback |
 | Sound Playback | `gst-play-1.0` / `pw-play` / `paplay` / `aplay` | `ffplay` | `afplay` |
-| Open URL / File | `xdg-open` | `cmd /C start` | `open` |
+| Open URL / File | `open` (`xdg-open`) | `open` (`cmd /C start`) | `open` |
 
 ## Linux (`.rpm`, `.deb`, `.AppImage`)
 
 ### Fedora / RHEL (`.rpm`)
 ```bash
-sudo dnf install -y gtk3-devel webkit2gtk4.1-devel alsa-lib-devel opus-devel \
-  libayatana-appindicator-gtk3-devel gtk-layer-shell rpm-build
+sudo dnf install -y vulkan-loader-devel wayland-devel libxkbcommon-devel \
+  libxkbcommon-x11-devel libxcb-devel fontconfig-devel alsa-lib-devel opus-devel rpm-build
 ./scripts/package-linux.sh rpm
 ```
-Or via Cargo plugin: `cargo install cargo-generate-rpm && cargo build --release && cargo generate-rpm`
+Note: `build.rs` automatically resolves `/usr/lib64/libxkbcommon-x11.so.0` into `OUT_DIR` if `libxkbcommon-x11-devel` is not installed.
 
 ### Debian / Ubuntu (`.deb`)
 ```bash
-sudo apt install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev \
-  libasound2-dev libopus-dev pkg-config dpkg-dev
+sudo apt install -y libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+  libxcb1-dev libfontconfig1-dev libasound2-dev libopus-dev pkg-config dpkg-dev
 ./scripts/package-linux.sh deb
 ```
-Or via Cargo plugin: `cargo install cargo-deb && cargo deb`
 
 ### Universal Linux (`.AppImage`)
 ```bash
 ./scripts/package-linux.sh appimage
 ```
-Requires `appimagetool` in `PATH` (otherwise `dist/Zalux.AppDir` is staged ready to bundle).
 
 ## Windows (`x86_64-pc-windows-msvc`)
-1. Install Visual Studio Build Tools (C++ workload), WebView2 Runtime (preinstalled on Windows 11), and CMake (for `opus-sys`).
-2. Build:
-```powershell
-cargo build --release --bin zalux-r
-```
-Output: `target\release\zalux-r.exe`.
+1. Install Visual Studio Build Tools (C++ workload) and CMake (for `opus-sys`).
+2. Build: `cargo build --release --bin zalux-r`.
 
 ## macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`)
 1. Install Xcode Command Line Tools and `brew install opus pkg-config`.
-2. Build:
-```bash
-cargo build --release --bin zalux-r
-```
-See `.github/workflows/release.yml` for the automated `.app` + `.dmg` assembly pipeline.
+2. Build: `cargo build --release --bin zalux-r`.

@@ -2541,6 +2541,18 @@ impl AppCore {
         self.db.list_hidden_or_trashed_messages(limit)
     }
 
+    pub fn recalled_messages_page(
+        &self,
+        before_ts: Option<i64>,
+        limit: usize,
+    ) -> (Vec<Value>, usize) {
+        self.db.list_recalled_messages_page(before_ts, limit)
+    }
+
+    pub fn thread_interaction_stats(&self) -> Vec<crate::db::ThreadInteractionStat> {
+        self.db.thread_interaction_stats()
+    }
+
     pub fn recent_activity_events(&self, my_name: &str, limit: usize) -> Vec<Value> {
         self.db.recent_activity_events(my_name, limit)
     }
@@ -3352,28 +3364,139 @@ impl AppCore {
         Ok(v.get("data").cloned().unwrap_or(v))
     }
 
-    /// Phân tích preview liên kết (`GET {file}/api/message/parselink`, 11285).
+    /// Phân tích preview liên kết (`GET {file}/api/message/parselink`, 11285),
+    /// có fallback lấy OpenGraph `<title>`/`og:title`/`og:description`/`og:image`
+    /// hoặc giải mã tên tệp cho link file trực tiếp nếu máy chủ Zalo không trả về tiêu đề.
     pub async fn parse_link(&self, url: &str) -> Result<Value, String> {
-        if url.trim().is_empty() {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
             return Err("thiếu link".to_string());
         }
-        let parts = self.session_parts()?;
-        let mut ctx: Context = parts.ctx;
-        ctx.api_type = PC_API_TYPE;
-        ctx.api_version = PC_API_VERSION;
-        let host = zalo_core::api::resolve_host(&self.service_map_value(), &["file"])
-            .unwrap_or_else(|| "https://tt-files-wpa.chat.zalo.me".to_string());
-        let v = zalo_core::api::pc_get_with_cookies(
-            &ctx,
-            &parts.secret,
-            &host,
-            "/api/message/parselink",
-            &json!({ "link": url.trim(), "version": 1, "imei": parts.imei }),
-            Some(&parts.cookies),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        Ok(v.get("data").cloned().unwrap_or(v))
+        let mut parsed_data: Option<Value> = None;
+        if let Ok(parts) = self.session_parts() {
+            let mut ctx: Context = parts.ctx;
+            ctx.api_type = PC_API_TYPE;
+            ctx.api_version = PC_API_VERSION;
+            let host = zalo_core::api::resolve_host(&self.service_map_value(), &["file"])
+                .unwrap_or_else(|| "https://tt-files-wpa.chat.zalo.me".to_string());
+            if let Ok(v) = zalo_core::api::pc_get_with_cookies(
+                &ctx,
+                &parts.secret,
+                &host,
+                "/api/message/parselink",
+                &json!({ "link": clean_url, "version": 1, "imei": parts.imei }),
+                Some(&parts.cookies),
+            )
+            .await
+            {
+                let d = v.get("data").cloned().unwrap_or(v);
+                let has_title = d
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_desc = d
+                    .get("description")
+                    .or_else(|| d.get("desc"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_title || has_desc {
+                    return Ok(d);
+                }
+                parsed_data = Some(d);
+            }
+        }
+        if let Some(og) = self.fetch_link_og_fallback(clean_url).await {
+            return Ok(og);
+        }
+        parsed_data.ok_or_else(|| "không lấy được thông tin liên kết".to_string())
+    }
+
+    async fn fetch_link_og_fallback(&self, url: &str) -> Option<Value> {
+        let parsed = url::Url::parse(url).ok()?;
+        if !matches!(parsed.scheme(), "https" | "http") {
+            return None;
+        }
+        let host = parsed.host_str()?.to_string();
+        if host.eq_ignore_ascii_case("localhost")
+            || host.starts_with("127.")
+            || host.starts_with("10.")
+            || host.starts_with("192.168.")
+            || host == "::1"
+        {
+            return None;
+        }
+        // Link tải tệp trực tiếp (PDF/Office/Zip/Media...): giải mã tên tệp đẹp ngay lập tức.
+        if let Some(seg) = parsed.path_segments().and_then(|s| s.last()) {
+            let low = seg.to_ascii_lowercase();
+            let file_exts = [
+                ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".zip", ".rar", ".7z",
+                ".csv", ".txt", ".apk", ".dmg", ".exe", ".deb", ".AppImage",
+            ];
+            if file_exts.iter().any(|ext| low.ends_with(&ext.to_ascii_lowercase())) {
+                let decoded = urlencoding_decode_lossy(seg);
+                if !decoded.is_empty() {
+                    let ext_label = decoded
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    return Some(json!({
+                        "title": decoded,
+                        "description": format!("Tệp đính kèm ({ext_label})"),
+                        "host": host,
+                        "url": url,
+                    }));
+                }
+            }
+        }
+        let client = self.http_client().ok()?;
+        let resp = client
+            .get(url)
+            .timeout(std::time::Duration::from_secs(4))
+            .header(
+                reqwest::header::USER_AGENT,
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            )
+            .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1")
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !ctype.contains("text/html") && !ctype.contains("xhtml") {
+            return None;
+        }
+        let bytes = resp.bytes().await.ok()?;
+        let cap = bytes.len().min(65_536);
+        let html = String::from_utf8_lossy(&bytes[..cap]);
+        let og_title = extract_html_meta(&html, "og:title")
+            .or_else(|| extract_html_meta(&html, "twitter:title"))
+            .or_else(|| extract_html_title_tag(&html))
+            .unwrap_or_default();
+        let og_desc = extract_html_meta(&html, "og:description")
+            .or_else(|| extract_html_meta(&html, "twitter:description"))
+            .or_else(|| extract_html_meta(&html, "description"))
+            .unwrap_or_default();
+        let og_img = extract_html_meta(&html, "og:image")
+            .or_else(|| extract_html_meta(&html, "twitter:image"))
+            .unwrap_or_default();
+        if og_title.is_empty() && og_desc.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "title": og_title,
+            "description": og_desc,
+            "image": og_img,
+            "host": host,
+            "url": url,
+        }))
     }
 
     /// Đăng xuất phía máy chủ Zalo (`POST https://wpa.chat.zalo.me/api/v2/login/logOut`, 12743).
@@ -3643,7 +3766,47 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
             .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
-        let raw = match zalo_core::api::pc_get_with_cookies(
+        let mut used_getmg = false;
+        let fetch_getmg = || async {
+            let mut grid = serde_json::Map::new();
+            grid.insert(group_id.clone(), json!(0));
+            let payload = json!({
+                "gridVerMap": Value::Object(grid).to_string(),
+                "imei": parts.imei,
+            });
+            zalo_core::api::pc_post(
+                &ctx,
+                &parts.secret,
+                &host,
+                "/api/group/getmg-v2",
+                &payload,
+                Some(&parts.cookies),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        };
+        let has_valid_gi = |v: &Value| -> bool {
+            let ec = v.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+            if ec != 0 {
+                return false;
+            }
+            v.pointer("/data/gridInfoMap")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty())
+                || v.pointer("/data/groupInfoMap")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| !m.is_empty())
+                || v.get("data")
+                    .and_then(Value::as_object)
+                    .is_some_and(|o| {
+                        o.get("name").is_some()
+                            || o.get("gname").is_some()
+                            || o.get("currentMems").is_some()
+                            || o.get("memVerList").is_some()
+                            || o.get("totalMember").is_some()
+                    })
+        };
+        let mut raw = match zalo_core::api::pc_get_with_cookies(
             &ctx,
             &parts.secret,
             &host,
@@ -3660,27 +3823,228 @@ impl AppCore {
         )
         .await
         {
-            Ok(v) if v.pointer("/data/gridInfoMap").is_some() || v.get("data").is_some() => v,
+            Ok(v) if has_valid_gi(&v) => v,
             _ => {
-                let mut grid = serde_json::Map::new();
-                grid.insert(group_id.clone(), json!(0));
-                let payload = json!({
-                    "gridVerMap": Value::Object(grid).to_string(),
-                    "imei": parts.imei,
-                });
-                zalo_core::api::pc_post(
-                    &ctx,
-                    &parts.secret,
-                    &host,
-                    "/api/group/getmg-v2",
-                    &payload,
-                    Some(&parts.cookies),
-                )
-                .await
-                .map_err(|e| e.to_string())?
+                used_getmg = true;
+                fetch_getmg().await?
             }
         };
-        let out = normalize_group_info(&raw, &group_id);
+        let mut out = normalize_group_info(&raw, &group_id);
+        let mems_empty = out
+            .get("members")
+            .and_then(Value::as_array)
+            .map(|a| a.is_empty())
+            .unwrap_or(true);
+        let mut mg_raw_extra: Option<Value> = None;
+        if mems_empty && !used_getmg {
+            if let Ok(mg_raw) = fetch_getmg().await {
+                if has_valid_gi(&mg_raw) {
+                    let mg_out = normalize_group_info(&mg_raw, &group_id);
+                    let mg_has_mems = mg_out
+                        .get("members")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| !a.is_empty());
+                    if mg_has_mems || out.get("name").and_then(Value::as_str).unwrap_or("").is_empty() {
+                        raw = mg_raw;
+                        out = mg_out;
+                    } else {
+                        // Giữ thêm payload `getmg-v2` để trích `memVerList`/`memberIds`/`adminIds`
+                        // cho các nhóm cộng đồng bật `lockViewMember = 1` (như THÔNG TIN BQT-BQL).
+                        mg_raw_extra = Some(mg_raw);
+                    }
+                }
+            }
+        }
+
+        // Bổ sung hồ sơ thật cho các thành viên thiếu avatar/tên hoặc từ `memVerList`/`memberIds`/`adminIds`/`creatorId`
+        // (khi `getgi/v2` / `getmg-v2` chỉ trả ID hoặc nhóm cộng đồng bật `lockViewMember = 1`).
+        let mut missing_uids: Vec<String> = Vec::new();
+        let mut known_uids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some(mems) = out.get("members").and_then(Value::as_array) {
+            for m in mems {
+                let uid = m.get("uid").and_then(Value::as_str).unwrap_or("").trim();
+                if uid.is_empty() {
+                    continue;
+                }
+                known_uids.insert(uid.to_string());
+                let mname = m.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                let mav = m.get("avatar").and_then(Value::as_str).unwrap_or("").trim();
+                if mav.is_empty() || mname.is_empty() || mname == uid {
+                    missing_uids.push(uid.to_string());
+                }
+            }
+        }
+        // Trích thêm UID từ `memVerList`, `memberIds`, `adminIds`, `creatorId` của cả `getgi/v2` lẫn `getmg-v2`.
+        if known_uids.len() < 40 {
+            let mut push_uid = |raw_u: &str| {
+                let uid = raw_u.split('_').next().unwrap_or("").trim();
+                if !uid.is_empty()
+                    && uid != "0"
+                    && !known_uids.contains(uid)
+                    && !missing_uids.iter().any(|x| x == uid)
+                {
+                    missing_uids.push(uid.to_string());
+                }
+            };
+            // Luôn ưu tiên trưởng nhóm + phó nhóm từ `out` trước (kể cả khi `lockViewMember = 1`).
+            if let Some(cid) = out.get("creator_id").and_then(Value::as_str) {
+                push_uid(cid);
+            }
+            if let Some(aids) = out.get("admin_ids").and_then(Value::as_array) {
+                for v in aids {
+                    push_uid(&id_text(Some(v)));
+                }
+            }
+            for src in std::iter::once(&raw).chain(mg_raw_extra.iter()) {
+                let info_obj = src
+                    .pointer("/data/gridInfoMap")
+                    .or_else(|| src.pointer("/data/groupInfoMap"))
+                    .or_else(|| src.pointer("/gridInfoMap"))
+                    .or_else(|| src.pointer("/groupInfoMap"))
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(&group_id).or_else(|| m.values().next()))
+                    .or_else(|| src.get("data"));
+                if let Some(o) = info_obj {
+                    if let Some(cid) = o.get("creatorId").or_else(|| o.get("creator")) {
+                        push_uid(&id_text(Some(cid)));
+                    }
+                    for arr_key in ["adminIds", "memberIds", "memVerList", "topMember"] {
+                        if let Some(arr) = o.get(arr_key).and_then(Value::as_array) {
+                            for item in arr.iter().take(100) {
+                                push_uid(&id_text(Some(item)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !missing_uids.is_empty() {
+            missing_uids.truncate(100);
+            let hydrated = self.user_profiles_bulk(&missing_uids).await;
+            if !hydrated.is_empty() {
+                let creator_id = out
+                    .get("creator_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let admin_ids: Vec<String> = out
+                    .get("admin_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(mems) = out.get_mut("members").and_then(Value::as_array_mut) {
+                    let mut present: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for m in mems.iter_mut() {
+                        let uid = m
+                            .get("uid")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        present.insert(uid.clone());
+                        if let Some(prof) = hydrated.get(&uid) {
+                            let pname = prof
+                                .get("dName")
+                                .or_else(|| prof.get("displayName"))
+                                .or_else(|| prof.get("zaloName"))
+                                .or_else(|| prof.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let pav = clean_media_url(
+                                prof.get("avatar")
+                                    .or_else(|| prof.get("avt"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                            );
+                            let pgid = prof
+                                .get("globalId")
+                                .or_else(|| prof.get("global_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if let Some(obj) = m.as_object_mut() {
+                                let cur_n = obj.get("name").and_then(Value::as_str).unwrap_or("");
+                                if !pname.is_empty() && (cur_n.is_empty() || cur_n == uid) {
+                                    obj.insert("name".to_string(), json!(pname));
+                                }
+                                let cur_av =
+                                    obj.get("avatar").and_then(Value::as_str).unwrap_or("");
+                                if !pav.is_empty() && cur_av.is_empty() {
+                                    obj.insert("avatar".to_string(), json!(pav));
+                                }
+                                let cur_g =
+                                    obj.get("global").and_then(Value::as_str).unwrap_or("");
+                                if !pgid.is_empty() && cur_g.is_empty() {
+                                    obj.insert("global".to_string(), json!(pgid));
+                                }
+                            }
+                        }
+                    }
+                    for uid in &missing_uids {
+                        if present.contains(uid) {
+                            continue;
+                        }
+                        if let Some(prof) = hydrated.get(uid) {
+                            let pname = prof
+                                .get("dName")
+                                .or_else(|| prof.get("displayName"))
+                                .or_else(|| prof.get("zaloName"))
+                                .or_else(|| prof.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(uid.as_str());
+                            let pav = clean_media_url(
+                                prof.get("avatar")
+                                    .or_else(|| prof.get("avt"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                            );
+                            let pgid = prof
+                                .get("globalId")
+                                .or_else(|| prof.get("global_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let admin =
+                                admin_ids.iter().any(|a| a == uid) || creator_id == *uid;
+                            mems.push(json!({
+                                "uid": uid,
+                                "name": pname,
+                                "avatar": pav,
+                                "global": pgid,
+                                "admin": admin,
+                            }));
+                            present.insert(uid.clone());
+                        }
+                    }
+                }
+                // Cập nhật lại `member_avatars` (tối đa 4 avatar khác rỗng) sau khi đã hydrate.
+                let mut refreshed_avs: Vec<String> = Vec::new();
+                if let Some(mems) = out.get("members").and_then(Value::as_array) {
+                    for m in mems {
+                        let av = clean_media_url(
+                            m.get("avatar").and_then(Value::as_str).unwrap_or(""),
+                        );
+                        if !av.is_empty() && !refreshed_avs.iter().any(|x| x == &av) {
+                            refreshed_avs.push(av);
+                            if refreshed_avs.len() >= 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !refreshed_avs.is_empty() {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("member_avatars".to_string(), json!(refreshed_avs));
+                    }
+                }
+            }
+        }
         let gname = out.get("name").and_then(Value::as_str).unwrap_or("");
         let gavatar = out.get("avatar").and_then(Value::as_str).unwrap_or("");
         let gtotal = out.get("total").and_then(Value::as_i64).unwrap_or(0);
@@ -5700,7 +6064,10 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
                 .get("dName")
                 .or_else(|| m.get("displayName"))
                 .or_else(|| m.get("zaloName"))
+                .or_else(|| m.get("name"))
                 .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .unwrap_or(&uid)
                 .to_string();
             let avatar = clean_media_url(
@@ -5772,6 +6139,7 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         "lockCreatePost": setting_flag(raw_setting, "lockCreatePost"),
         "lockCreatePoll": setting_flag(raw_setting, "lockCreatePoll"),
         "lockSendMsg": setting_flag(raw_setting, "lockSendMsg"),
+        "lockViewMember": setting_flag(raw_setting, "lockViewMember"),
         "joinAppr": setting_flag(raw_setting, "joinAppr"),
         "addMemberOnly": setting_flag(raw_setting, "addMemberOnly"),
         "enableLink": enable_link,
@@ -7720,6 +8088,97 @@ fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+fn urlencoding_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn decode_basic_html_entities(raw: &str) -> String {
+    raw.replace("&quot;", "\"")
+        .replace("&#34;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_string()
+}
+
+fn extract_html_attr(tag: &str, attr_name: &str) -> Option<String> {
+    let low = tag.to_ascii_lowercase();
+    let needle = format!("{attr_name}=");
+    let pos = low.find(&needle)?;
+    let rest = &tag[pos + needle.len()..].trim_start();
+    let (quote, after_q) = if let Some(s) = rest.strip_prefix('"') {
+        ('"', s)
+    } else if let Some(s) = rest.strip_prefix('\'') {
+        ('\'', s)
+    } else {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        return Some(decode_basic_html_entities(&rest[..end]));
+    };
+    let end = after_q.find(quote)?;
+    Some(decode_basic_html_entities(&after_q[..end]))
+}
+
+fn extract_html_meta(html: &str, target_key: &str) -> Option<String> {
+    let low = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while let Some(rel) = low[cursor..].find("<meta") {
+        let start = cursor + rel;
+        let end = match low[start..].find('>') {
+            Some(e) => start + e + 1,
+            None => break,
+        };
+        let tag = &html[start..end];
+        let prop = extract_html_attr(tag, "property")
+            .or_else(|| extract_html_attr(tag, "name"))
+            .unwrap_or_default();
+        if prop.eq_ignore_ascii_case(target_key) {
+            if let Some(val) = extract_html_attr(tag, "content") {
+                if !val.trim().is_empty() {
+                    return Some(val);
+                }
+            }
+        }
+        cursor = end;
+    }
+    None
+}
+
+fn extract_html_title_tag(html: &str) -> Option<String> {
+    let low = html.to_ascii_lowercase();
+    let open = low.find("<title")?;
+    let gt = low[open..].find('>')? + open + 1;
+    let close = low[gt..].find("</title>")? + gt;
+    let val = decode_basic_html_entities(&html[gt..close]);
+    (!val.is_empty()).then_some(val)
 }
 
 #[cfg(test)]

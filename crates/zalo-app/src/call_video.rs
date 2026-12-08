@@ -391,8 +391,9 @@ fn au_has_key(annexb: &[u8]) -> bool {
     false
 }
 
-/// Bật camera và đẩy H.264 lên transport, đồng thời giải mã nhẹ (~12fps) phát `call-local-video`
-/// cho khung tự xem (Self-Preview PiP) mà không mở V4L2 2 lần.
+/// Bật camera và đẩy H.264 độ trễ thấp lên transport (`VideoCapture::start_realtime` có IDR định kỳ mỗi 1.5s
+/// để điện thoại mở hình ngay không báo kết nối yếu), đồng thời tách giải mã Self-Preview PiP sang luồng riêng
+/// để không bao giờ chặn luồng gửi RTP.
 pub fn start_capture_with_preview(
     core: Arc<AppCore>,
     call_id: u64,
@@ -402,35 +403,37 @@ pub fn start_capture_with_preview(
 ) {
     std::thread::spawn(move || {
         let device = crate::call_engine::preferred_camera_device(&core.data_dir);
-        eprintln!("[call] mở camera màu: {device} (640x480 @{fps}fps)");
-        let capture = match VideoCapture::start(&device, 640, 480, fps) {
+        eprintln!("[call] mở camera màu độ trễ thấp: {device} (640x480 @{fps}fps)");
+        let capture = match VideoCapture::start_realtime(&device, 640, 480, fps) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("[call] không mở được camera {device}: {e}");
                 return;
             }
         };
-        let mut preview_dec = LiveVideoDecoder::new(false).ok();
-        let mut last_prev = Instant::now() - Duration::from_secs(1);
-        let mut asm = AuAssembler::default();
-        while !stop.load(Ordering::Relaxed) {
-            match capture.nals.recv_timeout(Duration::from_millis(200)) {
-                Ok(nal) => {
-                    if let Some(au) = asm.push_nal(&nal) {
-                        let key = au_has_key(&au);
-                        if let Err(e) = transport.send_video_annexb(&au, key) {
-                            eprintln!("[call] gửi video lỗi: {e}");
-                            break;
-                        }
-                        // Luôn nạp MỌI Access Unit vào `preview_dec` để giữ nguyên chuỗi tham chiếu
-                        // H.264 (DPB) — tuyệt đối không bỏ P-frame gây rách hình cục bộ; chỉ throttle
-                        // tần suất đẩy ảnh RGB lên UI (~25fps).
+        // Tách giải mã preview cục bộ sang luồng riêng (bounded channel = 2) giống cuộc gọi nhóm
+        // để không bao giờ gây trễ hay tắc đường gửi H.264 sang điện thoại.
+        let (prev_tx, prev_rx) = sync_channel::<Vec<u8>>(2);
+        let core_prev = core.clone();
+        let stop_prev = stop.clone();
+        std::thread::spawn(move || {
+            let mut preview_dec = LiveVideoDecoder::new(false).ok();
+            let mut last_prev = Instant::now() - Duration::from_secs(1);
+            while !stop_prev.load(Ordering::Relaxed) {
+                match prev_rx.recv_timeout(Duration::from_millis(120)) {
+                    Ok(au) => {
                         if let Some(dec) = preview_dec.as_mut() {
                             if let Some(df) = dec.decode_rgba_scaled(&au, 360) {
                                 if last_prev.elapsed() >= Duration::from_millis(40) {
-                                    if let Some(seq) = store_decoded_rgba("1v1-local", &df.rgba, df.width, df.height, "76") {
+                                    if let Some(seq) = store_decoded_rgba(
+                                        "1v1-local",
+                                        &df.rgba,
+                                        df.width,
+                                        df.height,
+                                        "76",
+                                    ) {
                                         last_prev = Instant::now();
-                                        core.emit(
+                                        core_prev.emit(
                                             "call-local-video",
                                             json!({
                                                 "call_id": call_id,
@@ -445,17 +448,58 @@ pub fn start_capture_with_preview(
                             }
                         }
                     }
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            clear_live_frame("1v1-local");
+            core_prev.emit(
+                "call-local-video",
+                json!({ "call_id": call_id, "slot": "1v1-local", "seq": 0, "width": 0, "height": 0 }),
+            );
+        });
+
+        let t0 = Instant::now();
+        let frame_step_us = 1_000_000u64 / fps.clamp(12, 30) as u64;
+        let mut last_cap_us: Option<u64> = None;
+        let mut key_sent = false;
+        let mut tx_keys = 0u32;
+        let mut asm = AuAssembler::default();
+        while !stop.load(Ordering::Relaxed) {
+            match capture.nals.recv_timeout(Duration::from_millis(120)) {
+                Ok(nal) => {
+                    if let Some(au) = asm.push_nal(&nal) {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let key = au_has_key(&au);
+                        let _ = prev_tx.try_send(au.clone());
+                        // Chờ khung hình khoá (IDR + SPS/PPS) đầu tiên giống cuộc gọi nhóm để điện thoại giải mã tức thì.
+                        if !key && !key_sent {
+                            continue;
+                        }
+                        let raw_us = t0.elapsed().as_micros() as u64;
+                        let cap_us = smooth_capture_us(last_cap_us, raw_us, frame_step_us);
+                        last_cap_us = Some(cap_us);
+                        if let Err(e) = transport.send_video_annexb_at_us(&au, key, Some(cap_us)) {
+                            eprintln!("[call] gửi video lỗi: {e}");
+                            break;
+                        }
+                        if key {
+                            key_sent = true;
+                            tx_keys += 1;
+                            if tx_keys <= 3 {
+                                eprintln!("[call] đã gửi 1:1 video keyframe #{tx_keys} len={}", au.len());
+                            }
+                        }
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
+        drop(prev_tx);
         capture.stop();
-        clear_live_frame("1v1-local");
-        core.emit(
-            "call-local-video",
-            json!({ "call_id": call_id, "slot": "1v1-local", "seq": 0, "width": 0, "height": 0 }),
-        );
     });
 }
 

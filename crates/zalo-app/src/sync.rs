@@ -2606,25 +2606,29 @@ fn message_content(
                 .or_insert(Value::Array(extra));
         }
         if let Some(prop) = &meta.property {
-            let mut pobj = serde_json::Map::new();
-            if prop.size != 0 {
-                pobj.insert("size".into(), Value::Number(prop.size.into()));
-            }
-            if prop.color != 0 {
-                pobj.insert("color".into(), Value::Number(prop.color.into()));
-            }
-            if prop.prop_type != 0 {
-                pobj.insert("type".into(), Value::Number(prop.prop_type.into()));
-            }
-            if prop.sub_type != 0 {
-                pobj.insert("subType".into(), Value::Number(prop.sub_type.into()));
-            }
-            if !prop.ext.is_empty() {
-                pobj.insert("ext".into(), Value::String(prop.ext.clone()));
-            }
-            if !pobj.is_empty() {
-                obj.entry("propertyExt".to_string())
-                    .or_insert(Value::Object(pobj));
+            // Chỉ giữ `propertyExt` khi thực sự có `mentions` hoặc `decorInfo` (bỏ telemetry mặc định
+            // `shouldParseLinkOrContact`/`sSrcType`/`emoji` giúp giảm ~55MB dung lượng DB khi sync).
+            if prop.ext.contains("mentions") || prop.ext.contains("decorInfo") {
+                let mut pobj = serde_json::Map::new();
+                if prop.size != 0 {
+                    pobj.insert("size".into(), Value::Number(prop.size.into()));
+                }
+                if prop.color != 0 {
+                    pobj.insert("color".into(), Value::Number(prop.color.into()));
+                }
+                if prop.prop_type != 0 {
+                    pobj.insert("type".into(), Value::Number(prop.prop_type.into()));
+                }
+                if prop.sub_type != 0 {
+                    pobj.insert("subType".into(), Value::Number(prop.sub_type.into()));
+                }
+                if !prop.ext.is_empty() {
+                    pobj.insert("ext".into(), Value::String(prop.ext.clone()));
+                }
+                if !pobj.is_empty() {
+                    obj.entry("propertyExt".to_string())
+                        .or_insert(Value::Object(pobj));
+                }
             }
         }
         if let Some(q) = &meta.quote {

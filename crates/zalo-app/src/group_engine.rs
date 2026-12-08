@@ -1794,9 +1794,7 @@ pub async fn set_camera(core: &Arc<AppCore>, on: bool) -> Result<Value, String> 
     if let Some(p) = old_portal {
         p.close().await;
     }
-    if let Some(ss) = ss_off_payload {
-        let _ = group_http(core, 12044, &ss).await;
-    }
+    let _ = ss_off_payload;
     if let Some((cid, sink, call_stop, cam_stop)) = spawn_cap {
         call_video::start_capture_to_with_preview(core.clone(), cid, sink, call_stop, cam_stop, 20);
     }
@@ -1882,7 +1880,7 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
             Ok(mut sess) => match sess.take_fd() {
                 Some(fd) => {
                     let node_id = sess.node_id;
-                    match zalo_media::video::VideoCapture::start_screen_pipewire(fd, node_id, 1280, 15) {
+                    match zalo_media::video::VideoCapture::start_screen_pipewire(fd, node_id, 1024, 15) {
                         Ok(cap) => Ok((cap, Some(sess))),
                         Err(e) => {
                             sess.close().await;
@@ -2004,11 +2002,13 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
                 scr_stop,
                 15,
             );
+            let _ = ss_payload;
             emit(core);
             broadcast_media(core).await;
-            if let Some(ss) = ss_payload {
-                let _ = group_http(core, 12044, &ss).await;
-            }
+            // Lưu ý kiến trúc ZRTC 1-SSRC: Zalux thay luồng màn hình trực tiếp lên track video chính
+            // (`my_ssrc`). Không gửi `12044 group/sharescreen` vì SFU Zalo sẽ tạo thêm 1 thành viên
+            // share-screen ảo (SSRC riêng không có gói nào gửi vào) khiến đầu nhận thấy màn hình đen
+            // và khung gọi nhóm hiện dư 1 ô trống từ `12097 ping`.
             return Ok(json!({"ok": true}));
         }
     }
@@ -2050,11 +2050,9 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
     if let Some(p) = old_portal {
         p.close().await;
     }
+    let _ = ss_payload;
     emit(core);
     broadcast_media(core).await;
-    if let Some(ss) = ss_payload {
-        let _ = group_http(core, 12044, &ss).await;
-    }
     if restore_cam {
         tokio::time::sleep(Duration::from_millis(120)).await;
         let _ = set_camera(core, true).await;
