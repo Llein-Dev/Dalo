@@ -416,7 +416,7 @@ fn ctx_panel(x: f32, y: f32, w: f32, pal: Palette) -> gpui::Div {
         .flex()
         .flex_col()
         .gap(px(1.0))
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
@@ -434,7 +434,7 @@ fn popover_backdrop(
         .right_0()
         .bottom_0()
         .occlude()
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             cx.stop_propagation();
             on_close(window, cx);
@@ -1833,6 +1833,7 @@ const EXTRA_REACTIONS: &[(&str, &str, &str)] = &[
     (":-dig", "Ngạc nhiên", "Surprised"),
 ];
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn quick_bar_expanded_h(bar_count: usize) -> f64 {
     const TILE: f64 = 36.0;
     let grid_rows = EXTRA_REACTIONS.len().div_ceil(6);

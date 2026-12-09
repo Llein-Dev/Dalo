@@ -1072,36 +1072,83 @@ fn render_greeting_ecard(
         (self_av, self_name, peer_av, friend_name)
     };
 
+    let combined_probe = format!("{title} {subtitle} {}", greeting.bg_url);
+    let is_birthday_card = greeting.is_birthday || zalo_app::rich::text_looks_birthday(&combined_probe);
+    let is_friend_card = !is_birthday_card
+        && (greeting.is_new_friend || zalo_app::rich::text_looks_new_friend(&combined_probe));
+
     let headline = if !title.trim().is_empty() && !is_broken_friend_subtitle(title) {
         title.trim().to_string()
-    } else if !friend_name.is_empty() {
+    } else if is_birthday_card {
+        if !friend_name.is_empty() {
+            if lang.is_en() {
+                format!("Today is {friend_name}'s birthday")
+            } else {
+                format!("Hôm nay là sinh nhật của {friend_name}")
+            }
+        } else {
+            t(lang, "Chúc mừng sinh nhật", "Happy Birthday").to_string()
+        }
+    } else if is_friend_card && !friend_name.is_empty() {
         if lang.is_en() {
             format!("You are now friends with {friend_name}")
         } else {
             format!("Bạn vừa kết bạn với {friend_name}")
         }
-    } else {
+    } else if is_friend_card {
         t(lang, "Hai bạn đã trở thành bạn bè", "You are now friends").to_string()
+    } else if !friend_name.is_empty() {
+        friend_name.clone()
+    } else {
+        t(lang, "Thiệp chúc mừng", "Greeting card").to_string()
     };
 
-    let pair_caption = if !friend_name.is_empty() {
-        if lang.is_en() {
-            format!("{self_name} and {friend_name} are now friends")
+    let pair_caption = if is_friend_card {
+        if !friend_name.is_empty() {
+            if lang.is_en() {
+                format!("{self_name} and {friend_name} are now friends")
+            } else {
+                format!("{self_name} và {friend_name} đã trở thành bạn bè")
+            }
+        } else if !is_broken_friend_subtitle(subtitle) && subtitle.trim() != headline {
+            subtitle.trim().to_string()
         } else {
-            format!("{self_name} và {friend_name} đã trở thành bạn bè")
+            t(
+                lang,
+                "Hãy gửi lời chào để bắt đầu trò chuyện",
+                "Say hello to start chatting",
+            )
+            .to_string()
         }
-    } else if !is_broken_friend_subtitle(subtitle) && subtitle.trim() != headline {
+    } else if !subtitle.trim().is_empty()
+        && !is_broken_friend_subtitle(subtitle)
+        && subtitle.trim() != headline
+        && !zalo_app::rich::text_looks_new_friend(subtitle)
+    {
         subtitle.trim().to_string()
-    } else {
+    } else if is_birthday_card {
         t(
             lang,
-            "Hãy gửi lời chào để bắt đầu trò chuyện",
-            "Say hello to start chatting",
+            "Hãy gửi lời chúc mừng sinh nhật thật ý nghĩa",
+            "Send a warm birthday wish",
         )
         .to_string()
+    } else {
+        String::new()
     };
 
-    let prompt_label = if greeting.action_label.trim().is_empty() {
+    let raw_act_lbl = greeting.action_label.trim();
+    let is_default_hello_lbl = raw_act_lbl.is_empty()
+        || raw_act_lbl == "Gửi lời chào bằng Sticker"
+        || raw_act_lbl == "Chọn một sticker dưới đây để gửi lời chào";
+    let prompt_label = if is_birthday_card && is_default_hello_lbl {
+        t(
+            lang,
+            "Chọn một sticker dưới đây để gửi lời chúc",
+            "Pick a sticker below to send wishes",
+        )
+        .to_string()
+    } else if raw_act_lbl.is_empty() {
         t(
             lang,
             "Chọn một sticker dưới đây để gửi lời chào",
@@ -1109,11 +1156,15 @@ fn render_greeting_ecard(
         )
         .to_string()
     } else {
-        greeting.action_label.trim().to_string()
+        raw_act_lbl.to_string()
     };
 
     let peer_fallback = if friend_name.is_empty() {
-        t(lang, "Bạn mới", "New friend").to_string()
+        if is_birthday_card {
+            t(lang, "Sinh nhật", "Birthday").to_string()
+        } else {
+            t(lang, "Bạn mới", "New friend").to_string()
+        }
     } else {
         friend_name.clone()
     };
@@ -1219,44 +1270,67 @@ fn render_greeting_ecard(
         .pt(px(20.0))
         .pb(px(15.0));
 
-    // Cặp avatar chồng trực tiếp trên nền thẻ (có viền sáng xanh tinh tế giống bản gốc)
-    body = body.child(
-        div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .pb(px(2.0))
-            .child(
-                div()
-                    .p(px(2.5))
-                    .rounded_full()
-                    .bg(ring_grad)
-                    .child(
-                        div()
-                            .p(px(2.0))
-                            .rounded_full()
-                            .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
-                            .child(render_avatar(store, &self_av, &self_name, 54.0, false, pal, cx)),
-                    ),
-            )
-            .child(
-                div()
-                    .ml(px(-14.0))
-                    .p(px(2.5))
-                    .rounded_full()
-                    .bg(ring_grad)
-                    .child(
-                        div()
-                            .p(px(2.0))
-                            .rounded_full()
-                            .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
-                            .child(render_avatar(store, &peer_av, &peer_fallback, 54.0, false, pal, cx)),
-                    ),
-            ),
-    );
+    // Cặp avatar chồng chỉ dành cho thiệp Kết bạn mới; thiệp Sinh nhật / Chúc mừng hiện 1 avatar người nhận
+    if is_friend_card {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .pb(px(2.0))
+                .child(
+                    div()
+                        .p(px(2.5))
+                        .rounded_full()
+                        .bg(ring_grad.clone())
+                        .child(
+                            div()
+                                .p(px(2.0))
+                                .rounded_full()
+                                .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
+                                .child(render_avatar(store, &self_av, &self_name, 54.0, false, pal, cx)),
+                        ),
+                )
+                .child(
+                    div()
+                        .ml(px(-14.0))
+                        .p(px(2.5))
+                        .rounded_full()
+                        .bg(ring_grad)
+                        .child(
+                            div()
+                                .p(px(2.0))
+                                .rounded_full()
+                                .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
+                                .child(render_avatar(store, &peer_av, &peer_fallback, 54.0, false, pal, cx)),
+                        ),
+                ),
+        );
+    } else {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .pb(px(2.0))
+                .child(
+                    div()
+                        .p(px(2.5))
+                        .rounded_full()
+                        .bg(ring_grad)
+                        .child(
+                            div()
+                                .p(px(2.0))
+                                .rounded_full()
+                                .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
+                                .child(render_avatar(store, &peer_av, &peer_fallback, 58.0, false, pal, cx)),
+                        ),
+                ),
+        );
+    }
 
-    // Badge tên gọn chiều dọc, đồng màu theme
-    if !friend_name.is_empty() {
+    // Badge tên: chỉ ghép đôi `Self × Friend` khi thực sự là thiệp Kết bạn mới
+    if is_friend_card && !friend_name.is_empty() {
         body = body.child(
             div()
                 .flex()
@@ -1276,26 +1350,47 @@ fn render_greeting_ecard(
                 .child(div().text_color(pal.muted).child("×"))
                 .child(friend_name),
         );
+    } else if is_birthday_card && !friend_name.is_empty() {
+        body = body.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .px(px(9.0))
+                .py(px(1.5))
+                .rounded_full()
+                .bg(pal.accent_soft)
+                .border_1()
+                .border_color(hexa(0x0b7cff, if pal.is_dark { 0.30 } else { 0.22 }))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if pal.is_dark { hex(0xe6f0ff) } else { pal.accent_fg })
+                .child(t(lang, "Sinh nhật", "Birthday"))
+                .child(div().text_color(pal.muted).child("·"))
+                .child(friend_name),
+        );
     }
 
-    body = body
-        .child(
-            div()
-                .pt(px(1.0))
-                .text_size(px(14.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(pal.text)
-                .text_center()
-                .child(headline),
-        )
-        .child(
+    body = body.child(
+        div()
+            .pt(px(1.0))
+            .text_size(px(14.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(pal.text)
+            .text_center()
+            .child(headline),
+    );
+    if !pair_caption.is_empty() {
+        body = body.child(
             div()
                 .text_size(px(12.0))
                 .text_color(pal.text2)
                 .text_center()
                 .child(pair_caption),
-        )
-        .child(
+        );
+    }
+    body = body.child(
             div()
                 .w_full()
                 .flex()
@@ -1380,7 +1475,11 @@ fn render_greeting_ecard(
                     media_actions::open_picker(st_pick.clone(), 0, cx);
                 })
                 .child(icon(IconKind::Smile, 15.0, pal.accent_fg))
-                .child(t(lang, "Mở kho sticker chào", "Open greeting stickers")),
+                .child(if is_birthday_card {
+                    t(lang, "Mở kho sticker chúc mừng", "Open birthday stickers")
+                } else {
+                    t(lang, "Mở kho sticker chào", "Open greeting stickers")
+                }),
         );
     }
 

@@ -559,6 +559,7 @@ impl SettingsModalView {
         });
     }
 
+    #[allow(dead_code)]
     fn clear_hidden_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         social_actions::reset_hidden_chat_pin_now(self.store.clone(), String::new(), cx);
         self.pin_input.update(cx, |inp, cx| {

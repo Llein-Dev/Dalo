@@ -3,13 +3,17 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[allow(dead_code)]
 mod api;
+#[allow(dead_code)]
 mod app;
 mod emoji_shortcode;
 mod i18n;
 mod reaction;
 mod selftest;
+#[allow(dead_code)]
 mod system;
+#[allow(dead_code)]
 mod ui;
 
 use std::cell::RefCell;
@@ -497,9 +501,10 @@ fn main() {
                             if cx.windows().is_empty() && !system::is_quitting() {
                                 app::media_cache::trim_for_tray();
                                 let dropped = app::media_cache::flush_dropped_images(cx);
+                                api::shrink_db_memory();
                                 app::media_cache::purge_allocator_memory();
                                 tracing::info!(
-                                    "[ram] đã thu gọn RAM ở chế độ khay hệ thống (drop_image={dropped})"
+                                    "[ram] đã thu gọn RAM ở chế độ khay hệ thống (drop_image={dropped}, db_shrink=true)"
                                 );
                             }
                         });

@@ -24,6 +24,7 @@ use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette};
 
 /// 4 tab rail chuẩn 1:1 với `main:src/ui/rail.rs`: Tin nhắn · Bạn bè · Thông báo · Thùng rác.
+#[allow(dead_code)]
 pub const RAIL_TABS: &[(usize, &str, &str)] = &[
     (0, "Tin nhắn", "chat"),
     (1, "Bạn bè", "user-plus"),

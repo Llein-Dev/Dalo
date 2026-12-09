@@ -17,9 +17,13 @@ use crate::system::window_state::ShellSettings;
 
 pub const MSG_WINDOW_MAX: usize = 200;
 pub const MSG_WINDOW_KEEP: usize = 160;
+pub const GROUP_INFO_CACHE_CAP: usize = 64;
+pub const POLL_CACHE_CAP: usize = 256;
+pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
 pub struct AppStore {
     // --- Đăng nhập / Phiên ---
+    pub session_gen: u64,
     pub logged_in: bool,
     pub account: String,
     pub my_uid: String,
@@ -40,6 +44,9 @@ pub struct AppStore {
     pub has_older: bool,
     pub has_newer: bool,
     pub load_older_busy: bool,
+    pub load_older_tid: Option<String>,
+    pub load_newer_busy: bool,
+    pub load_newer_tid: Option<String>,
 
     // --- Tìm kiếm, Bộ lọc, Nhãn, Ẩn hội thoại ---
     pub search: String,
@@ -60,6 +67,9 @@ pub struct AppStore {
     pub confirm_thread_act: Option<(String, String, String)>,
     pub hide_conv_for: Option<(String, String)>,
     pub unlocked_hidden: HashSet<String>,
+    pub pin_check_query: String,
+    pub pin_check_gen: u64,
+    pub pin_matched_tids: HashSet<String>,
 
     // --- Soạn tin & Đính kèm ---
     pub draft: String,
@@ -80,6 +90,7 @@ pub struct AppStore {
     pub info_tab: usize,
     pub media: api::Media,
     pub group_info: api::GroupInfo,
+    pub group_member_index: std::sync::Arc<api::GroupMemberIndex>,
     pub group_info_cache: HashMap<String, api::GroupInfo>,
     pub group_name_draft: String,
     pub pinned: Vec<api::PinnedItem>,
@@ -245,6 +256,7 @@ impl AppStore {
         let sticker_recent = api::recent_stickers();
         let labels = api::cached_labels();
         Self {
+            session_gen: api::current_session_gen(),
             logged_in: false,
             account: String::new(),
             my_uid: String::new(),
@@ -263,6 +275,9 @@ impl AppStore {
             has_older: true,
             has_newer: false,
             load_older_busy: false,
+            load_older_tid: None,
+            load_newer_busy: false,
+            load_newer_tid: None,
             search: String::new(),
             search_open: false,
             search_scope: 0,
@@ -281,6 +296,9 @@ impl AppStore {
             confirm_thread_act: None,
             hide_conv_for: None,
             unlocked_hidden: HashSet::new(),
+            pin_check_query: String::new(),
+            pin_check_gen: 0,
+            pin_matched_tids: HashSet::new(),
             draft: String::new(),
             pending_attachments: Vec::new(),
             composer_fmt_open: false,
@@ -297,6 +315,7 @@ impl AppStore {
             info_tab: 0,
             media: api::Media::default(),
             group_info: api::GroupInfo::default(),
+            group_member_index: std::sync::Arc::default(),
             group_info_cache: HashMap::new(),
             group_name_draft: String::new(),
             pinned: Vec::new(),
@@ -429,6 +448,223 @@ impl AppStore {
         }
     }
 
+    /// Cập nhật `group_info` đồng bộ cùng chỉ mục `Arc<GroupMemberIndex>` để render 120Hz tra cứu `O(1)`.
+    pub fn set_group_info(&mut self, info: api::GroupInfo) {
+        self.group_member_index =
+            std::sync::Arc::new(api::GroupMemberIndex::from_members(&info.members));
+        self.group_info = info;
+    }
+
+    /// Chèn `GroupInfo` vào `group_info_cache` có trần tối đa `GROUP_INFO_CACHE_CAP` (64).
+    pub fn cache_group_info(&mut self, tid: String, info: api::GroupInfo) {
+        if tid.is_empty() {
+            return;
+        }
+        if !self.group_info_cache.contains_key(&tid)
+            && self.group_info_cache.len() >= GROUP_INFO_CACHE_CAP
+        {
+            let active_id = self.active.as_deref();
+            if let Some(evict_key) = self
+                .group_info_cache
+                .keys()
+                .find(|k| Some(k.as_str()) != active_id)
+                .cloned()
+            {
+                self.group_info_cache.remove(&evict_key);
+            } else {
+                self.group_info_cache.clear();
+            }
+        }
+        self.group_info_cache.insert(tid, info);
+    }
+
+    /// Chèn `PollInfo` vào `poll_cache` có trần tối đa `POLL_CACHE_CAP` (256).
+    pub fn cache_poll_info(&mut self, poll_id: i64, info: api::PollInfo) {
+        if poll_id <= 0 {
+            return;
+        }
+        if !self.poll_cache.contains_key(&poll_id) && self.poll_cache.len() >= POLL_CACHE_CAP {
+            let modal_pid = self
+                .poll_detail_modal
+                .as_ref()
+                .map(|m| m.poll.poll_id)
+                .unwrap_or(0);
+            if let Some(&evict_key) = self.poll_cache.keys().find(|&&k| k != modal_pid) {
+                self.poll_cache.remove(&evict_key);
+            } else {
+                self.poll_cache.clear();
+            }
+        }
+        self.poll_cache.insert(poll_id, info);
+    }
+
+    /// Thêm 1 mã thông báo đã đọc vào `notifs_read_ids` có trần `NOTIFS_READ_IDS_CAP` (2048).
+    pub fn insert_notif_read_id(&mut self, id: String) -> bool {
+        if id.is_empty() || self.notifs_read_ids.contains(&id) {
+            return false;
+        }
+        if self.notifs_read_ids.len() >= NOTIFS_READ_IDS_CAP {
+            let live_ids: HashSet<String> =
+                self.notifications.iter().map(|n| n.id.clone()).collect();
+            self.notifs_read_ids.retain(|k| live_ids.contains(k));
+            if self.notifs_read_ids.len() >= NOTIFS_READ_IDS_CAP {
+                self.notifs_read_ids.clear();
+            }
+        }
+        self.notifs_read_ids.insert(id)
+    }
+
+    pub fn extend_notif_read_ids<I: IntoIterator<Item = String>>(&mut self, ids: I) {
+        for id in ids {
+            let _ = self.insert_notif_read_id(id);
+        }
+    }
+
+    /// Xoá sạch mọi trạng thái & cache theo tài khoản khi đăng xuất hoặc chuyển sang tài khoản QR mới,
+    /// đồng thời nâng `session_gen`, `chat_seq` và `pin_check_gen` để vô hiệu hoá toàn bộ tác vụ nền phiên cũ.
+    pub fn reset_account_session_state(&mut self) {
+        self.session_gen = self
+            .session_gen
+            .wrapping_add(1)
+            .max(api::current_session_gen());
+        self.chat_seq = self.chat_seq.wrapping_add(1);
+        self.pin_check_gen = self.pin_check_gen.wrapping_add(1);
+        self.pin_check_query.clear();
+        self.pin_matched_tids.clear();
+
+        self.threads.clear();
+        self.active = None;
+        self.messages.clear();
+        self.loading_threads = false;
+        self.loading_chat = false;
+        self.has_older = true;
+        self.has_newer = false;
+        self.load_older_busy = false;
+        self.load_older_tid = None;
+        self.load_newer_busy = false;
+        self.load_newer_tid = None;
+
+        self.pinned.clear();
+        self.pinned_hidden = false;
+        self.pinned_index = 0;
+        self.media = api::Media::default();
+        self.group_info_cache.clear();
+        self.set_group_info(api::GroupInfo::default());
+        self.group_name_draft.clear();
+        self.alias.clear();
+        self.reminders.clear();
+        self.reminder_title.clear();
+        self.todos.clear();
+        self.todo_draft.clear();
+        self.todo_loading = false;
+        self.show_info = false;
+        self.person_card = None;
+
+        self.draft.clear();
+        self.pending_attachments.clear();
+        self.composer_fmt_open = false;
+        self.composer_fmt.clear();
+        self.rich_styles_json = None;
+        self.typing_until = 0;
+        self.reply_to = None;
+
+        self.chat_menu = false;
+        self.call_state = None;
+        self.group_call = None;
+        self.msg_menu = None;
+        self.menu_more = false;
+        self.thread_menu = None;
+        self.thread_mute_sub = false;
+        self.side_ctx = None;
+        self.side_filter_open = false;
+        self.at_bottom = true;
+        self.unread_below = 0;
+        self.uploads.clear();
+        self.react_for = None;
+        self.react_more_open = false;
+        self.react_detail = None;
+        self.pending_own_reacts.clear();
+        self.heart_bursts.clear();
+        self.msg_detail = None;
+        self.msg_preview_modal = None;
+        self.reminder_detail = None;
+        self.flash_ts = 0;
+        self.lightbox = None;
+
+        self.chat_search_open = false;
+        self.chat_search_q.clear();
+        self.chat_search_hits.clear();
+        self.chat_search_idx = 0;
+        self.search.clear();
+        self.search_open = false;
+        self.global_msg_search_hits.clear();
+        self.only_unread = false;
+        self.only_groups = false;
+        self.stranger_filter = false;
+        self.label_manager_open = false;
+        self.group_popup_open = false;
+        self.group_popup_settings = false;
+        self.group_popup_members = false;
+        self.group_call_invite_open = false;
+        self.group_call_pick_open = false;
+        self.add_to_group_for = None;
+        self.confirm_thread_act = None;
+        self.hide_conv_for = None;
+        self.label_filter = None;
+        self.conv_labels.clear();
+        self.recent_searches.clear();
+        self.unlocked_hidden.clear();
+
+        self.sticker_open = false;
+        self.saved_packs.clear();
+        self.owned_packs.clear();
+        self.sticker_packs.clear();
+        self.sticker_store_packs.clear();
+        self.sticker_pack_hits.clear();
+        self.sticker_pack_loading.clear();
+        self.sticker_preview_pack = None;
+        self.sticker_preview_detail = None;
+        self.sticker_recent.clear();
+        self.sticker_hits.clear();
+        self.gif_items.clear();
+
+        self.friends.clear();
+        self.friends_loading = false;
+        self.incoming_reqs.clear();
+        self.sent_reqs.clear();
+        self.reqs_loading = false;
+        self.notifications.clear();
+        self.notifs_loading = false;
+        self.notifs_seen_ts = 0;
+        self.notifs_read_ids.clear();
+        self.notifs_state_loaded = false;
+        self.hidden_msgs_cache.clear();
+        self.recalled_msgs.clear();
+        self.recalled_total = 0;
+        self.recalled_has_more = false;
+        self.recalled_loading = false;
+        self.reveal_hidden_msgs = false;
+        self.poll_cache.clear();
+        self.poll_detail_modal = None;
+        self.poll_detail_edit = false;
+        self.poll_modal_open = false;
+        self.poll_prefill = None;
+        self.poll_copy_detail.clear();
+        self.create_group_open = false;
+        self.invite_group_open = false;
+        self.profile_modal_open = false;
+        self.contact_manager_open = None;
+        self.storage_modal_open = false;
+        self.select_mode = false;
+        self.selected_msgs.clear();
+        self.forward_for = None;
+        self.forward_batch = None;
+        self.forward_search.clear();
+        self.saved_files.clear();
+        self.downloading_files.clear();
+        self.playing_voice_url = None;
+    }
+
     pub fn lang(&self) -> Lang {
         Lang::from_code(&self.shell_settings.lang)
     }
@@ -496,11 +732,13 @@ impl AppStore {
             .unwrap_or(0);
         let max_ts = self.notifications.iter().map(|n| n.ts).max().unwrap_or(0);
         self.notifs_seen_ts = now_ms.max(max_ts);
-        for n in &self.notifications {
-            if n.kind != "unread" {
-                self.notifs_read_ids.insert(n.id.clone());
-            }
-        }
+        let ids: Vec<String> = self
+            .notifications
+            .iter()
+            .filter(|n| n.kind != "unread")
+            .map(|n| n.id.clone())
+            .collect();
+        self.extend_notif_read_ids(ids);
         self.notifs_state_loaded = true;
         api::save_notif_read_state(self.notifs_seen_ts, &self.notifs_read_ids);
     }
@@ -510,7 +748,7 @@ impl AppStore {
         if notif_id.is_empty() {
             return;
         }
-        if self.notifs_read_ids.insert(notif_id.to_string()) {
+        if self.insert_notif_read_id(notif_id.to_string()) {
             api::save_notif_read_state(self.notifs_seen_ts, &self.notifs_read_ids);
         }
     }
@@ -521,12 +759,15 @@ impl AppStore {
         if tid.is_empty() {
             return false;
         }
+        let ids: Vec<String> = self
+            .notifications
+            .iter()
+            .filter(|n| n.thread_id == tid && n.kind != "unread")
+            .map(|n| n.id.clone())
+            .collect();
         let mut changed = false;
-        for n in &self.notifications {
-            if n.thread_id == tid
-                && n.kind != "unread"
-                && self.notifs_read_ids.insert(n.id.clone())
-            {
+        for id in ids {
+            if self.insert_notif_read_id(id) {
                 changed = true;
             }
         }

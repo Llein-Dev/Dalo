@@ -82,6 +82,7 @@ pub struct FeatureGroup {
 /// Bảng đầy đủ (Tiếng Việt mặc định), đúng thứ tự nhóm yêu cầu:
 /// nhắn tin → đồng bộ → gọi → OA/ZInstant → hệ thống/khay/thông báo →
 /// sticker/emoji/GIF → voice/send.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn feature_groups(ctx: FeatureCtx) -> Vec<FeatureGroup> {
     feature_groups_lang(ctx, Lang::Vi)
 }

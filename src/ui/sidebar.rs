@@ -35,7 +35,7 @@ use crate::app::{
 };
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
-    count_badge, fmt_rel_time, now_ms, pill_badge, render_avatar, render_group_avatar,
+    count_badge, fmt_rel_time, pill_badge, render_avatar, render_group_avatar,
     render_inline_preview_text,
 };
 use crate::ui::icons::{IconKind, icon};
@@ -410,13 +410,22 @@ impl SidebarView {
                 let trimmed_empty = val.trim().is_empty();
                 self.store.update(cx, |s, cx| {
                     s.search = val.clone();
-                    if !trimmed_empty {
+                    if trimmed_empty {
+                        s.pin_check_query.clear();
+                        s.pin_matched_tids.clear();
+                        s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
+                    } else {
                         s.search_open = true;
                         s.search_msg_filter = None;
                     }
                     s.global_msg_search_limit = 20;
                     cx.notify();
                 });
+                crate::app::social_actions::schedule_pin_search_verify(
+                    self.store.clone(),
+                    val.clone(),
+                    cx,
+                );
                 if trimmed_empty {
                     self.search_seq = self.search_seq.wrapping_add(1);
                     self.search_loading = false;
@@ -432,25 +441,104 @@ impl SidebarView {
                 // Nếu vừa gõ đúng mã PIN 4 chữ số trực tiếp trên thanh tìm kiếm → nhấn Enter mở ngay hội thoại ẩn.
                 let q = state.read(cx).value().trim().to_string();
                 if is_four_digit_pin(&q) {
-                    let matched_tid = {
+                    let pre_matched = {
                         let s = self.store.read(cx);
-                        s.threads
-                            .iter()
-                            .find(|th| {
-                                th.hidden
-                                    && th.pin_protected
-                                    && !s.unlocked_hidden.contains(&th.id)
-                                    && api::verify_thread_pin(&th.id, &q)
-                            })
-                            .map(|th| th.id.clone())
+                        if s.pin_check_query.trim() == q {
+                            Some(
+                                s.threads
+                                    .iter()
+                                    .find(|th| {
+                                        th.hidden
+                                            && th.pin_protected
+                                            && !s.unlocked_hidden.contains(&th.id)
+                                            && s.pin_matched_tids.contains(&th.id)
+                                    })
+                                    .map(|th| th.id.clone()),
+                            )
+                        } else {
+                            None
+                        }
                     };
-                    if let Some(tid) = matched_tid {
-                        self.store.update(cx, |s, cx| {
-                            s.unlocked_hidden.insert(tid.clone());
-                            cx.notify();
-                        });
-                        self.close_search(_window, cx);
-                        chat_actions::select_thread(self.store.clone(), tid, cx);
+                    match pre_matched {
+                        Some(Some(tid)) => {
+                            self.store.update(cx, |s, cx| {
+                                s.unlocked_hidden.insert(tid.clone());
+                                cx.notify();
+                            });
+                            self.close_search(_window, cx);
+                            chat_actions::select_thread(self.store.clone(), tid, cx);
+                        }
+                        Some(None) => {}
+                        None => {
+                            // Người dùng nhấn Enter trước khi debounce nền kịp xong → xác thực trên spawn_blocking.
+                            let (sess_gen, candidates): (u64, Vec<String>) = {
+                                let s = self.store.read(cx);
+                                (
+                                    s.session_gen,
+                                    s.threads
+                                        .iter()
+                                        .filter(|th| {
+                                            th.hidden
+                                                && th.pin_protected
+                                                && !s.unlocked_hidden.contains(&th.id)
+                                        })
+                                        .map(|th| th.id.clone())
+                                        .collect(),
+                                )
+                            };
+                            if !candidates.is_empty() {
+                                let store = self.store.clone();
+                                cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+                                    let q_bg = q.clone();
+                                    let found = spawn_bg(async move {
+                                        tokio::task::spawn_blocking(move || {
+                                            candidates
+                                                .into_iter()
+                                                .find(|tid| api::verify_thread_pin(tid, &q_bg))
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                    })
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                    if let Some(tid) = found {
+                                        let accepted = store.update(cx, |s, cx| {
+                                            if !s.logged_in
+                                                || s.session_gen != sess_gen
+                                                || s.search.trim() != q
+                                            {
+                                                return false;
+                                            }
+                                            s.unlocked_hidden.insert(tid.clone());
+                                            s.search_open = false;
+                                            s.search.clear();
+                                            s.pin_check_query.clear();
+                                            s.pin_matched_tids.clear();
+                                            s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
+                                            s.search_scope = 0;
+                                            s.search_msg_filter = None;
+                                            s.global_msg_search_hits.clear();
+                                            s.global_msg_search_limit = 20;
+                                            cx.notify();
+                                            true
+                                        });
+                                        if accepted {
+                                            let _ = this.update(cx, |view, cx| {
+                                                view.search_seq = view.search_seq.wrapping_add(1);
+                                                view.search_loading = false;
+                                                cx.notify();
+                                            });
+                                            cx.update(|cx| {
+                                                chat_actions::select_thread(store, tid, cx);
+                                            });
+                                        }
+                                    }
+                                })
+                                .detach();
+                            }
+                        }
                     }
                 }
             }
@@ -587,6 +675,9 @@ impl SidebarView {
         self.store.update(cx, |s, cx| {
             s.search_open = false;
             s.search.clear();
+            s.pin_check_query.clear();
+            s.pin_matched_tids.clear();
+            s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
             s.search_scope = 0;
             s.search_msg_filter = None;
             s.global_msg_search_hits.clear();
@@ -604,6 +695,9 @@ impl SidebarView {
         });
         self.store.update(cx, |s, cx| {
             s.search.clear();
+            s.pin_check_query.clear();
+            s.pin_matched_tids.clear();
+            s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
             s.global_msg_search_hits.clear();
             s.global_msg_search_limit = 20;
             cx.notify();
@@ -1434,8 +1528,11 @@ impl SidebarView {
             active_id,
             global_hits,
             global_limit,
+            pin_query_matches,
+            pin_matched_tids,
         ) = {
             let s = self.store.read(cx);
+            let pq_ok = is_four_digit_pin(&q) && s.pin_check_query.trim() == q;
             (
                 s.friends.clone(),
                 s.search_msg_filter,
@@ -1444,6 +1541,12 @@ impl SidebarView {
                 s.active.clone(),
                 s.global_msg_search_hits.clone(),
                 s.global_msg_search_limit.max(20),
+                pq_ok,
+                if pq_ok {
+                    s.pin_matched_tids.clone()
+                } else {
+                    HashSet::new()
+                },
             )
         };
 
@@ -1734,15 +1837,15 @@ impl SidebarView {
         // QUY TẮC RIÊNG TƯ ZALO:
         // - Hội thoại ẩn KHÔNG BAO GIỜ hiện trong tìm kiếm hội thoại / bạn bè / tin nhắn
         //   trừ khi đã nằm trong `store.unlocked_hidden`.
-        // - Gõ đúng mã PIN 4 chữ số → kiểm tra `api::verify_thread_pin(&t.id, &q)` trên
-        //   các hội thoại `t.hidden && t.pin_protected` → hiện mục riêng `Hội thoại ẩn (N)`.
-        let pin_unlock_matches: Vec<&api::Thread> = if is_four_digit_pin(&q) {
+        // - Gõ đúng mã PIN 4 chữ số → kết quả Argon2id chạy nền (`schedule_pin_search_verify`)
+        //   được đọc tức thì ở 120Hz qua `s.pin_check_query` & `s.pin_matched_tids` → hiện mục riêng `Hội thoại ẩn (N)`.
+        let pin_unlock_matches: Vec<&api::Thread> = if pin_query_matches {
             all.iter()
                 .filter(|th| {
                     th.hidden
                         && th.pin_protected
                         && !is_unlocked(&th.id)
-                        && api::verify_thread_pin(&th.id, &q)
+                        && pin_matched_tids.contains(&th.id)
                 })
                 .collect()
         } else {
@@ -3169,9 +3272,21 @@ impl SidebarView {
             .trim()
             .to_lowercase();
         let rec_filter = self.recalled_filter_kind;
+        let locked_hidden_tids: HashSet<&str> = all_threads
+            .iter()
+            .filter(|th| th.hidden && !unlocked_hidden.contains(&th.id))
+            .map(|th| th.id.as_str())
+            .collect();
+        let hidden_recalled_n = recalled_all
+            .iter()
+            .filter(|x| locked_hidden_tids.contains(x.thread_id.as_str()))
+            .count();
         let recalled_msgs: Vec<api::HiddenMsgItem> = recalled_all
             .iter()
             .filter(|x| {
+                if locked_hidden_tids.contains(x.thread_id.as_str()) {
+                    return false;
+                }
                 let kind_ok = match rec_filter {
                     1 => x.file_url.is_empty() && x.media_url.is_empty(),
                     2 => {
@@ -3194,7 +3309,8 @@ impl SidebarView {
                     .iter()
                     .find(|t| t.id == x.thread_id)
                     .map(|t| t.name.as_str())
-                    .unwrap_or("");
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| x.thread_name.trim());
                 tname.to_lowercase().contains(&rec_query)
                     || x.sender.to_lowercase().contains(&rec_query)
                     || x.text.to_lowercase().contains(&rec_query)
@@ -3204,7 +3320,9 @@ impl SidebarView {
             .collect();
         let trashed_msgs: Vec<api::HiddenMsgItem> = cache
             .iter()
-            .filter(|x| x.trashed || x.hidden)
+            .filter(|x| {
+                (x.trashed || x.hidden) && !locked_hidden_tids.contains(x.thread_id.as_str())
+            })
             .cloned()
             .collect();
         let mut hidden_threads: Vec<api::Thread> = all_threads
@@ -3220,7 +3338,10 @@ impl SidebarView {
         } else {
             &trashed_msgs
         };
-        let recalled_badge_n = recalled_total.max(recalled_all.len());
+        let visible_recalled_loaded = recalled_all.len().saturating_sub(hidden_recalled_n);
+        let recalled_badge_n = recalled_total
+            .saturating_sub(hidden_recalled_n)
+            .max(visible_recalled_loaded);
 
         let count_lbl = format!(
             "{} {} · {} {}",
@@ -3686,10 +3807,19 @@ impl SidebarView {
             }
 
             for (idx, item) in showing.iter().enumerate() {
+                if locked_hidden_tids.contains(item.thread_id.as_str()) {
+                    continue;
+                }
                 let tname = all_threads
                     .iter()
                     .find(|x| x.id == item.thread_id)
-                    .map(|x| x.name.clone())
+                    .map(|x| x.name.trim())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        let tn = item.thread_name.trim();
+                        (!tn.is_empty()).then(|| tn.to_string())
+                    })
                     .unwrap_or_else(|| item.thread_id.clone());
                 let snippet: String = if !item.file_title.is_empty() {
                     format!("[Tệp] {}", item.file_title)
@@ -3740,6 +3870,17 @@ impl SidebarView {
                     .cursor_pointer()
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
+                        let locked = {
+                            let s = st_main.read(cx);
+                            s.threads.iter().any(|th| {
+                                th.id == item_jump.thread_id
+                                    && th.hidden
+                                    && !s.unlocked_hidden.contains(&th.id)
+                            })
+                        };
+                        if locked {
+                            return;
+                        }
                         let mid = item_jump.msg_id.clone();
                         let cid = item_jump.cli_id.clone();
                         let ts = item_jump.ts;
@@ -3902,6 +4043,17 @@ impl SidebarView {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
+                                let locked = {
+                                    let s = st_lb.read(cx);
+                                    s.threads.iter().any(|th| {
+                                        th.id == m_tid
+                                            && th.hidden
+                                            && !s.unlocked_hidden.contains(&th.id)
+                                    })
+                                };
+                                if locked {
+                                    return;
+                                }
                                 let mut lb_item = crate::app::LightboxItem::media(
                                     m_url.clone(),
                                     m_thumb.clone(),
@@ -4023,6 +4175,17 @@ impl SidebarView {
                         .hover(move |s| s.bg(pal.surface3))
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
+                            let locked = {
+                                let s = st_restore.read(cx);
+                                s.threads.iter().any(|th| {
+                                    th.id == item_restore.thread_id
+                                        && th.hidden
+                                        && !s.unlocked_hidden.contains(&th.id)
+                                })
+                            };
+                            if locked {
+                                return;
+                            }
                             chat_actions::restore_hidden_msg_now(
                                 st_restore.clone(),
                                 item_restore.clone(),
@@ -4546,6 +4709,9 @@ fn render_thread_row(
                             push_recent_search(s, tid_left.clone());
                             s.search_open = false;
                             s.search.clear();
+                            s.pin_check_query.clear();
+                            s.pin_matched_tids.clear();
+                            s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
                             s.search_scope = 0;
                             s.search_msg_filter = None;
                             s.global_msg_search_hits.clear();

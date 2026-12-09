@@ -45,6 +45,11 @@ fn core() -> &'static AppCore {
     &shared().core
 }
 
+/// Thế hệ phiên đăng nhập hiện tại từ `AppCore` (tăng đơn điệu mỗi lần đăng nhập / đăng xuất).
+pub fn current_session_gen() -> u64 {
+    core().current_session_gen()
+}
+
 pub fn take_events() -> Option<UnboundedReceiver<(String, Value)>> {
     shared().events.lock().ok()?.take()
 }
@@ -129,6 +134,80 @@ pub struct GroupMember {
     pub avatar: String,
     pub global: String,
     pub admin: bool,
+}
+
+/// Chỉ mục tra cứu thành viên nhóm `O(1)` dùng chung qua `Arc<GroupMemberIndex>` trên `AppStore`
+/// để không phải clone toàn bộ `Vec<GroupMember>` trên từng dòng tin nhắn ở 120Hz.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct GroupMemberIndex {
+    pub by_uid: HashMap<String, GroupMember>,
+    pub by_name_unique: HashMap<String, Option<GroupMember>>,
+}
+
+impl GroupMemberIndex {
+    pub fn from_members(members: &[GroupMember]) -> Self {
+        let mut by_uid = HashMap::with_capacity(members.len().saturating_mul(2));
+        let mut by_name_unique: HashMap<String, Option<GroupMember>> =
+            HashMap::with_capacity(members.len());
+
+        for m in members {
+            let uid = m.uid.trim();
+            let global = m.global.trim();
+            if !uid.is_empty() && uid != "0" {
+                by_uid.insert(uid.to_string(), m.clone());
+            }
+            if !global.is_empty() && global != "0" {
+                by_uid.insert(global.to_string(), m.clone());
+            }
+            let name = m.name.trim();
+            if !name.is_empty() {
+                match by_name_unique.get(name) {
+                    None => {
+                        by_name_unique.insert(name.to_string(), Some(m.clone()));
+                    }
+                    Some(Some(existing)) => {
+                        let ex_uid = existing.uid.trim();
+                        let ex_global = existing.global.trim();
+                        let same_member = (!uid.is_empty()
+                            && uid != "0"
+                            && (ex_uid == uid || ex_global == uid))
+                            || (!global.is_empty()
+                                && global != "0"
+                                && (ex_global == global || ex_uid == global));
+                        if !same_member {
+                            by_name_unique.insert(name.to_string(), None);
+                        }
+                    }
+                    Some(None) => {}
+                }
+            }
+        }
+
+        Self {
+            by_uid,
+            by_name_unique,
+        }
+    }
+
+    pub fn get_by_uid(&self, uid: &str) -> Option<&GroupMember> {
+        let key = uid.trim();
+        if key.is_empty() || key == "0" {
+            return None;
+        }
+        self.by_uid.get(key)
+    }
+
+    pub fn resolve(&self, sender_uid: &str, sender_name: &str) -> Option<&GroupMember> {
+        let suid = sender_uid.trim();
+        if !suid.is_empty() && suid != "0" {
+            return self.get_by_uid(suid);
+        }
+        let sname = sender_name.trim();
+        if sname.is_empty() {
+            return None;
+        }
+        self.by_name_unique.get(sname).and_then(|x| x.as_ref())
+    }
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -218,6 +297,18 @@ pub struct MentionSpan {
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
+pub struct QuoteMeta {
+    pub owner: String,
+    pub owner_id: String,
+    pub msg: String,
+    pub msg_id: String,
+    pub cli_id: String,
+    pub ts: i64,
+    pub thumb: String,
+    pub media_type: String,
+}
+
+#[derive(Clone, PartialEq, Debug, Default)]
 pub struct Message {
     pub id: String,
     pub cli_id: String,
@@ -230,6 +321,8 @@ pub struct Message {
     /// Nội dung JSON gốc (để chuyển tiếp đúng loại tin).
     pub raw: String,
     pub attachment: Option<Attachment>,
+    /// Trích dẫn (`quote` / `quoted` / `reply`) đã phân tích sẵn một lần khi nạp tin.
+    pub quote: Option<QuoteMeta>,
     /// (sticker_id, cat_id)
     pub sticker: Option<(i64, i64)>,
     pub starred: bool,
@@ -794,6 +887,13 @@ pub async fn threads() -> Result<Vec<Thread>, String> {
         .map_err(|e| e.to_string())?
 }
 
+fn aux_thread_cache() -> &'static Mutex<(String, Vec<String>, Vec<String>, Vec<String>)> {
+    static AUX_THREAD_CACHE: OnceLock<
+        Mutex<(String, Vec<String>, Vec<String>, Vec<String>)>,
+    > = OnceLock::new();
+    AUX_THREAD_CACHE.get_or_init(|| Mutex::new((String::new(), Vec::new(), Vec::new(), Vec::new())))
+}
+
 async fn threads_inner() -> Result<Vec<Thread>, String> {
     let (threads, pins, hidden_res, archived_res, labels_res) = tokio::join!(
         core().threads(),
@@ -805,11 +905,7 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
     let vals = threads?;
 
     let me_uid = core().current_uid().unwrap_or_default();
-    static AUX_THREAD_CACHE: OnceLock<
-        Mutex<(String, Vec<String>, Vec<String>, Vec<String>)>,
-    > = OnceLock::new();
-    let aux_lock = AUX_THREAD_CACHE
-        .get_or_init(|| Mutex::new((String::new(), Vec::new(), Vec::new(), Vec::new())));
+    let aux_lock = aux_thread_cache();
 
     let pins_ok = pins.is_ok();
     let parsed_pins: Option<Vec<String>> = pins.ok().map(|v| {
@@ -1190,6 +1286,168 @@ fn compact_raw_for_ram(content: String, has_rich: bool) -> String {
     } else {
         content
     }
+}
+
+fn quote_fallback_for_media_type(cli_msg_type: i64, media_type: &str) -> &'static str {
+    match cli_msg_type {
+        31 => "[Tin nhắn thoại]",
+        32 | 37 => "[Hình ảnh]",
+        36 => "[Sticker]",
+        38 => "[Danh thiếp]",
+        40 => "[Liên kết]",
+        43 => "[Vị trí]",
+        44 => "[Video]",
+        46 => "[Tệp]",
+        49 => "[GIF]",
+        52 | 61 => "[Nội dung chia sẻ]",
+        _ => match media_type {
+            "chat.voice" | "chat.voice.msg" | "voice" => "[Tin nhắn thoại]",
+            "chat.photo" | "chat.doodle" | "photo" | "image" => "[Hình ảnh]",
+            "chat.sticker" | "sticker" => "[Sticker]",
+            "chat.contact" | "chat.vcard" | "contact" => "[Danh thiếp]",
+            "chat.recommended" | "chat.link" | "link" => "[Liên kết]",
+            "chat.location" | "chat.location.new" | "location" => "[Vị trí]",
+            "chat.video" | "chat.video.msg" | "video" => "[Video]",
+            "share.file" | "chat.file" | "file" => "[Tệp]",
+            "chat.gif" | "gif" => "[GIF]",
+            "chat.webcontent" | "chat.webcontent.v2" => "[Nội dung chia sẻ]",
+            _ => "",
+        },
+    }
+}
+
+/// Phân tích sẵn thông tin trích dẫn (`quote` / `quoted` / `reply`) từ JSON `content`.
+pub fn parse_quote_meta(content: &Value) -> Option<QuoteMeta> {
+    let raw = content
+        .get("quote")
+        .or_else(|| content.get("quoted"))
+        .or_else(|| content.get("reply"))?;
+    let owned_obj;
+    let obj = match raw {
+        Value::Object(_) => raw,
+        Value::String(s) => {
+            let t = s.trim();
+            if !t.starts_with('{') {
+                return None;
+            }
+            owned_obj = serde_json::from_str::<Value>(t).ok()?;
+            if !owned_obj.is_object() {
+                return None;
+            }
+            &owned_obj
+        }
+        _ => return None,
+    };
+
+    let text = |keys: &[&str]| -> String {
+        for k in keys {
+            if let Some(v) = obj.get(*k) {
+                match v {
+                    Value::String(s) if !s.trim().is_empty() => return s.trim().to_string(),
+                    Value::Number(n) => return n.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        String::new()
+    };
+
+    let owner = text(&["owner", "ownerName", "fromD", "name", "username"]);
+    let owner_id = text(&["ownerId", "fromUid", "qmsgOwner"]);
+    let msg_id = text(&["globalMsgId", "msgId", "qmsgId"]);
+    let cli_id = text(&["cliMsgId", "qmsgCliId", "clientId"]);
+    let cli_msg_type = obj
+        .get("cliMsgType")
+        .or_else(|| obj.get("qmsgType"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
+        .unwrap_or(0);
+    let mut media_type = text(&["mediaType", "cliMsgType", "qmsgType", "msgType"]);
+
+    let att_v: Option<Value> = match obj.get("attach") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            serde_json::from_str::<Value>(s.trim()).ok()
+        }
+        Some(v @ Value::Object(_)) => Some(v.clone()),
+        _ => None,
+    };
+
+    let mut thumb = text(&["thumb"]);
+    if thumb.is_empty() {
+        if let Some(av) = att_v.as_ref() {
+            thumb = av
+                .get("thumb")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        }
+    }
+    if media_type.is_empty() {
+        if let Some(av) = att_v.as_ref() {
+            media_type = av
+                .get("mediaType")
+                .or_else(|| av.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        }
+    }
+
+    let mut msg = text(&["msg", "text", "message", "content", "partialQuote"]);
+    if msg.is_empty() {
+        msg = text(&["title", "description"]);
+    }
+    if msg.is_empty() {
+        if let Some(av) = att_v.as_ref() {
+            msg = av
+                .get("title")
+                .or_else(|| av.get("description"))
+                .or_else(|| av.get("href"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+        }
+    }
+    if msg.is_empty() {
+        let fb = quote_fallback_for_media_type(cli_msg_type, &media_type);
+        if !fb.is_empty() {
+            msg = fb.to_string();
+        }
+    }
+
+    let ts = match obj
+        .get("ts")
+        .or_else(|| obj.get("time"))
+        .or_else(|| obj.get("msgTime"))
+    {
+        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    };
+
+    if owner.is_empty()
+        && owner_id.is_empty()
+        && msg.is_empty()
+        && ts == 0
+        && msg_id.is_empty()
+        && cli_id.is_empty()
+        && thumb.is_empty()
+    {
+        return None;
+    }
+
+    Some(QuoteMeta {
+        owner,
+        owner_id,
+        msg,
+        msg_id,
+        cli_id,
+        ts,
+        thumb,
+        media_type,
+    })
 }
 
 /// Parse JSON content thô thành `Message` cho lớp hiển thị (pub cho test UI).
@@ -1676,6 +1934,11 @@ pub fn message_from_row(v: &Value) -> Message {
     } else {
         extract_mentions(v, &c)
     };
+    let quote = if kind == "chat.undo" {
+        None
+    } else {
+        parse_quote_meta(&c)
+    };
 
     let raw = compact_raw_for_ram(content, rich.is_some());
 
@@ -1697,6 +1960,7 @@ pub fn message_from_row(v: &Value) -> Message {
         kind,
         raw,
         attachment,
+        quote,
         sticker,
         starred: bool_of(v, "starred"),
         reactions,
@@ -1944,12 +2208,26 @@ pub async fn resolve_user_profiles_batch(uids: Vec<String>) -> HashMap<String, U
             if !uid.is_empty() && uid != k {
                 seed_user_mini(&uid, &gid, &nm, &av);
             }
-            let e = out.entry(k.clone()).or_default();
-            if !looks_unresolved_uid_name(&nm, &k) {
-                e.name = nm;
-            }
-            if !av.is_empty() {
-                e.avatar = av;
+            let valid_nm = !looks_unresolved_uid_name(&nm, &k);
+            if valid_nm || !av.is_empty() {
+                let e = out.entry(k.clone()).or_default();
+                if valid_nm {
+                    e.name = nm.clone();
+                }
+                if !av.is_empty() {
+                    e.avatar = av.clone();
+                }
+                for alias in [uid.trim(), gid.trim()] {
+                    if !alias.is_empty() && alias != "0" && alias != k {
+                        let ea = out.entry(alias.to_string()).or_default();
+                        if valid_nm && ea.name.is_empty() {
+                            ea.name = nm.clone();
+                        }
+                        if !av.is_empty() && ea.avatar.is_empty() {
+                            ea.avatar = av.clone();
+                        }
+                    }
+                }
             }
         }
 
@@ -1968,17 +2246,36 @@ pub async fn resolve_user_profiles_batch(uids: Vec<String>) -> HashMap<String, U
                 let nm = str_of(&v, "name");
                 let av = clean_avatar_url(&str_of(&v, "avatar"));
                 let gid = str_of(&v, "global");
+                let uid = str_of(&v, "uid");
                 seed_user_mini(&k, &gid, &nm, &av);
-                let e = out.entry(k.clone()).or_default();
-                if !looks_unresolved_uid_name(&nm, &k) {
-                    e.name = nm;
+                if !uid.is_empty() && uid != k {
+                    seed_user_mini(&uid, &gid, &nm, &av);
                 }
-                if !av.is_empty() {
-                    e.avatar = av;
+                let valid_nm = !looks_unresolved_uid_name(&nm, &k);
+                if valid_nm || !av.is_empty() {
+                    let e = out.entry(k.clone()).or_default();
+                    if valid_nm {
+                        e.name = nm.clone();
+                    }
+                    if !av.is_empty() {
+                        e.avatar = av.clone();
+                    }
+                    for alias in [uid.trim(), gid.trim()] {
+                        if !alias.is_empty() && alias != "0" && alias != k {
+                            let ea = out.entry(alias.to_string()).or_default();
+                            if valid_nm && ea.name.is_empty() {
+                                ea.name = nm.clone();
+                            }
+                            if !av.is_empty() && ea.avatar.is_empty() {
+                                ea.avatar = av.clone();
+                            }
+                        }
+                    }
                 }
             }
         }
 
+        out.retain(|k, m| !looks_unresolved_uid_name(&m.name, k) || !m.avatar.is_empty());
         out
     })
     .await
@@ -2098,6 +2395,10 @@ pub fn prewarm_top_threads(tids: Vec<String>) {
 }
 
 /// Xoá toàn bộ cache trong RAM của tầng UI/API khi đăng xuất hoặc đổi tài khoản.
+pub fn shrink_db_memory() {
+    core().db.shrink_memory();
+}
+
 pub fn clear_all_caches() {
     if let Ok(mut map) = thread_msg_cache().lock() {
         map.clear();
@@ -2135,6 +2436,12 @@ pub fn clear_all_caches() {
             version: 0,
             labels: default_label_palette(),
         };
+    }
+    if let Ok(mut g) = last_online_cache().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = aux_thread_cache().lock() {
+        *g = (String::new(), Vec::new(), Vec::new(), Vec::new());
     }
 }
 
@@ -2242,6 +2549,25 @@ pub async fn history_before(tid: &str, before_ts: i64) -> Result<Vec<Message>, S
         prewarm_older(tid_pw, next_oldest);
     }
     Ok(out)
+}
+
+/// Nạp thêm tin mới hơn mốc `after_ts` (phân trang xuôi sau khi nhảy tìm kiếm FTS5 về quá khứ).
+pub async fn history_newer(tid: &str, after_ts: i64) -> Result<Vec<Message>, String> {
+    let tid_s = tid.to_string();
+    crate::app::tokio_rt()
+        .spawn_blocking(move || {
+            let vals = core().history_local(
+                &tid_s,
+                None,
+                if after_ts > 0 { Some(after_ts) } else { None },
+                OLDER_PAGE_LIMIT as u32,
+            )?;
+            let mut out: Vec<Message> = vals.iter().map(message_from_row).collect();
+            out.sort_by_key(|m| m.ts);
+            Ok::<Vec<Message>, String>(out)
+        })
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Nhảy thẳng tới cửa sổ tin nhắn quanh `target_ts` trong SQLite (`read_conn`),
@@ -2646,9 +2972,31 @@ static LAST_ONLINE_CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, i64)>>
     OnceLock::new();
 
 const PRESENCE_CACHE_TTL_MS: i64 = 90_000;
+const LAST_ONLINE_CACHE_CAP: usize = 2048;
 
 fn last_online_cache() -> &'static Mutex<HashMap<String, (Option<String>, i64)>> {
     LAST_ONLINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_friend_presence_capped(
+    map: &mut HashMap<String, (Option<String>, i64)>,
+    uid: &str,
+    status: Option<String>,
+    now: i64,
+) {
+    if !map.contains_key(uid) && map.len() >= LAST_ONLINE_CACHE_CAP {
+        map.retain(|_, (_, ts)| now.saturating_sub(*ts) <= PRESENCE_CACHE_TTL_MS);
+        if map.len() >= LAST_ONLINE_CACHE_CAP {
+            let mut by_age: Vec<(String, i64)> =
+                map.iter().map(|(k, (_, ts))| (k.clone(), *ts)).collect();
+            by_age.sort_by_key(|(_, ts)| *ts);
+            let evict_n = (map.len() - LAST_ONLINE_CACHE_CAP + 1).max(map.len() / 4);
+            for (k, _) in by_age.into_iter().take(evict_n) {
+                map.remove(&k);
+            }
+        }
+    }
+    map.insert(uid.to_string(), (status, now));
 }
 
 pub fn note_friend_presence(uid: &str, status: Option<String>) {
@@ -2657,7 +3005,7 @@ pub fn note_friend_presence(uid: &str, status: Option<String>) {
     }
     let now = crate::ui::common::now_ms();
     if let Ok(mut g) = last_online_cache().lock() {
-        g.insert(uid.to_string(), (status, now));
+        record_friend_presence_capped(&mut g, uid, status, now);
     }
 }
 
@@ -3212,6 +3560,7 @@ pub async fn poll_lock(poll_id: i64) -> Result<(), String> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HiddenMsgItem {
     pub thread_id: String,
+    pub thread_name: String,
     pub msg_id: String,
     pub cli_id: String,
     pub sender: String,
@@ -3454,6 +3803,7 @@ fn parse_hidden_msg_item(v: Value) -> Option<HiddenMsgItem> {
     let mine = bool_of(&v, "mine") || str_of(&v, "from") == "me";
     Some(HiddenMsgItem {
         thread_id: str_of(&v, "thread_id"),
+        thread_name: str_of(&v, "thread_name"),
         msg_id,
         cli_id,
         sender: str_of(&v, "sender"),
@@ -3636,6 +3986,14 @@ pub fn verify_thread_pin(tid: &str, pin: &str) -> bool {
     core().verify_thread_pin(tid, pin)
 }
 
+/// Kiểm tra PIN hội thoại ẩn trên worker blocking pool (không bao giờ chạy Argon2id trên luồng render 120Hz).
+pub async fn verify_thread_pin_async(tid: String, pin: String) -> bool {
+    crate::app::tokio_rt()
+        .spawn_blocking(move || verify_thread_pin(&tid, &pin))
+        .await
+        .unwrap_or(false)
+}
+
 pub async fn delete_conversation(tid: &str) -> Result<(), String> {
     invalidate_thread_msg_cache(tid);
     core().delete_conversation(tid).await.map(|_| ())
@@ -3787,7 +4145,7 @@ pub fn is_groupable_photo(m: &Message) -> bool {
     if crate::ui::bubbles::sticker_url_hint(att).is_some() {
         return false;
     }
-    crate::ui::bubbles::quote_of(m).is_none()
+    m.quote.is_none() && crate::ui::bubbles::quote_of(m).is_none()
 }
 
 /// Trích xuất `(group_layout_id, id_in_group)` từ JSON content của tin `chat.photo`.
@@ -4699,18 +5057,41 @@ pub async fn group_info(tid: &str) -> GroupInfo {
         let Ok(v) = core().group_info(&tid).await else {
             return GroupInfo::default();
         };
+        let mut seen_uids = std::collections::HashSet::new();
         let members: Vec<GroupMember> = arr_of(&v, "members")
             .iter()
-            .map(|m| {
+            .filter_map(|m| {
+                let uid = str_of(m, "uid").trim().to_string();
+                if uid.is_empty() || uid == "0" || !seen_uids.insert(uid.clone()) {
+                    return None;
+                }
+                let mut name = str_of(m, "name").trim().to_string();
+                let mut avatar = str_of(m, "avatar").trim().to_string();
+                let global = str_of(m, "global").trim().to_string();
+                if looks_unresolved_uid_name(&name, &uid) || avatar.is_empty() {
+                    if let Some(mini) = cached_user_mini(&uid)
+                        .or_else(|| (!global.is_empty()).then(|| cached_user_mini(&global)).flatten())
+                    {
+                        if looks_unresolved_uid_name(&name, &uid) && !mini.name.is_empty() {
+                            name = mini.name;
+                        }
+                        if avatar.is_empty() && !mini.avatar.is_empty() {
+                            avatar = mini.avatar;
+                        }
+                    }
+                }
+                if name.is_empty() {
+                    name = uid.clone();
+                }
                 let gm = GroupMember {
-                    uid: str_of(m, "uid"),
-                    name: str_of(m, "name"),
-                    avatar: str_of(m, "avatar"),
-                    global: str_of(m, "global"),
+                    uid,
+                    name,
+                    avatar,
+                    global,
                     admin: m.get("admin").and_then(|x| x.as_bool()).unwrap_or(false),
                 };
                 seed_user_mini(&gm.uid, &gm.global, &gm.name, &gm.avatar);
-                gm
+                Some(gm)
             })
             .collect();
         let creator_id = {
@@ -7742,7 +8123,10 @@ mod tests {
             text: "caption".into(),
             ..Default::default()
         };
+        assert_eq!(preview_text(&m), "caption");
+        m.text.clear();
         assert_eq!(preview_text(&m), "[Ảnh]");
+        m.text = "caption".into();
         m.kind = "chat.sticker".into();
         assert_eq!(preview_text(&m), "[Sticker]");
         m.kind = "webchat".into();
@@ -8334,6 +8718,13 @@ mod tests {
             lbl.version = 42;
             lbl.labels.clear();
         }
+        note_friend_presence("u_presence_1", Some("online".into()));
+        *aux_thread_cache().lock().unwrap() = (
+            "u_prev".into(),
+            vec!["p1".into()],
+            vec!["h1".into()],
+            vec!["a1".into()],
+        );
 
         clear_all_caches();
 
@@ -8342,6 +8733,8 @@ mod tests {
         assert!(thread_media_cache().lock().unwrap().is_empty());
         assert!(user_mini_cache().lock().unwrap().is_empty());
         assert!(image_cache().lock().unwrap().is_empty());
+        assert!(last_online_cache().lock().unwrap().is_empty());
+        assert!(aux_thread_cache().lock().unwrap().0.is_empty());
         assert_eq!(sticker_sprite_cache().lock().unwrap().len(), 0);
         assert_eq!(emoji_cells_cache().lock().unwrap().len(), 0);
         assert!(emoji_sheet_slot().lock().unwrap().sheet.is_none());
@@ -8462,5 +8855,129 @@ mod tests {
         assert_eq!(doc.lines[0].runs[0].text, "Thông báo");
         assert!(doc.lines[0].runs[0].bold);
         assert_eq!(doc.lines[0].runs[0].color.as_deref(), Some("#db342e"));
+    }
+
+    #[test]
+    fn group_member_index_resolves_uid_and_never_collides_duplicate_display_names() {
+        let members = vec![
+            GroupMember {
+                uid: "1001".into(),
+                global: "G_MINH_1".into(),
+                name: "Minh".into(),
+                avatar: "https://ava/minh1.jpg".into(),
+                admin: true,
+            },
+            GroupMember {
+                uid: "1002".into(),
+                global: "G_MINH_2".into(),
+                name: "Minh".into(),
+                avatar: "https://ava/minh2.jpg".into(),
+                admin: false,
+            },
+            GroupMember {
+                uid: "1003".into(),
+                global: "G_LAN".into(),
+                name: "Lan".into(),
+                avatar: "https://ava/lan.jpg".into(),
+                admin: false,
+            },
+        ];
+
+        let idx = GroupMemberIndex::from_members(&members);
+
+        // 1) Cùng tên "Minh" nhưng khác sender_uid/globalId -> phân biệt chính xác 100%, không bao giờ đụng nhau.
+        assert_eq!(idx.resolve("1001", "Minh").map(|m| m.uid.as_str()), Some("1001"));
+        assert_eq!(idx.resolve("1002", "Minh").map(|m| m.uid.as_str()), Some("1002"));
+        assert_eq!(idx.resolve("G_MINH_2", "Minh").map(|m| m.uid.as_str()), Some("1002"));
+
+        // 2) sender_uid khác rỗng nhưng nằm ngoài danh sách -> trả None (TUYỆT ĐỐI không fallback sang người trùng tên!).
+        assert!(idx.resolve("9999", "Lan").is_none());
+        assert!(idx.resolve("9999", "Minh").is_none());
+
+        // 3) Tin lịch sử cũ mất sender_uid (""): chỉ fallback theo tên khi tên đó là DUY NHẤT trong nhóm.
+        assert!(
+            idx.resolve("", "Minh").is_none(),
+            "2 thành viên trùng tên Minh không được đoán bừa khi thiếu sender_uid"
+        );
+        assert_eq!(idx.resolve("", "Lan").map(|m| m.uid.as_str()), Some("1003"));
+    }
+
+    #[test]
+    fn message_from_row_preparses_quote_meta_and_clears_on_undo() {
+        let row = json!({
+            "msgId": "888",
+            "cliMsgId": "777",
+            "from": "them",
+            "sender": "Bình",
+            "senderUid": "2002",
+            "text": "Đồng ý nhé",
+            "ts": 1_700_000_100_000_i64,
+            "msg_type": "webchat",
+            "content": json!({
+                "text": "Đồng ý nhé",
+                "quote": {
+                    "owner": "An",
+                    "ownerId": "1001",
+                    "msg": "",
+                    "globalMsgId": "555",
+                    "cliMsgId": "444",
+                    "cliMsgType": 32,
+                    "ts": 1_700_000_050_000_i64,
+                    "attach": "{\"thumb\":\"https://cdn.zadn.vn/qthumb.jpg\"}"
+                }
+            }).to_string(),
+        });
+        let m = message_from_row(&row);
+        let q = m.quote.expect("pre-parsed QuoteMeta");
+        assert_eq!(q.owner, "An");
+        assert_eq!(q.owner_id, "1001");
+        assert_eq!(q.msg, "[Hình ảnh]");
+        assert_eq!(q.msg_id, "555");
+        assert_eq!(q.cli_id, "444");
+        assert_eq!(q.ts, 1_700_000_050_000_i64);
+        assert_eq!(q.thumb, "https://cdn.zadn.vn/qthumb.jpg");
+        assert_eq!(q.media_type, "32");
+
+        // Tin thu hồi phải xoá sạch quote để không lộ trích dẫn cũ.
+        let recalled = message_from_row(&json!({
+            "msgId": "888",
+            "msg_type": "chat.undo",
+            "text": "Tin nhắn đã được thu hồi",
+            "content": row["content"].clone(),
+        }));
+        assert!(recalled.quote.is_none());
+    }
+
+    #[test]
+    fn parse_hidden_msg_item_preserves_thread_name_and_presence_cache_is_bounded() {
+        let item = parse_hidden_msg_item(json!({
+            "thread_id": "g_team_01",
+            "thread_name": "Nhóm Kỹ Thuật",
+            "msg_id": "m10",
+            "cli_msg_id": "c10",
+            "sender": "Minh",
+            "text": "Nội dung đã ẩn",
+            "ts": 1_700_000_000_000_i64,
+            "hidden": true,
+            "trashed": false,
+            "msg_type": "webchat",
+            "content": "{}"
+        }))
+        .expect("hidden msg item");
+        assert_eq!(item.thread_id, "g_team_01");
+        assert_eq!(item.thread_name, "Nhóm Kỹ Thuật");
+        assert!(item.hidden);
+
+        let mut map = HashMap::new();
+        for i in 0..(LAST_ONLINE_CACHE_CAP + 200) {
+            record_friend_presence_capped(
+                &mut map,
+                &format!("u_{i}"),
+                Some("online".into()),
+                1_700_000_000_000 + i as i64,
+            );
+            assert!(map.len() <= LAST_ONLINE_CACHE_CAP);
+        }
+        assert!(map.contains_key(&format!("u_{}", LAST_ONLINE_CACHE_CAP + 199)));
     }
 }

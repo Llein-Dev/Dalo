@@ -72,6 +72,7 @@ pub struct LinkItem {
 }
 
 /// Dòng phụ dưới tên: presence 1-1 → "N thành viên" nhóm → nhãn OA → ID.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn identity_sub(t: &api::Thread, group_total: i64) -> String {
     let lang = crate::i18n::current();
     match ProfileKind::of_thread(t) {
@@ -310,6 +311,7 @@ pub fn link_label(url: &str) -> String {
 }
 
 /// Ảnh để lưới panel: chỉ ô có ảnh thật (url/thumb), loại trùng URL.
+#[allow(dead_code)]
 pub fn media_grid(media: &api::Media, cap: usize) -> Vec<api::MediaPhoto> {
     if cap == 0 {
         return Vec::new();
@@ -333,6 +335,7 @@ pub fn media_grid(media: &api::Media, cap: usize) -> Vec<api::MediaPhoto> {
 }
 
 /// Dòng phụ của card người: chính mình → "Đây là bạn", admin → "Quản trị nhóm", còn lại → Thành viên.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn person_sub(uid: &str, admin: bool, me_uid: &str) -> String {
     if !me_uid.is_empty() && uid == me_uid {
         crate::i18n::tr("Đây là bạn", "This is you").to_string()

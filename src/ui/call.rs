@@ -813,6 +813,7 @@ fn render_incoming_group_bar(
         .into_any_element()
 }
 
+#[allow(dead_code)]
 fn render_active_1v1_bar(
     store: &Entity<AppStore>,
     call: &CallUi,
@@ -968,6 +969,7 @@ fn render_active_1v1_bar(
         .into_any_element()
 }
 
+#[allow(dead_code)]
 fn render_active_group_bar(
     store: &Entity<AppStore>,
     grp: &GroupUi,

@@ -4,7 +4,7 @@
 //! `crate::app::spawn_bg(...)` bên trong `cx.spawn(async move |cx: &mut AsyncApp| ...)`,
 //! sau đó cập nhật `Entity<AppStore>` và gọi `cx.notify()`.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui::{App, AsyncApp, Entity};
@@ -24,123 +24,29 @@ fn toast_async(store: &Entity<AppStore>, msg: impl Into<String>, error: bool, cx
     });
 }
 
+fn toast_async_if_sess(
+    store: &Entity<AppStore>,
+    sess_gen: u64,
+    msg: impl Into<String>,
+    error: bool,
+    cx: &mut AsyncApp,
+) {
+    let msg = msg.into();
+    store.update(cx, |s, cx| {
+        if s.logged_in && s.session_gen == sess_gen {
+            s.show_toast(msg, error, cx);
+        }
+    });
+}
+
 fn lang_of(store: &Entity<AppStore>, cx: &AsyncApp) -> crate::i18n::Lang {
     store.read_with(cx, |s, _| s.lang())
 }
 
-/// Nạp lại danh sách hội thoại từ mạng (giữ nguyên `presence` & `last_reaction` đang có).
+/// Nạp lại danh sách hội thoại từ mạng (dùng chung toàn bộ bảo vệ đơn điệu & `session_gen`
+/// với `chat_actions::load_threads_async`).
 pub async fn refresh_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
-    let already_loading = store.read_with(cx, |s, _| s.loading_threads);
-    if already_loading {
-        return;
-    }
-    store.update(cx, |s, cx| {
-        s.loading_threads = true;
-        cx.notify();
-    });
-
-    let res = spawn_bg(async move { api::threads().await }).await;
-    match res {
-        Ok(Ok(mut list)) => {
-            let mut first_to_open: Option<String> = None;
-            let mut active_1v1: Option<String> = None;
-            store.update(cx, |s, cx| {
-                let active = s.active.clone();
-                let prev_presence: HashMap<String, String> = s
-                    .threads
-                    .iter()
-                    .filter(|th| !th.presence.is_empty())
-                    .map(|th| (th.id.clone(), th.presence.clone()))
-                    .collect();
-                let prev_last_ts: HashMap<String, i64> = s
-                    .threads
-                    .iter()
-                    .map(|th| (th.id.clone(), th.last_ts))
-                    .collect();
-                let prev_reactions: HashMap<String, (String, String)> = s
-                    .threads
-                    .iter()
-                    .filter(|th| active.as_deref() != Some(th.id.as_str()))
-                    .filter_map(|th| th.last_reaction.clone().map(|r| (th.id.clone(), r)))
-                    .collect();
-                for th in &mut list {
-                    if th.presence.is_empty() {
-                        if let Some(p) = prev_presence.get(&th.id) {
-                            th.presence = p.clone();
-                        }
-                    }
-                    let prev_ts = prev_last_ts.get(&th.id).copied().unwrap_or(0);
-                    if active.as_deref() != Some(th.id.as_str()) && th.last_ts <= prev_ts {
-                        if let Some(r) = prev_reactions.get(&th.id) {
-                            th.last_reaction = Some(r.clone());
-                        }
-                    }
-                }
-                let active_exists = active
-                    .as_ref()
-                    .map(|a| list.iter().any(|th| &th.id == a))
-                    .unwrap_or(false);
-                active_1v1 = active.as_ref().and_then(|aid| {
-                    list.iter()
-                        .find(|th| &th.id == aid && !th.group && !th.oa && !th.cloud)
-                        .map(|th| th.id.clone())
-                });
-                if active.is_none() {
-                    first_to_open = list
-                        .iter()
-                        .find(|th| !th.hidden)
-                        .or_else(|| list.first())
-                        .map(|f| f.id.clone());
-                } else if !active_exists {
-                    s.active = None;
-                }
-                s.conv_labels = api::cached_labels().labels;
-                let prewarm_ids: Vec<String> = list.iter().take(6).map(|th| th.id.clone()).collect();
-                s.threads = list;
-                s.loading_threads = false;
-                s.sync_unread_badge();
-                api::prewarm_top_threads(prewarm_ids);
-                cx.notify();
-            });
-
-            if let Some(fid) = first_to_open {
-                let st = store.clone();
-                cx.update(|cx| crate::app::chat_actions::select_thread(st, fid, cx));
-            } else if let Some(uid_refresh) = active_1v1 {
-                let st = store.clone();
-                cx.spawn(async move |cx: &mut AsyncApp| {
-                    let uid_bg = uid_refresh.clone();
-                    if let Ok(Some(p)) =
-                        spawn_bg(async move { api::friend_last_online(&uid_bg).await }).await
-                    {
-                        st.update(cx, |s, cx| {
-                            if let Some(th) = s.threads.iter_mut().find(|x| x.id == uid_refresh) {
-                                if th.presence != p {
-                                    th.presence = p;
-                                    cx.notify();
-                                }
-                            }
-                        });
-                    }
-                })
-                .detach();
-            }
-            let st = store.clone();
-            cx.update(|cx| load_notifications_now(st, cx));
-        }
-        Ok(Err(e)) => {
-            store.update(cx, |s, cx| {
-                s.loading_threads = false;
-                s.show_toast(e, true, cx);
-            });
-        }
-        Err(_) => {
-            store.update(cx, |s, cx| {
-                s.loading_threads = false;
-                cx.notify();
-            });
-        }
-    }
+    crate::app::chat_actions::load_threads_async(store, cx).await;
 }
 
 pub fn refresh_threads_now(store: Entity<AppStore>, cx: &mut App) {
@@ -150,13 +56,110 @@ pub fn refresh_threads_now(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Xác thực bất đồng bộ + debounce 150ms cho ô tìm kiếm mã PIN 4 chữ số của trò chuyện ẩn (`[CRIT-05]`).
+pub fn schedule_pin_search_verify(store: Entity<AppStore>, query: String, cx: &mut App) {
+    let q = query.trim().to_string();
+    if q.len() != 4 || !q.bytes().all(|b| b.is_ascii_digit()) {
+        store.update(cx, |s, cx| {
+            let had_any = !s.pin_check_query.is_empty() || !s.pin_matched_tids.is_empty();
+            s.pin_check_query.clear();
+            s.pin_matched_tids.clear();
+            s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
+            if had_any {
+                cx.notify();
+            }
+        });
+        return;
+    }
+
+    let (gen, sess_gen, candidate_tids) = store.update(cx, |s, cx| {
+        s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
+        if s.pin_check_query != q {
+            let had_any = !s.pin_check_query.is_empty() || !s.pin_matched_tids.is_empty();
+            s.pin_check_query.clear();
+            s.pin_matched_tids.clear();
+            if had_any {
+                cx.notify();
+            }
+        }
+        let candidates: Vec<String> = if s.logged_in {
+            s.threads
+                .iter()
+                .filter(|th| {
+                    th.hidden && th.pin_protected && !s.unlocked_hidden.contains(&th.id)
+                })
+                .map(|th| th.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (s.pin_check_gen, s.session_gen, candidates)
+    });
+
+    if candidate_tids.is_empty() {
+        store.update(cx, |s, cx| {
+            if s.logged_in
+                && s.session_gen == sess_gen
+                && s.pin_check_gen == gen
+                && s.search.trim() == q
+            {
+                s.pin_check_query = q;
+                s.pin_matched_tids.clear();
+                cx.notify();
+            }
+        });
+        return;
+    }
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        cx.background_executor()
+            .timer(Duration::from_millis(150))
+            .await;
+        let still_valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen && s.pin_check_gen == gen
+        });
+        if !still_valid {
+            return;
+        }
+        let q_bg = q.clone();
+        let matched: HashSet<String> = spawn_bg(async move {
+            let mut set = HashSet::new();
+            for tid in candidate_tids {
+                if api::verify_thread_pin_async(tid.clone(), q_bg.clone()).await {
+                    set.insert(tid);
+                }
+            }
+            set
+        })
+        .await
+        .unwrap_or_default();
+
+        store.update(cx, |s, cx| {
+            if s.logged_in
+                && s.session_gen == sess_gen
+                && s.pin_check_gen == gen
+                && s.search.trim() == q
+            {
+                s.pin_check_query = q;
+                s.pin_matched_tids = matched;
+                cx.notify();
+            }
+        });
+    })
+    .detach();
+}
+
 // ---------------------------------------------------------------------------
 // Thông tin hội thoại, Đăng nhập QR & Đăng xuất
 // ---------------------------------------------------------------------------
 
 pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
-    let (tid, is_group) = {
+    let (sess_gen, tid, is_group) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(tid) = s.active.clone() else {
             return;
         };
@@ -166,7 +169,7 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
             .find(|th| th.id == tid)
             .map(|th| th.group)
             .unwrap_or(false);
-        (tid, is_group)
+        (s.session_gen, tid, is_group)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
@@ -187,12 +190,16 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
         .await;
         if let Ok((media, pins, reminders, mut group)) = res {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 if s.active.as_deref() == Some(tid.as_str()) {
                     s.media = media;
                     s.pinned = pins;
                     s.reminders = reminders;
                     if is_group {
-                        let has_data = !group.id.is_empty() || !group.members.is_empty() || group.total > 0;
+                        let has_data =
+                            !group.id.is_empty() || !group.members.is_empty() || group.total > 0;
                         if has_data {
                             if group.members.is_empty() {
                                 if let Some(prev) = s.group_info_cache.get(&tid) {
@@ -202,11 +209,11 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
                                 }
                             }
                             s.group_name_draft = group.name.clone();
-                            s.group_info_cache.insert(tid.clone(), group.clone());
-                            s.group_info = group;
+                            s.cache_group_info(tid.clone(), group.clone());
+                            s.set_group_info(group);
                         }
                     } else {
-                        s.group_info = group;
+                        s.set_group_info(group);
                     }
                     cx.notify();
                 }
@@ -220,17 +227,22 @@ pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {
     if store.read(cx).qr_busy {
         return;
     }
-    store.update(cx, |s, cx| {
+    let sess_gen = store.update(cx, |s, cx| {
         let lang = s.lang();
         s.qr_busy = true;
         s.qr_err = false;
         s.qr_image = None;
         s.qr_msg = t(lang, "Đang tạo mã QR…", "Generating QR code…").to_string();
         cx.notify();
+        s.session_gen
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::qr_start().await }).await;
         store.update(cx, |s, cx| {
+            if s.logged_in || s.session_gen != sess_gen {
+                s.qr_busy = false;
+                return;
+            }
             let lang = s.lang();
             match res {
                 Ok(Ok(img)) => {
@@ -259,9 +271,13 @@ pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn cancel_qr(store: Entity<AppStore>, cx: &mut App) {
+    let sess_gen = store.read(cx).session_gen;
     cx.spawn(async move |cx: &mut AsyncApp| {
         let _ = spawn_bg(async move { api::qr_cancel().await }).await;
         store.update(cx, |s, cx| {
+            if s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             let lang = s.lang();
             s.qr_image = None;
             s.qr_msg = t(lang, "Đã huỷ đăng nhập", "Login cancelled").to_string();
@@ -317,6 +333,13 @@ pub fn poll_create_now(
     is_anonymous: bool,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     let q = question.trim().to_string();
     let clean_opts: Vec<String> = options
         .into_iter()
@@ -356,7 +379,10 @@ pub fn poll_create_now(
         .await;
         match res {
             Ok(Ok(_)) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
                     s.poll_modal_open = false;
                     s.poll_prefill = None;
@@ -371,12 +397,15 @@ pub fn poll_create_now(
                         false,
                         cx,
                     );
+                    true
                 });
-                let st = store.clone();
-                cx.update(|cx| crate::app::chat_actions::load_chat_now(st, group_id, cx));
+                if valid {
+                    let st = store.clone();
+                    cx.update(|cx| crate::app::chat_actions::load_chat_now(st, group_id, cx));
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -385,7 +414,7 @@ pub fn poll_create_now(
 /// Copy bình chọn có sẵn → mở modal tạo bình chọn mới đã điền sẵn câu hỏi + các phương án.
 pub fn poll_copy_new(store: Entity<AppStore>, poll: api::PollInfo, cx: &mut App) {
     let pid = poll.poll_id;
-    store.update(cx, |s, cx| {
+    let sess_gen = store.update(cx, |s, cx| {
         let initial = if pid > 0 {
             s.poll_cache.get(&pid).cloned().unwrap_or(poll)
         } else {
@@ -394,13 +423,17 @@ pub fn poll_copy_new(store: Entity<AppStore>, poll: api::PollInfo, cx: &mut App)
         s.poll_prefill = Some(initial);
         s.poll_modal_open = true;
         cx.notify();
+        s.session_gen
     });
     if pid > 0 {
         cx.spawn(async move |cx: &mut AsyncApp| {
             if let Ok(Ok(fresh)) = spawn_bg(async move { api::poll_detail(pid).await }).await {
                 if !fresh.options.is_empty() {
                     store.update(cx, |s, cx| {
-                        s.poll_cache.insert(pid, fresh.clone());
+                        if !s.logged_in || s.session_gen != sess_gen {
+                            return;
+                        }
+                        s.cache_poll_info(pid, fresh.clone());
                         s.poll_prefill = Some(fresh);
                         cx.notify();
                     });
@@ -414,14 +447,14 @@ pub fn poll_copy_new(store: Entity<AppStore>, poll: api::PollInfo, cx: &mut App)
 /// Mở modal chi tiết bình chọn và tự đồng bộ dữ liệu mới nhất từ server + danh sách thành viên nhóm.
 pub fn open_poll_detail(store: Entity<AppStore>, mut state: api::PollModalState, cx: &mut App) {
     let pid = state.poll.poll_id;
-    let need_group_info: Option<String> = store.update(cx, |s, cx| {
+    let (sess_gen, need_group_info) = store.update(cx, |s, cx| {
         if pid > 0 {
             if let Some(cached) = s.poll_cache.get(&pid) {
                 if cached.options.len() >= state.poll.options.len() {
                     state.poll = cached.clone();
                 }
             } else {
-                s.poll_cache.insert(pid, state.poll.clone());
+                s.cache_poll_info(pid, state.poll.clone());
             }
         }
         s.poll_detail_edit = false;
@@ -429,13 +462,15 @@ pub fn open_poll_detail(store: Entity<AppStore>, mut state: api::PollModalState,
         cx.notify();
 
         let tid_now = s.active.clone().unwrap_or_default();
-        let is_group = !tid_now.is_empty()
+        let is_group = s.logged_in
+            && !tid_now.is_empty()
             && s.threads.iter().any(|th| th.id == tid_now && th.group);
-        if is_group && (s.group_info.members.is_empty() || s.group_info.id != tid_now) {
+        let need = if is_group && (s.group_info.members.is_empty() || s.group_info.id != tid_now) {
             Some(tid_now)
         } else {
             None
-        }
+        };
+        (s.session_gen, need)
     });
 
     if let Some(tid_now) = need_group_info {
@@ -445,9 +480,12 @@ pub fn open_poll_detail(store: Entity<AppStore>, mut state: api::PollModalState,
             if let Ok(g) = spawn_bg(async move { api::group_info(&tid_bg).await }).await {
                 if !g.id.is_empty() || !g.members.is_empty() || g.total > 0 {
                     st.update(cx, |s, cx| {
-                        s.group_info_cache.insert(tid_now.clone(), g.clone());
+                        if !s.logged_in || s.session_gen != sess_gen {
+                            return;
+                        }
+                        s.cache_group_info(tid_now.clone(), g.clone());
                         if s.active.as_deref() == Some(tid_now.as_str()) {
-                            s.group_info = g;
+                            s.set_group_info(g);
                             cx.notify();
                         }
                     });
@@ -464,14 +502,21 @@ pub fn open_poll_detail(store: Entity<AppStore>, mut state: api::PollModalState,
 
 /// Làm mới cache 1 bình chọn từ server để cả bubble preview lẫn modal chi tiết đồng bộ tức thì.
 pub fn poll_refresh_cache(store: Entity<AppStore>, poll_id: i64, cx: &mut App) {
-    if poll_id <= 0 {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in || poll_id <= 0 {
         return;
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
         if let Ok(Ok(fresh)) = spawn_bg(async move { api::poll_detail(poll_id).await }).await {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 let changed = s.poll_cache.get(&poll_id) != Some(&fresh);
-                s.poll_cache.insert(poll_id, fresh.clone());
+                s.cache_poll_info(poll_id, fresh.clone());
                 if let Some(modal) = s.poll_detail_modal.as_mut() {
                     if modal.poll.poll_id == poll_id {
                         modal.poll = fresh;
@@ -492,7 +537,10 @@ pub fn poll_vote_now(store: Entity<AppStore>, poll_id: i64, option_ids: Vec<i64>
     if poll_id <= 0 {
         return;
     }
-    let backup: Option<api::PollInfo> = store.update(cx, |s, cx| {
+    let prepared: Option<(u64, Option<api::PollInfo>)> = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let current = s
             .poll_detail_modal
             .as_ref()
@@ -502,7 +550,7 @@ pub fn poll_vote_now(store: Entity<AppStore>, poll_id: i64, option_ids: Vec<i64>
         if let Some(ref cur) = current {
             let mut next = cur.clone();
             api::poll_apply_vote(&mut next, &option_ids);
-            s.poll_cache.insert(poll_id, next.clone());
+            s.cache_poll_info(poll_id, next.clone());
             if let Some(modal) = s.poll_detail_modal.as_mut() {
                 if modal.poll.poll_id == poll_id {
                     modal.poll = next;
@@ -511,8 +559,11 @@ pub fn poll_vote_now(store: Entity<AppStore>, poll_id: i64, option_ids: Vec<i64>
             s.poll_rev = s.poll_rev.wrapping_add(1);
             cx.notify();
         }
-        current
+        Some((s.session_gen, current))
     });
+    let Some((sess_gen, backup)) = prepared else {
+        return;
+    };
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let ids_bg = option_ids.clone();
@@ -527,7 +578,10 @@ pub fn poll_vote_now(store: Entity<AppStore>, poll_id: i64, option_ids: Vec<i64>
         match res {
             Ok(Ok(Some(updated))) => {
                 store.update(cx, |s, cx| {
-                    s.poll_cache.insert(poll_id, updated.clone());
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    s.cache_poll_info(poll_id, updated.clone());
                     if let Some(modal) = s.poll_detail_modal.as_mut() {
                         if modal.poll.poll_id == poll_id {
                             modal.poll = updated;
@@ -539,14 +593,20 @@ pub fn poll_vote_now(store: Entity<AppStore>, poll_id: i64, option_ids: Vec<i64>
             }
             Ok(Ok(None)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     s.poll_rev = s.poll_rev.wrapping_add(1);
                     cx.notify();
                 });
             }
             Ok(Err(err)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     if let Some(prev) = backup {
-                        s.poll_cache.insert(poll_id, prev.clone());
+                        s.cache_poll_info(poll_id, prev.clone());
                         if let Some(modal) = s.poll_detail_modal.as_mut() {
                             if modal.poll.poll_id == poll_id {
                                 modal.poll = prev;
@@ -557,7 +617,7 @@ pub fn poll_vote_now(store: Entity<AppStore>, poll_id: i64, option_ids: Vec<i64>
                     s.show_toast(err, true, cx);
                 });
             }
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -575,7 +635,10 @@ pub fn poll_add_option_now(
     if poll_id <= 0 || trimmed.is_empty() {
         return;
     }
-    let backup: Option<api::PollInfo> = store.update(cx, |s, cx| {
+    let prepared: Option<(u64, Option<api::PollInfo>)> = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let current = s
             .poll_detail_modal
             .as_ref()
@@ -591,7 +654,7 @@ pub fn poll_add_option_now(
                 voted: false,
                 voters: Vec::new(),
             });
-            s.poll_cache.insert(poll_id, next.clone());
+            s.cache_poll_info(poll_id, next.clone());
             if let Some(modal) = s.poll_detail_modal.as_mut() {
                 if modal.poll.poll_id == poll_id {
                     modal.poll = next;
@@ -600,8 +663,11 @@ pub fn poll_add_option_now(
             s.poll_rev = s.poll_rev.wrapping_add(1);
             cx.notify();
         }
-        current
+        Some((s.session_gen, current))
     });
+    let Some((sess_gen, backup)) = prepared else {
+        return;
+    };
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
@@ -615,7 +681,10 @@ pub fn poll_add_option_now(
         match res {
             Ok(Ok(Some(updated))) => {
                 store.update(cx, |s, cx| {
-                    s.poll_cache.insert(poll_id, updated.clone());
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    s.cache_poll_info(poll_id, updated.clone());
                     if let Some(modal) = s.poll_detail_modal.as_mut() {
                         if modal.poll.poll_id == poll_id {
                             modal.poll = updated;
@@ -627,14 +696,20 @@ pub fn poll_add_option_now(
             }
             Ok(Ok(None)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     s.poll_rev = s.poll_rev.wrapping_add(1);
                     cx.notify();
                 });
             }
             Ok(Err(err)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     if let Some(prev) = backup {
-                        s.poll_cache.insert(poll_id, prev.clone());
+                        s.cache_poll_info(poll_id, prev.clone());
                         if let Some(modal) = s.poll_detail_modal.as_mut() {
                             if modal.poll.poll_id == poll_id {
                                 modal.poll = prev;
@@ -645,7 +720,7 @@ pub fn poll_add_option_now(
                     s.show_toast(err, true, cx);
                 });
             }
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -653,7 +728,11 @@ pub fn poll_add_option_now(
 
 /// Khoá bình chọn và cập nhật `poll_cache` + đóng modal chi tiết.
 pub fn poll_lock_now(store: Entity<AppStore>, poll_id: i64, cx: &mut App) {
-    if poll_id <= 0 {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in || poll_id <= 0 {
         return;
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -661,6 +740,9 @@ pub fn poll_lock_now(store: Entity<AppStore>, poll_id: i64, cx: &mut App) {
         match res {
             Ok(Ok(())) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     let lang = s.lang();
                     if let Some(cached) = s.poll_cache.get_mut(&poll_id) {
                         cached.closed = true;
@@ -676,8 +758,8 @@ pub fn poll_lock_now(store: Entity<AppStore>, poll_id: i64, cx: &mut App) {
                     s.show_toast(t(lang, "Đã khoá bình chọn", "Poll closed"), false, cx);
                 });
             }
-            Ok(Err(err)) => toast_async(&store, err, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(err)) => toast_async_if_sess(&store, sess_gen, err, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -689,9 +771,19 @@ pub fn poll_lock_now(store: Entity<AppStore>, poll_id: i64, cx: &mut App) {
 
 /// Nạp profile của mình (`me-v2`): tên + avatar rail đúng người.
 pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         if let Ok(me) = spawn_bg(async move { api::own_profile().await }).await {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 if !me.uid.is_empty() && s.my_uid.is_empty() {
                     s.my_uid = me.uid.clone();
                 }
@@ -710,13 +802,21 @@ pub fn update_own_profile_now(
     dob: String,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::update_own_profile(&name, gender, &dob).await }).await;
         match res {
             Ok(Ok(())) => {
                 let lang = lang_of(&store, cx);
-                toast_async(
+                toast_async_if_sess(
                     &store,
+                    sess_gen,
                     t(lang, "Đã cập nhật hồ sơ cá nhân", "Profile updated"),
                     false,
                     cx,
@@ -724,8 +824,8 @@ pub fn update_own_profile_now(
                 let st = store.clone();
                 cx.update(|cx| load_me(st, cx));
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -739,6 +839,13 @@ pub fn upload_own_avatar_now(
     off_y: f32,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
             api::upload_profile_avatar(&path, zoom, off_x, off_y).await?;
@@ -748,6 +855,9 @@ pub fn upload_own_avatar_now(
         match res {
             Ok(Ok(fresh)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     let lang = s.lang();
                     if !fresh.uid.is_empty() || !fresh.avatar.is_empty() {
                         s.me = fresh;
@@ -759,8 +869,8 @@ pub fn upload_own_avatar_now(
                     );
                 });
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -775,19 +885,26 @@ pub fn load_contacts_force(store: Entity<AppStore>, cx: &mut App) {
 }
 
 fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
-    if store.read(cx).friends_loading {
-        return;
-    }
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in || s.friends_loading {
+            return None;
+        }
         s.friends_loading = true;
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     let st_bg = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::friends_list_refresh(force).await }).await;
         match res {
             Ok(Ok(list)) => {
                 st_bg.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     if !list.is_empty() {
                         for th in &mut s.threads {
                             if !th.group && !th.oa && !th.cloud {
@@ -809,12 +926,18 @@ fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
             }
             Ok(Err(e)) => {
                 st_bg.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     s.friends_loading = false;
                     s.show_toast(e, true, cx);
                 });
             }
             Err(e) => {
                 st_bg.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     s.friends_loading = false;
                     s.show_toast(e.to_string(), true, cx);
                 });
@@ -826,13 +949,17 @@ fn load_contacts_inner(store: Entity<AppStore>, force: bool, cx: &mut App) {
 }
 
 pub fn load_friend_requests_now(store: Entity<AppStore>, cx: &mut App) {
-    if store.read(cx).reqs_loading {
-        return;
-    }
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in || s.reqs_loading {
+            return None;
+        }
         s.reqs_loading = true;
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
             tokio::join!(
@@ -842,7 +969,10 @@ pub fn load_friend_requests_now(store: Entity<AppStore>, cx: &mut App) {
         })
         .await;
         if let Ok((inc, sent)) = res {
-            store.update(cx, |s, cx| {
+            let valid = store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return false;
+                }
                 if let Ok(list) = inc {
                     s.incoming_reqs = list;
                 }
@@ -851,11 +981,17 @@ pub fn load_friend_requests_now(store: Entity<AppStore>, cx: &mut App) {
                 }
                 s.reqs_loading = false;
                 cx.notify();
+                true
             });
-            let st = store.clone();
-            cx.update(|cx| load_notifications_now(st, cx));
+            if valid {
+                let st = store.clone();
+                cx.update(|cx| load_notifications_now(st, cx));
+            }
         } else {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 s.reqs_loading = false;
                 cx.notify();
             });
@@ -865,27 +1001,29 @@ pub fn load_friend_requests_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
-    let (my_name, threads, incoming_reqs, need_state) = {
-        let s = store.read(cx);
-        if s.notifs_loading {
-            return;
+    let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in || s.notifs_loading {
+            return None;
         }
+        s.notifs_loading = true;
         let my_name = if !s.me.name.trim().is_empty() {
             s.me.name.clone()
         } else {
             s.account.clone()
         };
-        (
+        let out = (
+            s.session_gen,
             my_name,
             s.threads.clone(),
             s.incoming_reqs.clone(),
             !s.notifs_state_loaded,
-        )
-    };
-    store.update(cx, |s, cx| {
-        s.notifs_loading = true;
+        );
         cx.notify();
+        Some(out)
     });
+    let Some((sess_gen, my_name, threads, incoming_reqs, need_state)) = prepared else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
             let persisted = if need_state {
@@ -902,10 +1040,13 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
         })
         .await;
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             if let Ok((items, persisted)) = res {
                 if let Some((seen_ts, read_ids)) = persisted {
                     s.notifs_seen_ts = s.notifs_seen_ts.max(seen_ts);
-                    s.notifs_read_ids.extend(read_ids);
+                    s.extend_notif_read_ids(read_ids);
                     s.notifs_state_loaded = true;
                 }
                 s.notifications = items;
@@ -931,6 +1072,13 @@ pub fn open_direct_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
 }
 
 pub fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
             let friends = api::friends_list().await;
@@ -943,6 +1091,9 @@ pub fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
         .await;
         if let Ok((friends, inc, sent)) = res {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 if let Ok(list) = friends {
                     s.friends = list;
                 }
@@ -960,12 +1111,22 @@ pub fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn accept_friend_now(store: Entity<AppStore>, uid: String, name: String, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let uid_bg = uid.clone();
         let res = spawn_bg(async move { api::accept_friend(&uid_bg).await }).await;
         match res {
             Ok(Ok(())) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let accepted_avatar = s
                         .incoming_reqs
                         .iter()
@@ -989,7 +1150,11 @@ pub fn accept_friend_now(store: Entity<AppStore>, uid: String, name: String, cx:
                         format!("Đã đồng ý kết bạn với {name}")
                     };
                     s.show_toast(msg, false, cx);
+                    true
                 });
+                if !valid {
+                    return;
+                }
                 let st = store.clone();
                 cx.update(|cx| load_contacts_now(st, cx));
                 refresh_threads_async(store.clone(), cx).await;
@@ -998,22 +1163,37 @@ pub fn accept_friend_now(store: Entity<AppStore>, uid: String, name: String, cx:
                 })
                 .await;
                 let st2 = store.clone();
-                cx.update(|cx| refresh_friends_silent(st2, cx));
+                cx.update(|cx| {
+                    let s = st2.read(cx);
+                    if s.logged_in && s.session_gen == sess_gen {
+                        refresh_friends_silent(st2, cx);
+                    }
+                });
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn reject_friend_now(store: Entity<AppStore>, uid: String, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let uid_bg = uid.clone();
         let res = spawn_bg(async move { api::reject_friend(&uid_bg).await }).await;
         match res {
             Ok(Ok(())) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     s.incoming_reqs.retain(|r| r.uid != uid);
                     let lang = s.lang();
                     s.show_toast(
@@ -1025,24 +1205,37 @@ pub fn reject_friend_now(store: Entity<AppStore>, uid: String, cx: &mut App) {
                         false,
                         cx,
                     );
+                    true
                 });
-                let st = store.clone();
-                cx.update(|cx| load_notifications_now(st, cx));
+                if valid {
+                    let st = store.clone();
+                    cx.update(|cx| load_notifications_now(st, cx));
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn undo_friend_req_now(store: Entity<AppStore>, uid: String, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let uid_bg = uid.clone();
         let res = spawn_bg(async move { api::undo_friend_request(&uid_bg).await }).await;
         match res {
             Ok(Ok(())) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     s.sent_reqs.retain(|r| r.uid != uid);
                     let lang = s.lang();
                     s.show_toast(
@@ -1056,8 +1249,8 @@ pub fn undo_friend_req_now(store: Entity<AppStore>, uid: String, cx: &mut App) {
                     );
                 });
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1070,6 +1263,13 @@ pub fn send_friend_req_now(
     msg: String,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::send_friend_request(&uid, &msg).await }).await;
         match res {
@@ -1080,24 +1280,39 @@ pub fn send_friend_req_now(
                 } else {
                     format!("Đã gửi lời mời kết bạn tới {name}")
                 };
-                toast_async(&store, text, false, cx);
+                toast_async_if_sess(&store, sess_gen, text, false, cx);
                 let st = store.clone();
-                cx.update(|cx| load_friend_requests_now(st, cx));
+                cx.update(|cx| {
+                    let s = st.read(cx);
+                    if s.logged_in && s.session_gen == sess_gen {
+                        load_friend_requests_now(st, cx);
+                    }
+                });
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn remove_friend_now(store: Entity<AppStore>, uid: String, name: String, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let uid_bg = uid.clone();
         let res = spawn_bg(async move { api::remove_friend(&uid_bg).await }).await;
         match res {
             Ok(Ok(())) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     s.friends.retain(|f| f.uid != uid);
                     let text = if s.lang().is_en() {
                         format!("Unfriended {name}")
@@ -1107,14 +1322,21 @@ pub fn remove_friend_now(store: Entity<AppStore>, uid: String, name: String, cx:
                     s.show_toast(text, false, cx);
                 });
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn block_friend_now(store: Entity<AppStore>, uid: String, block: bool, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::set_block_friend(&uid, block).await }).await;
         match res {
@@ -1125,16 +1347,23 @@ pub fn block_friend_now(store: Entity<AppStore>, uid: String, block: bool, cx: &
                 } else {
                     t(lang, "Đã bỏ chặn người dùng", "User unblocked")
                 };
-                toast_async(&store, msg, false, cx);
+                toast_async_if_sess(&store, sess_gen, msg, false, cx);
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn block_feed_now(store: Entity<AppStore>, uid: String, block: bool, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::set_block_feed(&uid, block).await }).await;
         match res {
@@ -1145,10 +1374,10 @@ pub fn block_feed_now(store: Entity<AppStore>, uid: String, block: bool, cx: &mu
                 } else {
                     t(lang, "Đã bỏ chặn xem Nhật ký", "Unblocked Moments")
                 };
-                toast_async(&store, msg, false, cx);
+                toast_async_if_sess(&store, sess_gen, msg, false, cx);
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1164,6 +1393,13 @@ pub fn create_group_now(
     members: Vec<String>,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     if members.len() < 2 {
         store.update(cx, |s, cx| {
             let lang = s.lang();
@@ -1183,19 +1419,31 @@ pub fn create_group_now(
         let res = spawn_bg(async move { api::create_group(&name, &members).await }).await;
         match res {
             Ok(Ok(gid)) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
                     s.create_group_open = false;
                     s.show_toast(t(lang, "Đã tạo nhóm mới", "New group created"), false, cx);
+                    true
                 });
+                if !valid {
+                    return;
+                }
                 refresh_threads_async(store.clone(), cx).await;
                 if !gid.is_empty() {
                     let st = store.clone();
-                    cx.update(|cx| open_direct_chat(st, gid, cx));
+                    cx.update(|cx| {
+                        let s = st.read(cx);
+                        if s.logged_in && s.session_gen == sess_gen {
+                            open_direct_chat(st, gid, cx);
+                        }
+                    });
                 }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1207,14 +1455,21 @@ pub fn invite_members_now(
     members: Vec<String>,
     cx: &mut App,
 ) {
-    if gid.is_empty() || members.is_empty() {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in || gid.is_empty() || members.is_empty() {
         return;
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::group_invite_members(&gid, &members).await }).await;
         match res {
             Ok(Ok(())) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
                     s.invite_group_open = false;
                     s.show_toast(
@@ -1222,12 +1477,15 @@ pub fn invite_members_now(
                         false,
                         cx,
                     );
+                    true
                 });
-                let st = store.clone();
-                cx.update(|cx| load_info_now(st, cx));
+                if valid {
+                    let st = store.clone();
+                    cx.update(|cx| load_info_now(st, cx));
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1240,6 +1498,13 @@ pub fn group_kick_member_now(
     member_name: String,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res =
             spawn_bg(async move { api::group_remove_members(&gid, &[member_uid]).await }).await;
@@ -1251,24 +1516,39 @@ pub fn group_kick_member_now(
                 } else {
                     format!("Đã mời {member_name} ra khỏi nhóm")
                 };
-                toast_async(&store, msg, false, cx);
+                toast_async_if_sess(&store, sess_gen, msg, false, cx);
                 let st = store.clone();
-                cx.update(|cx| load_info_now(st, cx));
+                cx.update(|cx| {
+                    let s = st.read(cx);
+                    if s.logged_in && s.session_gen == sess_gen {
+                        load_info_now(st, cx);
+                    }
+                });
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn group_leave_now(store: Entity<AppStore>, gid: String, name: String, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let gid_bg = gid.clone();
         let res = spawn_bg(async move { api::group_leave(&gid_bg, false).await }).await;
         match res {
             Ok(Ok(())) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     if s.active.as_deref() == Some(gid.as_str()) {
                         s.active = None;
                         s.show_info = false;
@@ -1279,23 +1559,36 @@ pub fn group_leave_now(store: Entity<AppStore>, gid: String, name: String, cx: &
                         format!("Đã rời nhóm {name}")
                     };
                     s.show_toast(msg, false, cx);
+                    true
                 });
-                refresh_threads_async(store, cx).await;
+                if valid {
+                    refresh_threads_async(store, cx).await;
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn group_disperse_now(store: Entity<AppStore>, gid: String, name: String, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let gid_bg = gid.clone();
         let res = spawn_bg(async move { api::group_disperse(&gid_bg).await }).await;
         match res {
             Ok(Ok(())) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     s.group_popup_open = false;
                     s.group_popup_settings = false;
                     if s.active.as_deref() == Some(gid.as_str()) {
@@ -1308,11 +1601,14 @@ pub fn group_disperse_now(store: Entity<AppStore>, gid: String, name: String, cx
                         format!("Đã giải tán nhóm {name}")
                     };
                     s.show_toast(msg, false, cx);
+                    true
                 });
-                refresh_threads_async(store, cx).await;
+                if valid {
+                    refresh_threads_async(store, cx).await;
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1325,20 +1621,27 @@ pub fn update_group_settings_now(
     next: api::GroupSettings,
     cx: &mut App,
 ) {
-    let prev = store.update(cx, |s, cx| {
+    let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let prev = s.group_info.settings.clone();
         s.group_info.settings = next.clone();
         cx.notify();
-        prev
+        Some((s.session_gen, prev))
     });
+    let Some((sess_gen, prev)) = prepared else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let gid_bg = gid.clone();
         let res = spawn_bg(async move { api::update_group_settings(&gid_bg, &next).await }).await;
         match res {
             Ok(Ok(())) => {
                 let lang = lang_of(&store, cx);
-                toast_async(
+                toast_async_if_sess(
                     &store,
+                    sess_gen,
                     t(lang, "Đã cập nhật cài đặt nhóm", "Group settings updated"),
                     false,
                     cx,
@@ -1346,6 +1649,9 @@ pub fn update_group_settings_now(
             }
             Ok(Err(e)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     if s.group_info.id == gid {
                         s.group_info.settings = prev;
                     }
@@ -1354,6 +1660,9 @@ pub fn update_group_settings_now(
             }
             Err(e) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     if s.group_info.id == gid {
                         s.group_info.settings = prev;
                     }
@@ -1367,12 +1676,18 @@ pub fn update_group_settings_now(
 
 /// Bật/tắt link tham gia nhóm trong Quản lý nhóm.
 pub fn toggle_group_link_now(store: Entity<AppStore>, gid: String, enabled: bool, cx: &mut App) {
-    let prev = store.update(cx, |s, cx| {
+    let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let prev = s.group_info.settings.enable_link;
         s.group_info.settings.enable_link = enabled;
         cx.notify();
-        prev
+        Some((s.session_gen, prev))
     });
+    let Some((sess_gen, prev)) = prepared else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let gid_bg = gid.clone();
         let res =
@@ -1389,10 +1704,13 @@ pub fn toggle_group_link_now(store: Entity<AppStore>, gid: String, enabled: bool
                         "Group invite link disabled",
                     )
                 };
-                toast_async(&store, msg, false, cx);
+                toast_async_if_sess(&store, sess_gen, msg, false, cx);
             }
             Ok(Err(e)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     if s.group_info.id == gid {
                         s.group_info.settings.enable_link = prev;
                     }
@@ -1401,6 +1719,9 @@ pub fn toggle_group_link_now(store: Entity<AppStore>, gid: String, enabled: bool
             }
             Err(e) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     if s.group_info.id == gid {
                         s.group_info.settings.enable_link = prev;
                     }
@@ -1414,7 +1735,13 @@ pub fn toggle_group_link_now(store: Entity<AppStore>, gid: String, enabled: bool
 
 /// Mở hộp thoại chọn ảnh và đổi ảnh đại diện nhóm (`/api/group/upavatar`).
 pub fn pick_and_upload_group_avatar(store: Entity<AppStore>, gid: String, cx: &mut App) {
-    let lang = store.read(cx).lang();
+    let (logged_in, sess_gen, lang) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen, s.lang())
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let title = t(lang, "Chọn ảnh đại diện nhóm", "Choose group avatar").to_string();
         let filter_label = t(lang, "Hình ảnh", "Images").to_string();
@@ -1430,8 +1757,16 @@ pub fn pick_and_upload_group_avatar(store: Entity<AppStore>, gid: String, cx: &m
         let Ok(Some(path)) = picked else {
             return;
         };
-        toast_async(
+        let still_valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !still_valid {
+            return;
+        }
+        toast_async_if_sess(
             &store,
+            sess_gen,
             t(lang, "Đang cập nhật ảnh nhóm…", "Updating group avatar…"),
             false,
             cx,
@@ -1440,11 +1775,17 @@ pub fn pick_and_upload_group_avatar(store: Entity<AppStore>, gid: String, cx: &m
         let res = spawn_bg(async move { api::upload_group_avatar(&gid_bg, &path).await }).await;
         match res {
             Ok(Ok(new_url)) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
                     if !new_url.is_empty() {
                         if s.group_info.id == gid {
                             s.group_info.avatar = new_url.clone();
+                        }
+                        if let Some(cached) = s.group_info_cache.get_mut(&gid) {
+                            cached.avatar = new_url.clone();
                         }
                         if let Some(th) = s.threads.iter_mut().find(|x| x.id == gid) {
                             th.avatar = new_url;
@@ -1455,13 +1796,16 @@ pub fn pick_and_upload_group_avatar(store: Entity<AppStore>, gid: String, cx: &m
                         false,
                         cx,
                     );
+                    true
                 });
-                let st = store.clone();
-                cx.update(|cx| load_info_now(st, cx));
-                refresh_threads_async(store, cx).await;
+                if valid {
+                    let st = store.clone();
+                    cx.update(|cx| load_info_now(st, cx));
+                    refresh_threads_async(store, cx).await;
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1561,6 +1905,13 @@ pub fn conv_now(store: Entity<AppStore>, kind: &'static str, on: bool, cx: &mut 
 
 /// Ẩn hội thoại kèm tuỳ chọn mật mã 4 chữ số (chuẩn Zalo gốc).
 pub fn hide_conv_now(store: Entity<AppStore>, tid: String, pin: Option<String>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     match pin.as_deref() {
         Some(p) if !p.trim().is_empty() => {
             let p = p.trim().to_string();
@@ -1569,17 +1920,43 @@ pub fn hide_conv_now(store: Entity<AppStore>, tid: String, pin: Option<String>, 
                 let tid_bg = tid.clone();
                 let res = spawn_bg(async move {
                     api::set_hidden_chat_pin(&p_bg).await?;
-                    api::set_thread_pin(&tid_bg, Some(&p_bg))?;
+                    tokio::task::spawn_blocking(move || api::set_thread_pin(&tid_bg, Some(&p_bg)))
+                        .await
+                        .map_err(|e| e.to_string())??;
                     Ok::<(), String>(())
                 })
                 .await;
                 match res {
                     Ok(Ok(())) => {
                         let st = store.clone();
-                        cx.update(|cx| conv_for_thread(st, tid, "hide", true, cx));
+                        cx.update(|cx| {
+                            let cur_search = st.update(cx, |s, _cx| {
+                                if !s.logged_in || s.session_gen != sess_gen {
+                                    return None;
+                                }
+                                s.unlocked_hidden.remove(&tid);
+                                if let Some(th) = s.threads.iter_mut().find(|x| x.id == tid) {
+                                    th.pin_protected = true;
+                                }
+                                if s.active.as_deref() == Some(tid.as_str()) {
+                                    s.active = None;
+                                    s.show_info = false;
+                                }
+                                s.pin_check_query.clear();
+                                s.pin_matched_tids.clear();
+                                s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
+                                Some(s.search.clone())
+                            });
+                            if let Some(search_q) = cur_search {
+                                conv_for_thread(st.clone(), tid, "hide", true, cx);
+                                if search_q.trim().len() == 4 {
+                                    schedule_pin_search_verify(st, search_q, cx);
+                                }
+                            }
+                        });
                     }
-                    Ok(Err(e)) => toast_async(&store, e, true, cx),
-                    Err(e) => toast_async(&store, e.to_string(), true, cx),
+                    Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+                    Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
                 }
             })
             .detach();
@@ -1587,9 +1964,17 @@ pub fn hide_conv_now(store: Entity<AppStore>, tid: String, pin: Option<String>, 
         _ => {
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let tid_bg = tid.clone();
-                let _ = spawn_bg(async move { api::set_thread_pin(&tid_bg, None) }).await;
+                let _ = spawn_bg(async move {
+                    tokio::task::spawn_blocking(move || api::set_thread_pin(&tid_bg, None)).await
+                })
+                .await;
                 let st = store.clone();
-                cx.update(|cx| conv_for_thread(st, tid, "hide", true, cx));
+                cx.update(|cx| {
+                    let s = st.read(cx);
+                    if s.logged_in && s.session_gen == sess_gen {
+                        conv_for_thread(st, tid, "hide", true, cx);
+                    }
+                });
             })
             .detach();
         }
@@ -1598,24 +1983,47 @@ pub fn hide_conv_now(store: Entity<AppStore>, tid: String, pin: Option<String>, 
 
 /// Bỏ ẩn hội thoại + xoá mật mã kèm theo (nếu có).
 pub fn unhide_conv_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         s.unlocked_hidden.remove(&tid);
+        s.pin_matched_tids.remove(&tid);
         if let Some(th) = s.threads.iter_mut().find(|x| x.id == tid) {
             th.pin_protected = false;
         }
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let _ = spawn_bg(async move { api::set_thread_pin(&tid_bg, None) }).await;
+        let _ = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || api::set_thread_pin(&tid_bg, None)).await
+        })
+        .await;
         let st = store.clone();
-        cx.update(|cx| conv_for_thread(st, tid, "hide", false, cx));
+        cx.update(|cx| {
+            let s = st.read(cx);
+            if s.logged_in && s.session_gen == sess_gen {
+                conv_for_thread(st, tid, "hide", false, cx);
+            }
+        });
     })
     .detach();
 }
 
 /// Đặt lại mã PIN 4 chữ số cho trò chuyện ẩn (hoặc truyền chuỗi rỗng để xoá PIN cục bộ).
 pub fn reset_hidden_chat_pin_now(store: Entity<AppStore>, new_pin: String, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     let trimmed = new_pin.trim().to_string();
     if !trimmed.is_empty()
         && (trimmed.len() != 4 || !trimmed.chars().all(|c| c.is_ascii_digit()))
@@ -1651,25 +2059,53 @@ pub fn reset_hidden_chat_pin_now(store: Entity<AppStore>, new_pin: String, cx: &
         let res = spawn_bg(async move {
             if let Some(ref p) = pin_opt {
                 api::set_hidden_chat_pin(p).await?;
-                for tid in &tids_bg {
-                    api::set_thread_pin(tid, Some(p))?;
-                }
+                let p_blk = p.clone();
+                tokio::task::spawn_blocking(move || {
+                    for tid in &tids_bg {
+                        api::set_thread_pin(tid, Some(&p_blk))?;
+                    }
+                    Ok::<(), String>(())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
             } else {
-                for tid in &tids_bg {
-                    let _ = api::set_thread_pin(tid, None);
-                }
+                tokio::task::spawn_blocking(move || {
+                    for tid in &tids_bg {
+                        let _ = api::set_thread_pin(tid, None);
+                    }
+                })
+                .await
+                .map_err(|e| e.to_string())?;
             }
             Ok::<bool, String>(pin_opt.is_some())
         })
         .await;
         match res {
             Ok(Ok(has_pin)) => {
-                store.update(cx, |s, cx| {
+                let search_opt = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return None;
+                    }
                     let lang = s.lang();
                     s.unlocked_hidden.clear();
+                    s.pin_check_query.clear();
+                    s.pin_matched_tids.clear();
+                    s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
                     for th in &mut s.threads {
                         if th.hidden || th.pin_protected {
                             th.pin_protected = has_pin && th.hidden;
+                        }
+                    }
+                    if has_pin {
+                        if let Some(aid) = s.active.clone() {
+                            let active_locked = s
+                                .threads
+                                .iter()
+                                .any(|th| th.id == aid && th.hidden && th.pin_protected);
+                            if active_locked {
+                                s.active = None;
+                                s.show_info = false;
+                            }
                         }
                     }
                     let msg = if has_pin {
@@ -1686,11 +2122,19 @@ pub fn reset_hidden_chat_pin_now(store: Entity<AppStore>, new_pin: String, cx: &
                         )
                     };
                     s.show_toast(msg, false, cx);
+                    Some(s.search.clone())
                 });
+                let Some(cur_search) = search_opt else {
+                    return;
+                };
+                if cur_search.trim().len() == 4 {
+                    let st = store.clone();
+                    cx.update(|cx| schedule_pin_search_verify(st, cur_search, cx));
+                }
                 refresh_threads_async(store, cx).await;
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1703,7 +2147,10 @@ pub fn conv_for_thread(
     on: bool,
     cx: &mut App,
 ) {
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         if kind == "pin" && on {
             for item in s.threads.iter_mut() {
                 if let Some(ord) = item.pin_order {
@@ -1727,11 +2174,22 @@ pub fn conv_for_thread(
         api::sort_threads(&mut s.threads);
         s.sync_unread_badge();
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let res = spawn_bg(async move { api::conv(&tid_bg, kind, on).await }).await;
+        let still_valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !still_valid {
+            return;
+        }
         match res {
             Ok(Ok(())) => {
                 let lang = lang_of(&store, cx);
@@ -1748,17 +2206,17 @@ pub fn conv_for_thread(
                     ("unread", false) => t(lang, "Đã đánh dấu đã đọc", "Marked as read"),
                     _ => t(lang, "Đã cập nhật", "Updated"),
                 };
-                toast_async(&store, msg, false, cx);
+                toast_async_if_sess(&store, sess_gen, msg, false, cx);
                 refresh_threads_async(store.clone(), cx).await;
                 let st = store.clone();
                 cx.update(|cx| load_info_now(st, cx));
             }
             Ok(Err(e)) => {
-                toast_async(&store, e, true, cx);
+                toast_async_if_sess(&store, sess_gen, e, true, cx);
                 refresh_threads_async(store, cx).await;
             }
             Err(e) => {
-                toast_async(&store, e.to_string(), true, cx);
+                toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx);
                 refresh_threads_async(store, cx).await;
             }
         }
@@ -1774,27 +2232,41 @@ pub fn mute_thread_duration(
     label: &'static str,
     cx: &mut App,
 ) {
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         if let Some(th) = s.threads.iter_mut().find(|x| x.id == tid) {
             th.muted = mute;
         }
         s.sync_unread_badge();
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res =
             spawn_bg(async move { api::set_mute_duration(&tid, mute, duration_sec).await }).await;
+        let still_valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !still_valid {
+            return;
+        }
         match res {
             Ok(Ok(())) => {
-                toast_async(&store, label, false, cx);
+                toast_async_if_sess(&store, sess_gen, label, false, cx);
                 refresh_threads_async(store, cx).await;
             }
             Ok(Err(e)) => {
-                toast_async(&store, e, true, cx);
+                toast_async_if_sess(&store, sess_gen, e, true, cx);
                 refresh_threads_async(store, cx).await;
             }
             Err(e) => {
-                toast_async(&store, e.to_string(), true, cx);
+                toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx);
                 refresh_threads_async(store, cx).await;
             }
         }
@@ -1809,6 +2281,13 @@ pub fn toggle_thread_label_now(
     label_id: i64,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let res =
@@ -1817,6 +2296,9 @@ pub fn toggle_thread_label_now(
         match res {
             Ok(Ok(state)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     let lang = s.lang();
                     s.conv_labels = state.labels;
                     if let Some(th) = s.threads.iter_mut().find(|x| x.id == tid) {
@@ -1837,20 +2319,30 @@ pub fn toggle_thread_label_now(
                     );
                 });
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn delete_thread_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let res = spawn_bg(async move { api::delete_conversation(&tid_bg).await }).await;
         match res {
             Ok(Ok(())) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
                     if s.active.as_deref() == Some(tid.as_str()) {
                         s.active = None;
@@ -1865,11 +2357,14 @@ pub fn delete_thread_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
                         false,
                         cx,
                     );
+                    true
                 });
-                refresh_threads_async(store, cx).await;
+                if valid {
+                    refresh_threads_async(store, cx).await;
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1882,6 +2377,13 @@ pub fn add_user_to_group_now(
     group_name: String,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res =
             spawn_bg(async move { api::group_invite_members(&group_id, &[uid]).await }).await;
@@ -1893,45 +2395,64 @@ pub fn add_user_to_group_now(
                 } else {
                     format!("Đã thêm vào nhóm {group_name}")
                 };
-                toast_async(&store, msg, false, cx);
+                toast_async_if_sess(&store, sess_gen, msg, false, cx);
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
-    let (tid, alias) = {
+    let (sess_gen, tid, alias) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (tid, s.alias.trim().to_string())
+        (s.session_gen, tid, s.alias.trim().to_string())
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::set_alias(&tid, &alias).await }).await;
+        let still_valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !still_valid {
+            return;
+        }
         match res {
             Ok(Ok(())) => {
                 let lang = lang_of(&store, cx);
-                toast_async(&store, t(lang, "Đã lưu biệt danh", "Alias saved"), false, cx);
+                toast_async_if_sess(
+                    &store,
+                    sess_gen,
+                    t(lang, "Đã lưu biệt danh", "Alias saved"),
+                    false,
+                    cx,
+                );
                 refresh_threads_async(store, cx).await;
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn rename_group_now(store: Entity<AppStore>, cx: &mut App) {
-    let (tid, name) = {
+    let (sess_gen, tid, name) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (tid, s.group_name_draft.trim().to_string())
+        (s.session_gen, tid, s.group_name_draft.trim().to_string())
     };
     if name.is_empty() {
         store.update(cx, |s, cx| {
@@ -1949,19 +2470,31 @@ pub fn rename_group_now(store: Entity<AppStore>, cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
         let name_bg = name.clone();
-        let res = spawn_bg(async move { api::rename_group(&tid, &name_bg).await }).await;
+        let res = spawn_bg(async move { api::rename_group(&tid_bg, &name_bg).await }).await;
         match res {
             Ok(Ok(_)) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
-                    s.group_info.name = name;
+                    if s.group_info.id == tid {
+                        s.group_info.name = name.clone();
+                    }
+                    if let Some(cached) = s.group_info_cache.get_mut(&tid) {
+                        cached.name = name;
+                    }
                     s.show_toast(t(lang, "Đã đổi tên nhóm", "Group renamed"), false, cx);
+                    true
                 });
-                refresh_threads_async(store, cx).await;
+                if valid {
+                    refresh_threads_async(store, cx).await;
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
@@ -1972,12 +2505,16 @@ pub fn rename_group_now(store: Entity<AppStore>, cx: &mut App) {
 // ---------------------------------------------------------------------------
 
 pub fn reminder_now(store: Entity<AppStore>, cx: &mut App) {
-    let (tid, title, delay_mins) = {
+    let (sess_gen, tid, title, delay_mins) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(tid) = s.active.clone() else {
             return;
         };
         (
+            s.session_gen,
             tid,
             s.reminder_title.trim().to_string(),
             s.reminder_delay_mins.max(1),
@@ -2004,26 +2541,39 @@ pub fn reminder_now(store: Entity<AppStore>, cx: &mut App) {
         .await;
         match res {
             Ok(Ok(list)) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
                     s.reminder_title.clear();
                     if s.active.as_deref() == Some(tid.as_str()) {
                         s.reminders = list;
                     }
                     s.show_toast(t(lang, "Đã tạo nhắc hẹn", "Reminder created"), false, cx);
+                    true
                 });
-                let st = store.clone();
-                cx.update(|cx| load_notifications_now(st, cx));
+                if valid {
+                    let st = store.clone();
+                    cx.update(|cx| load_notifications_now(st, cx));
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn reminder_remove_now(store: Entity<AppStore>, rid: String, cx: &mut App) {
-    let Some(tid) = store.read(cx).active.clone() else {
+    let (sess_gen, tid_opt) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        (s.session_gen, s.active.clone())
+    };
+    let Some(tid) = tid_opt else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -2035,25 +2585,38 @@ pub fn reminder_remove_now(store: Entity<AppStore>, rid: String, cx: &mut App) {
         .await;
         match res {
             Ok(Ok(list)) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
                     if s.active.as_deref() == Some(tid.as_str()) {
                         s.reminders = list;
                     }
                     s.show_toast(t(lang, "Đã xoá nhắc hẹn", "Reminder deleted"), false, cx);
+                    true
                 });
-                let st = store.clone();
-                cx.update(|cx| load_notifications_now(st, cx));
+                if valid {
+                    let st = store.clone();
+                    cx.update(|cx| load_notifications_now(st, cx));
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn unpin_msg_now(store: Entity<AppStore>, topic_id: String, cx: &mut App) {
-    let Some(tid) = store.read(cx).active.clone() else {
+    let (sess_gen, tid_opt) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        (s.session_gen, s.active.clone())
+    };
+    let Some(tid) = tid_opt else {
         return;
     };
     if topic_id.is_empty() {
@@ -2069,6 +2632,9 @@ pub fn unpin_msg_now(store: Entity<AppStore>, topic_id: String, cx: &mut App) {
         match res {
             Ok(Ok(list)) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     let lang = s.lang();
                     if s.active.as_deref() == Some(tid.as_str()) {
                         s.pinned = list;
@@ -2076,24 +2642,31 @@ pub fn unpin_msg_now(store: Entity<AppStore>, topic_id: String, cx: &mut App) {
                     s.show_toast(t(lang, "Đã bỏ ghim tin nhắn", "Message unpinned"), false, cx);
                 });
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn load_todos_now(store: Entity<AppStore>, cx: &mut App) {
-    if store.read(cx).todo_loading {
-        return;
-    }
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in || s.todo_loading {
+            return None;
+        }
         s.todo_loading = true;
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::todo_list().await }).await;
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             match res {
                 Ok(Ok(list)) => s.todos = list,
                 Ok(Err(e)) if e.contains("-69") => {
@@ -2125,6 +2698,13 @@ pub fn todo_create_now(
     tid: Option<String>,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen, me) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen, s.my_uid.clone())
+    };
+    if !logged_in {
+        return;
+    }
     let content = content.trim().to_string();
     if content.is_empty() {
         store.update(cx, |s, cx| {
@@ -2137,7 +2717,6 @@ pub fn todo_create_now(
         });
         return;
     }
-    let me = store.read(cx).my_uid.clone();
     let assignees = if me.is_empty() { vec![] } else { vec![me] };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res =
@@ -2145,58 +2724,96 @@ pub fn todo_create_now(
                 .await;
         match res {
             Ok(Ok(())) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let lang = s.lang();
                     s.todo_draft.clear();
                     s.show_toast(t(lang, "Đã giao việc mới", "Task created"), false, cx);
+                    true
                 });
-                let st = store.clone();
-                cx.update(|cx| load_todos_now(st, cx));
+                if valid {
+                    let st = store.clone();
+                    cx.update(|cx| load_todos_now(st, cx));
+                }
             }
-            Ok(Err(e)) => toast_async(&store, e, true, cx),
-            Err(e) => toast_async(&store, e.to_string(), true, cx),
+            Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
+            Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
         }
     })
     .detach();
 }
 
 pub fn todo_toggle_now(store: Entity<AppStore>, id: String, done: bool, cx: &mut App) {
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         if let Some(item) = s.todos.iter_mut().find(|x| x.id == id) {
             item.done = done;
         }
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::todo_set_done(&id, done).await }).await;
         if let Ok(Err(e)) = res {
-            toast_async(&store, e, true, cx);
+            toast_async_if_sess(&store, sess_gen, e, true, cx);
             let st = store.clone();
-            cx.update(|cx| load_todos_now(st, cx));
+            cx.update(|cx| {
+                let s = st.read(cx);
+                if s.logged_in && s.session_gen == sess_gen {
+                    load_todos_now(st, cx);
+                }
+            });
         }
     })
     .detach();
 }
 
 pub fn todo_delete_now(store: Entity<AppStore>, id: String, cx: &mut App) {
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         s.todos.retain(|x| x.id != id);
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::todo_delete(&id).await }).await;
+        let still_valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !still_valid {
+            return;
+        }
         match res {
             Ok(Ok(())) => {
                 let lang = lang_of(&store, cx);
-                toast_async(&store, t(lang, "Đã xoá công việc", "Task deleted"), false, cx);
+                toast_async_if_sess(
+                    &store,
+                    sess_gen,
+                    t(lang, "Đã xoá công việc", "Task deleted"),
+                    false,
+                    cx,
+                );
             }
             Ok(Err(e)) => {
-                toast_async(&store, e, true, cx);
+                toast_async_if_sess(&store, sess_gen, e, true, cx);
                 let st = store.clone();
                 cx.update(|cx| load_todos_now(st, cx));
             }
             Err(e) => {
-                toast_async(&store, e.to_string(), true, cx);
+                toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx);
                 let st = store.clone();
                 cx.update(|cx| load_todos_now(st, cx));
             }

@@ -309,6 +309,9 @@ impl RootShell {
                 if s.search_open {
                     s.search_open = false;
                     s.search.clear();
+                    s.pin_check_query.clear();
+                    s.pin_matched_tids.clear();
+                    s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
                     s.search_msg_filter = None;
                     s.global_msg_search_hits.clear();
                     cx.notify();

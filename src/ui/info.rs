@@ -63,13 +63,40 @@ fn same_group_id(a: &str, b: &str) -> bool {
 }
 
 fn sorted_members(group: &api::GroupInfo) -> Vec<api::GroupMember> {
-    let mut list = group.members.clone();
+    let mut seen = std::collections::HashSet::new();
+    let mut list: Vec<api::GroupMember> = group
+        .members
+        .iter()
+        .filter(|m| {
+            let uid = m.uid.trim();
+            (!uid.is_empty() && uid != "0" && seen.insert(uid.to_string()))
+                || (uid.is_empty() && !m.name.trim().is_empty())
+        })
+        .map(|m| {
+            let mut gm = m.clone();
+            if api::looks_unresolved_uid_name(&gm.name, &gm.uid) || gm.avatar.is_empty() {
+                if let Some(mini) = api::cached_user_mini(&gm.uid)
+                    .or_else(|| (!gm.global.is_empty()).then(|| api::cached_user_mini(&gm.global)).flatten())
+                {
+                    if api::looks_unresolved_uid_name(&gm.name, &gm.uid) && !mini.name.is_empty() {
+                        gm.name = mini.name;
+                    }
+                    if gm.avatar.is_empty() && !mini.avatar.is_empty() {
+                        gm.avatar = mini.avatar;
+                    }
+                }
+            }
+            gm
+        })
+        .collect();
     list.sort_by(|a, b| {
         let rank = |m: &api::GroupMember| -> u8 {
             if !group.creator_id.is_empty() && m.uid == group.creator_id {
                 0
             } else if m.admin || group.admin_ids.iter().any(|id| id == &m.uid) {
                 1
+            } else if api::looks_unresolved_uid_name(&m.name, &m.uid) {
+                3
             } else {
                 2
             }
@@ -3321,11 +3348,33 @@ struct CachedPersonExtra {
     related_gids: Vec<String>,
 }
 
+const MAX_PERSON_CACHE_ENTRIES: usize = 256;
+
 static PERSON_CACHE: OnceLock<Mutex<HashMap<String, CachedPersonExtra>>> = OnceLock::new();
 static PERSON_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+pub fn clear_person_cache() {
+    if let Some(c) = PERSON_CACHE.get() {
+        if let Ok(mut g) = c.lock() {
+            g.clear();
+        }
+    }
+    if let Some(inf) = PERSON_INFLIGHT.get() {
+        if let Ok(mut g) = inf.lock() {
+            g.clear();
+        }
+    }
+}
+
 fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &mut App) -> CachedPersonExtra {
     if is_self || uid.trim().is_empty() {
+        return CachedPersonExtra::default();
+    }
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
         return CachedPersonExtra::default();
     }
     let cache = PERSON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -3359,19 +3408,28 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
             .await
             .unwrap_or_default();
 
-            if let Ok(mut g) = PERSON_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-            {
-                g.insert(uid_k.clone(), extra);
-            }
-            if let Ok(mut g) = PERSON_INFLIGHT
-                .get_or_init(|| Mutex::new(HashSet::new()))
-                .lock()
-            {
-                g.remove(&uid_k);
-            }
-            st.update(cx, |_, cx| cx.notify());
+            st.update(cx, |s, cx| {
+                if s.session_gen == sess_gen && s.logged_in {
+                    if let Ok(mut g) = PERSON_CACHE
+                        .get_or_init(|| Mutex::new(HashMap::new()))
+                        .lock()
+                    {
+                        if g.len() >= MAX_PERSON_CACHE_ENTRIES && !g.contains_key(&uid_k) {
+                            if let Some(evict_k) = g.keys().next().cloned() {
+                                g.remove(&evict_k);
+                            }
+                        }
+                        g.insert(uid_k.clone(), extra);
+                    }
+                    if let Ok(mut g) = PERSON_INFLIGHT
+                        .get_or_init(|| Mutex::new(HashSet::new()))
+                        .lock()
+                    {
+                        g.remove(&uid_k);
+                    }
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -4965,12 +5023,20 @@ pub fn render_group_card(
                 let can_kick =
                     is_admin && !mem.uid.is_empty() && mem.uid != my_uid && !is_owner_m && !is_adm_m;
 
+                let display_name = if !api::looks_unresolved_uid_name(&mem.name, &mem.uid) {
+                    mem.name.clone()
+                } else {
+                    t(lang, "Thành viên Zalo", "Zalo Member").to_string()
+                };
                 let st_p = store.clone();
-                let mem_c = mem.clone();
+                let mut mem_c = mem.clone();
+                if api::looks_unresolved_uid_name(&mem_c.name, &mem_c.uid) {
+                    mem_c.name = display_name.clone();
+                }
                 let st_k = store.clone();
                 let gid_k = gid.clone();
                 let muid_k = mem.uid.clone();
-                let mname_k = mem.name.clone();
+                let mname_k = display_name.clone();
 
                 let mut row = div()
                     .id(SharedString::from(format!("gc-mfull-{mi}")))
@@ -4989,7 +5055,7 @@ pub fn render_group_card(
                         social_actions::open_person_card(st_p.clone(), mem_c.clone(), cx);
                     })
                     .child(render_avatar(
-                        store, &mem.avatar, &mem.name, 32.0, false, pal, cx,
+                        store, &mem.avatar, &display_name, 32.0, false, pal, cx,
                     ))
                     .child(
                         div()
@@ -4999,7 +5065,7 @@ pub fn render_group_card(
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(pal.text)
                             .truncate()
-                            .child(mem.name.clone()),
+                            .child(display_name),
                     );
 
                 if is_owner_m {

@@ -56,6 +56,9 @@ pub fn msg_richness(m: &api::Message) -> usize {
     if m.attachment.is_some() || m.sticker.is_some() || m.rich.is_some() || m.rtf.is_some() {
         score += 20;
     }
+    if m.quote.is_some() {
+        score += 12;
+    }
     if !m.mentions.is_empty() {
         score += 15;
     }
@@ -108,6 +111,9 @@ pub fn merge_duplicate_message(existing: &mut api::Message, incoming: api::Messa
     }
     if winner.attachment.is_none() && other.attachment.is_some() {
         winner.attachment = other.attachment;
+    }
+    if winner.quote.is_none() && other.quote.is_some() {
+        winner.quote = other.quote;
     }
     if winner.sticker.is_none() && other.sticker.is_some() {
         winner.sticker = other.sticker;
@@ -213,11 +219,27 @@ pub fn trim_messages_vec_to_window(list: &mut Vec<api::Message>) -> bool {
 }
 
 pub fn find_msg_pos(list: &[api::Message], msg_id: &str, cli_id: &str, ts: i64) -> Option<usize> {
-    list.iter().position(|m| {
-        (!msg_id.is_empty() && (m.id == msg_id || m.cli_id == msg_id))
-            || (!cli_id.is_empty() && (m.id == cli_id || m.cli_id == cli_id))
-            || (ts > 0 && (m.ts - ts).abs() < 4000)
-    })
+    if !msg_id.is_empty() || !cli_id.is_empty() {
+        if let Some(pos) = list.iter().position(|m| {
+            (!msg_id.is_empty() && (m.id == msg_id || m.cli_id == msg_id))
+                || (!cli_id.is_empty() && (m.id == cli_id || m.cli_id == cli_id))
+        }) {
+            return Some(pos);
+        }
+    }
+    if ts > 0 {
+        if let Some(pos) = list.iter().position(|m| {
+            m.ts == ts
+                && (msg_id.is_empty() || m.id.is_empty() || m.id == msg_id)
+                && (cli_id.is_empty() || m.cli_id.is_empty() || m.cli_id == cli_id)
+        }) {
+            return Some(pos);
+        }
+        if msg_id.is_empty() && cli_id.is_empty() {
+            return list.iter().position(|m| (m.ts - ts).abs() < 4000);
+        }
+    }
+    None
 }
 
 /// Chỉ nhận thread Cloud / "My Documents" thật hoặc `send2me_id`; không fallback về `my_uid`.
@@ -302,6 +324,47 @@ fn msg_at(store: &AppStore, idx: usize) -> Option<api::Message> {
     store.messages.get(idx).cloned()
 }
 
+/// Phân giải UID chủ sở hữu thực sự của tin nhắn cho giao thức Zalo (Reply / Ghim / Xoá):
+/// - Tin của chính mình (`m.mine`): dùng `s.my_uid` (hoặc `s.me.uid`).
+/// - Tin của người khác có `m.sender_uid` hợp lệ: giữ nguyên `m.sender_uid`.
+/// - Tin lịch sử thiếu `sender_uid`: tra `s.group_member_index.resolve` (chỉ nhận tên duy nhất).
+/// - Hội thoại 1-1 (`!is_group`): `tid` chính là UID đối phương nên fallback hợp lệ.
+/// - Hội thoại nhóm (`is_group`): TUYỆT ĐỐI không bao giờ fallback sang `tid` (`group_id`).
+fn resolve_msg_owner_uid_for_protocol(
+    s: &AppStore,
+    tid: &str,
+    is_group: bool,
+    m: &api::Message,
+) -> Option<String> {
+    if m.mine {
+        let uid = if !s.my_uid.trim().is_empty() {
+            s.my_uid.trim()
+        } else {
+            s.me.uid.trim()
+        };
+        return (!uid.is_empty()).then(|| uid.to_string());
+    }
+    let suid = m.sender_uid.trim();
+    if !suid.is_empty() && suid != "0" {
+        return Some(suid.to_string());
+    }
+    if let Some(gm) = s.group_member_index.resolve(&m.sender_uid, &m.sender) {
+        let guid = gm.uid.trim();
+        if !guid.is_empty() && guid != "0" {
+            return Some(guid.to_string());
+        }
+        let gglob = gm.global.trim();
+        if !gglob.is_empty() && gglob != "0" {
+            return Some(gglob.to_string());
+        }
+    }
+    if !is_group {
+        let peer = tid.trim();
+        return (!peer.is_empty() && peer != "0").then(|| peer.to_string());
+    }
+    None
+}
+
 fn build_forward_payload(m: &api::Message) -> (Value, String) {
     let payload = if m.raw.trim_start().starts_with('{') {
         serde_json::from_str::<Value>(&m.raw).unwrap_or_else(|_| json!({ "text": m.text }))
@@ -358,11 +421,24 @@ pub fn load_emoji(store: Entity<AppStore>, cx: &mut App) {
 
 /// Nạp profile tài khoản hiện tại (`me-v2`).
 pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let Ok(me) = spawn_bg(api::own_profile()).await else {
             return;
         };
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            if !me.uid.is_empty() && s.my_uid.is_empty() {
+                s.my_uid = me.uid.clone();
+            }
             s.me = me;
             cx.notify();
         });
@@ -373,19 +449,20 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
 /// Tải danh sách thông báo gần đây (mentions, lời mời kết bạn, nhắc hẹn…).
 pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
     let params = store.update(cx, |s, cx| {
-        if s.notifs_loading {
+        if !s.logged_in || s.notifs_loading {
             return None;
         }
         s.notifs_loading = true;
         cx.notify();
         Some((
+            s.session_gen,
             s.me.name.clone(),
             s.threads.clone(),
             s.incoming_reqs.clone(),
             !s.notifs_state_loaded,
         ))
     });
-    let Some((my_name, threads, incoming_reqs, need_state)) = params else {
+    let Some((sess_gen, my_name, threads, incoming_reqs, need_state)) = params else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -404,10 +481,13 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
         })
         .await;
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             if let Ok((items, persisted)) = res {
                 if let Some((seen_ts, read_ids)) = persisted {
                     s.notifs_seen_ts = s.notifs_seen_ts.max(seen_ts);
-                    s.notifs_read_ids.extend(read_ids);
+                    s.extend_notif_read_ids(read_ids);
                     s.notifs_state_loaded = true;
                 }
                 s.notifications = items;
@@ -441,8 +521,11 @@ pub fn hydrate_threads_local_instant(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
-    let already_has = cx.update(|cx| !store.read(cx).threads.is_empty());
-    if already_has {
+    let (skip, sess_gen) = cx.update(|cx| {
+        let s = store.read(cx);
+        (!s.logged_in || !s.threads.is_empty(), s.session_gen)
+    });
+    if skip {
         return;
     }
     let local = spawn_bg(api::threads_local_instant_async())
@@ -452,15 +535,27 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
         return;
     }
     let first_id = cx.update(|cx| {
-        if !store.read(cx).threads.is_empty() {
+        let (valid, active_none) = {
+            let s = store.read(cx);
+            (
+                s.logged_in && s.session_gen == sess_gen && s.threads.is_empty(),
+                s.active.is_none(),
+            )
+        };
+        if !valid {
             return None;
         }
-        let first = if store.read(cx).active.is_none() {
+        let first = if active_none {
             local.iter().find(|t| !t.hidden).map(|t| t.id.clone())
         } else {
             None
         };
-        let prewarm_ids: Vec<String> = local.iter().take(6).map(|t| t.id.clone()).collect();
+        let prewarm_ids: Vec<String> = local
+            .iter()
+            .filter(|t| !t.hidden)
+            .take(6)
+            .map(|t| t.id.clone())
+            .collect();
         let labels = api::cached_labels().labels;
         store.update(cx, |s, cx| {
             s.conv_labels = labels;
@@ -472,11 +567,17 @@ pub async fn hydrate_threads_local_instant_async(store: Entity<AppStore>, cx: &m
         first
     });
     if let Some(fid) = first_id {
-        cx.update(|cx| select_thread(store.clone(), fid, cx));
+        cx.update(|cx| {
+            let s = store.read(cx);
+            if s.logged_in && s.session_gen == sess_gen {
+                select_thread(store.clone(), fid, cx);
+            }
+        });
     }
 }
 
-/// Nạp danh sách hội thoại đầy đủ từ server + SQLite (bảo toàn `presence` & `last_reaction`).
+/// Nạp danh sách hội thoại đầy đủ từ server + SQLite (bảo toàn `presence`, `last_reaction` và
+/// bảo vệ đơn điệu tin WS live mới hơn bản chụp HTTP).
 pub fn load_threads(store: Entity<AppStore>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         load_threads_async(store, cx).await;
@@ -485,117 +586,143 @@ pub fn load_threads(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
-    let busy = cx.update(|cx| store.read(cx).loading_threads);
-    if busy {
+    let (skip, sess_gen) = cx.update(|cx| {
+        let s = store.read(cx);
+        (!s.logged_in || s.loading_threads, s.session_gen)
+    });
+    if skip {
         return;
     }
     hydrate_threads_local_instant_async(store.clone(), cx).await;
-    store.update(cx, |s, cx| {
+    let started = store.update(cx, |s, cx| {
+        if !s.logged_in || s.session_gen != sess_gen || s.loading_threads {
+            return false;
+        }
         s.loading_threads = true;
         // Chỉ phát `cx.notify()` để hiện skeleton khi danh sách còn trống — tránh vẽ lại
         // toàn bộ sidebar thừa mỗi chu kỳ refresh 45s.
         if s.threads.is_empty() {
             cx.notify();
         }
+        true
     });
+    if !started {
+        return;
+    }
     let res = spawn_bg(api::threads()).await;
     match res {
         Ok(Ok(mut list)) => {
-            let (first_to_open, active_1v1, reload_active, presence_uids) = cx.update(|cx| {
-                let active = store.read(cx).active.clone();
-                let prev_presence: HashMap<String, String> = store
-                    .read(cx)
-                    .threads
-                    .iter()
-                    .filter(|t| !t.presence.is_empty())
-                    .map(|t| (t.id.clone(), t.presence.clone()))
-                    .collect();
-                let prev_reactions: HashMap<String, (String, String)> = store
-                    .read(cx)
-                    .threads
-                    .iter()
-                    .filter(|t| active.as_deref() != Some(t.id.as_str()))
-                    .filter_map(|t| t.last_reaction.clone().map(|r| (t.id.clone(), r)))
-                    .collect();
-                let prev_last_ts: HashMap<String, i64> = store
-                    .read(cx)
-                    .threads
-                    .iter()
-                    .map(|t| (t.id.clone(), t.last_ts))
-                    .collect();
-                let prev_snapshot: HashMap<String, (String, String, String)> = store
-                    .read(cx)
-                    .threads
-                    .iter()
-                    .map(|t| (t.id.clone(), (t.last.clone(), t.name.clone(), t.avatar.clone())))
-                    .collect();
-                let active_max_msg_ts: i64 = store
-                    .read(cx)
-                    .messages
-                    .iter()
-                    .map(|m| m.ts)
-                    .max()
-                    .unwrap_or(0);
+            let outcome = cx.update(|cx| {
+                let valid = {
+                    let s = store.read(cx);
+                    s.logged_in && s.session_gen == sess_gen
+                };
+                if !valid {
+                    return None;
+                }
+                let (active, prev_by_id, active_max_msg_ts) = {
+                    let s = store.read(cx);
+                    let prev_map: HashMap<String, api::Thread> = s
+                        .threads
+                        .iter()
+                        .map(|t| (t.id.clone(), t.clone()))
+                        .collect();
+                    let max_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+                    (s.active.clone(), prev_map, max_ts)
+                };
+
+                fn strip_me(s: &str) -> &str {
+                    let t = s.trim();
+                    t.strip_prefix("Bạn:")
+                        .or_else(|| t.strip_prefix("You:"))
+                        .unwrap_or(t)
+                        .trim()
+                }
+                fn is_generic(s: &str) -> bool {
+                    matches!(
+                        strip_me(s),
+                        "" | "[Tin nhắn]"
+                            | "Tin nhắn mới"
+                            | "[Cuộc gọi]"
+                            | "[Tệp]"
+                            | "[Ảnh]"
+                            | "[Hình ảnh]"
+                    )
+                }
+
+                let mut monotonic_bumped = false;
                 for t in &mut list {
-                    if t.presence.is_empty() {
-                        if let Some(p) = prev_presence.get(&t.id) {
+                    if let Some(prev) = prev_by_id.get(&t.id) {
+                        if t.presence.is_empty() && !prev.presence.is_empty() {
                             // Không giữ chấm xanh `"online"` cũ vô thời hạn nếu cache chuẩn đã hết TTL.
-                            if p != "online" || api::cached_friend_presence(&t.id).is_some() {
-                                t.presence = p.clone();
+                            if prev.presence != "online"
+                                || api::cached_friend_presence(&t.id).is_some()
+                            {
+                                t.presence = prev.presence.clone();
                             }
-                        }
-                    }
-                    let prev_ts = prev_last_ts.get(&t.id).copied().unwrap_or(0);
-                    if let Some((prev_last, prev_name, prev_av)) = prev_snapshot.get(&t.id) {
-                        // Chống nháy nội dung / tên / avatar khi refresh định kỳ hoặc sau kết thúc cuộc gọi:
-                        // cùng mốc `last_ts` thì không hạ cấp preview chi tiết (tên tệp / caption / cuộc gọi cụ thể)
-                        // xuống nhãn chung (`[Tệp]`, `[Ảnh]`, `[Cuộc gọi]`, `[Tin nhắn]`...).
-                        fn strip_me(s: &str) -> &str {
-                            let t = s.trim();
-                            t.strip_prefix("Bạn:")
-                                .or_else(|| t.strip_prefix("You:"))
-                                .unwrap_or(t)
-                                .trim()
-                        }
-                        fn is_generic(s: &str) -> bool {
-                            matches!(
-                                strip_me(s),
-                                "" | "[Tin nhắn]" | "Tin nhắn mới" | "[Cuộc gọi]" | "[Tệp]" | "[Ảnh]" | "[Hình ảnh]"
-                            )
-                        }
-                        if t.last_ts == prev_ts && !is_generic(prev_last) && is_generic(&t.last) {
-                            t.last = prev_last.clone();
                         }
                         let new_name_fallback = t.name.trim().is_empty()
                             || t.name == t.id
                             || t.name.starts_with("Nhóm ")
                             || t.name.starts_with("Người dùng");
-                        if new_name_fallback && !prev_name.trim().is_empty() {
-                            t.name = prev_name.clone();
+                        if new_name_fallback && !prev.name.trim().is_empty() {
+                            t.name = prev.name.clone();
                         }
-                        if t.avatar.trim().is_empty() && !prev_av.trim().is_empty() {
-                            t.avatar = prev_av.clone();
+                        if t.avatar.trim().is_empty() && !prev.avatar.trim().is_empty() {
+                            t.avatar = prev.avatar.clone();
                         }
-                    }
-                    // Chỉ giữ `last_reaction` chưa xem nếu hội thoại không đang mở và không vừa có tin mới hơn.
-                    if active.as_deref() != Some(t.id.as_str()) && t.last_ts <= prev_ts {
-                        if let Some(r) = prev_reactions.get(&t.id) {
-                            t.last_reaction = Some(r.clone());
+
+                        // Bảo vệ đơn điệu: nếu WS live vừa đẩy tin mới hơn bản chụp HTTP (`prev.last_ts > t.last_ts`),
+                        // tuyệt đối không ghi đè lùi `last_ts`, `last`, `last_mine`, `last_sender`, `last_reaction` và `unread`!
+                        if prev.last_ts > t.last_ts {
+                            t.last_ts = prev.last_ts;
+                            t.last = prev.last.clone();
+                            t.last_mine = prev.last_mine;
+                            t.last_sender = prev.last_sender.clone();
+                            t.last_reaction = if active.as_deref() == Some(t.id.as_str()) {
+                                None
+                            } else {
+                                prev.last_reaction.clone()
+                            };
+                            t.unread = if active.as_deref() == Some(t.id.as_str()) {
+                                0
+                            } else {
+                                t.unread.max(prev.unread)
+                            };
+                            monotonic_bumped = true;
+                        } else {
+                            if t.last_ts == prev.last_ts
+                                && !is_generic(&prev.last)
+                                && is_generic(&t.last)
+                            {
+                                t.last = prev.last.clone();
+                            }
+                            if active.as_deref() == Some(t.id.as_str()) {
+                                t.unread = 0;
+                                t.last_reaction = None;
+                            } else if t.last_ts == prev.last_ts && t.last_reaction.is_none() {
+                                t.last_reaction = prev.last_reaction.clone();
+                            }
+                            if t.last_ts > prev.last_ts {
+                                api::invalidate_thread_msg_cache(&t.id);
+                            }
                         }
-                    }
-                    // Nếu hội thoại có tin mới hơn mốc trước đó (vừa sync từ get-last-msgs /
-                    // group/history vào SQLite) -> huỷ cache RAM để lần mở tới đọc bản mới nhất.
-                    if t.last_ts > prev_ts {
-                        api::invalidate_thread_msg_cache(&t.id);
+                    } else if active.as_deref() == Some(t.id.as_str()) {
+                        t.unread = 0;
+                        t.last_reaction = None;
                     }
                 }
+                if monotonic_bumped {
+                    api::sort_threads(&mut list);
+                }
+
                 let active_exists = active
                     .as_ref()
                     .map(|a| list.iter().any(|t| &t.id == a))
                     .unwrap_or(false);
                 let reload_active = active.as_ref().and_then(|aid| {
                     let t = list.iter().find(|t| &t.id == aid)?;
-                    let prev_ts = prev_last_ts.get(aid).copied().unwrap_or(0);
+                    let prev_ts = prev_by_id.get(aid).map(|p| p.last_ts).unwrap_or(0);
                     if t.last_ts > prev_ts || t.last_ts > active_max_msg_ts {
                         api::invalidate_thread_msg_cache(aid);
                         Some(aid.clone())
@@ -609,14 +736,16 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         .map(|t| t.id.clone())
                 });
                 let first_to_open = if active.is_none() {
-                    list.iter()
-                        .find(|t| !t.hidden)
-                        .or_else(|| list.first())
-                        .map(|f| f.id.clone())
+                    list.iter().find(|t| !t.hidden).map(|f| f.id.clone())
                 } else {
                     None
                 };
-                let prewarm_ids: Vec<String> = list.iter().take(6).map(|t| t.id.clone()).collect();
+                let prewarm_ids: Vec<String> = list
+                    .iter()
+                    .filter(|t| !t.hidden)
+                    .take(6)
+                    .map(|t| t.id.clone())
+                    .collect();
                 let mut presence_uids: Vec<String> = Vec::new();
                 if let Some(ref aid) = active_1v1 {
                     presence_uids.push(aid.clone());
@@ -648,8 +777,12 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 api::prewarm_top_threads(prewarm_ids);
                 load_notifications_now(store.clone(), cx);
                 refresh_hidden_msgs_now(store.clone(), cx);
-                (first_to_open, active_1v1, reload_active, presence_uids)
+                Some((first_to_open, reload_active, presence_uids))
             });
+
+            let Some((first_to_open, reload_active, presence_uids)) = outcome else {
+                return;
+            };
 
             if !presence_uids.is_empty() {
                 let store_p = store.clone();
@@ -660,6 +793,9 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     {
                         if !updates.is_empty() {
                             store_p.update(cx, |s, cx| {
+                                if !s.logged_in || s.session_gen != sess_gen {
+                                    return;
+                                }
                                 let mut any_changed = false;
                                 for (uid, status_opt) in updates {
                                     let next = status_opt.unwrap_or_default();
@@ -681,36 +817,47 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
             }
 
             if let Some(first_id) = first_to_open {
-                cx.update(|cx| select_thread(store.clone(), first_id, cx));
-            } else {
-                if let Some(aid_reload) = reload_active {
-                    let store_r = store.clone();
-                    cx.spawn(async move |cx: &mut AsyncApp| {
-                        let aid_bg = aid_reload.clone();
-                        if let Ok(Ok(fresh)) =
-                            spawn_bg(async move { api::history_local_fresh_async(&aid_bg).await })
-                                .await
-                        {
-                            store_r.update(cx, |s, cx| {
-                                if s.active.as_deref() == Some(aid_reload.as_str()) {
-                                    apply_loaded_messages(s, &aid_reload, fresh, false, cx);
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                }
-                let _ = active_1v1;
+                cx.update(|cx| {
+                    let s = store.read(cx);
+                    if s.logged_in && s.session_gen == sess_gen {
+                        select_thread(store.clone(), first_id, cx);
+                    }
+                });
+            } else if let Some(aid_reload) = reload_active {
+                let store_r = store.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    let aid_bg = aid_reload.clone();
+                    if let Ok(Ok(fresh)) =
+                        spawn_bg(async move { api::history_local_fresh_async(&aid_bg).await })
+                            .await
+                    {
+                        store_r.update(cx, |s, cx| {
+                            if s.logged_in
+                                && s.session_gen == sess_gen
+                                && s.active.as_deref() == Some(aid_reload.as_str())
+                            {
+                                apply_loaded_messages(s, &aid_reload, fresh, false, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
             }
         }
         Ok(Err(e)) => {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 s.loading_threads = false;
                 s.show_toast(e, true, cx);
             });
         }
         Err(e) => {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 s.loading_threads = false;
                 s.show_toast(e.to_string(), true, cx);
             });
@@ -737,6 +884,24 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
     if tid.is_empty() {
         return;
     }
+    let pin_locked = {
+        let s = store.read(cx);
+        s.threads
+            .iter()
+            .any(|th| th.id == tid && th.hidden && th.pin_protected)
+            && !s.unlocked_hidden.contains(&tid)
+    };
+    if pin_locked {
+        store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Hội thoại đang được khoá mã PIN",
+                "Conversation is locked with a PIN",
+            );
+            s.show_toast(msg, true, cx);
+        });
+        return;
+    }
     if store.read(cx).active.as_deref() == Some(tid.as_str()) {
         store.update(cx, |s, cx| {
             if s.compact_sidebar_open {
@@ -751,12 +916,19 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         return;
     }
 
-    let (is_plain_friend, cleared_unread) = store.update(cx, |s, cx| {
+    let (sess_gen, seq, is_plain_friend, cleared_unread) = store.update(cx, |s, cx| {
         // BẮT BUỘC (chuẩn Zalo): mở khoá hội thoại ẩn chỉ để XEM — rời sang hội thoại khác
         // là thu hồi ngay, muốn vào lại phải nhập đúng mật mã.
         if !s.unlocked_hidden.is_empty() {
             s.unlocked_hidden.retain(|u| u == &tid);
         }
+
+        let seq = s.chat_seq.wrapping_add(1);
+        s.chat_seq = seq;
+        s.load_older_busy = false;
+        s.load_older_tid = None;
+        s.load_newer_busy = false;
+        s.load_newer_tid = None;
 
         let cleared_unread = clear_unread_in_store(s, &tid);
 
@@ -775,10 +947,13 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.media = api::media_cached(&tid).unwrap_or_default();
         if let Some(cached_gi) = s.group_info_cache.get(&tid).cloned() {
             s.group_name_draft = cached_gi.name.clone();
-            s.group_info = cached_gi;
+            s.set_group_info(cached_gi);
         } else {
-            if s.group_info.total != 0 || !s.group_info.members.is_empty() || !s.group_info.id.is_empty() {
-                s.group_info = api::GroupInfo::default();
+            if s.group_info.total != 0
+                || !s.group_info.members.is_empty()
+                || !s.group_info.id.is_empty()
+            {
+                s.set_group_info(api::GroupInfo::default());
             }
             s.group_name_draft.clear();
         }
@@ -836,7 +1011,7 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.active = Some(tid.clone());
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
-        (is_plain_friend, cleared_unread)
+        (s.session_gen, seq, is_plain_friend, cleared_unread)
     });
 
     if cleared_unread {
@@ -847,7 +1022,7 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
     }
 
     // Chạy pha 1 + pha 2 đồng bộ lịch sử/ghim/thành viên/mark_seen ở nền.
-    load_chat(store.clone(), tid.clone(), cx);
+    load_chat_with_seq(store.clone(), tid.clone(), Some(seq), cx);
 
     if is_plain_friend {
         let store_p = store.clone();
@@ -858,6 +1033,9 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
             {
                 let next = status_opt.unwrap_or_default();
                 store_p.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
                         if t.presence != next {
                             t.presence = next;
@@ -962,9 +1140,180 @@ pub fn apply_loaded_messages(
     cx.notify();
 }
 
-pub fn load_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
+fn collect_unresolved_group_sender_uids(s: &mut AppStore, gtid: &str) -> Vec<String> {
+    let mut need = Vec::new();
+    let mut seen = HashSet::new();
+    let mut seeded_local = false;
+    for m in &s.messages {
+        if m.mine {
+            continue;
+        }
+        let uid = m.sender_uid.trim();
+        if uid.is_empty() || uid == "0" || !seen.insert(uid.to_string()) {
+            continue;
+        }
+        let idx_hit = s.group_member_index.get_by_uid(uid).cloned();
+        let mini_hit = api::cached_user_mini(uid);
+        let has_resolved_name = idx_hit
+            .as_ref()
+            .is_some_and(|gm| !api::looks_unresolved_uid_name(&gm.name, uid))
+            || mini_hit
+                .as_ref()
+                .is_some_and(|u| !api::looks_unresolved_uid_name(&u.name, uid));
+        let has_av = idx_hit.as_ref().is_some_and(|gm| !gm.avatar.is_empty())
+            || mini_hit.as_ref().is_some_and(|u| !u.avatar.is_empty());
+        if has_resolved_name && has_av {
+            continue;
+        }
+        // Kiểm tra nhanh danh bạ bạn bè / hội thoại 1-1 đã có sẵn trong RAM để seed tức thì
+        // vào `user_mini_cache` (TUYỆT ĐỐI không `.push()` người gửi lịch sử vào `group_info.members`,
+        // tránh bơm người đã rời nhóm hoặc `globalId` trùng thành dòng thừa `17 -> 19`).
+        let friend_meta = s
+            .friends
+            .iter()
+            .find(|f| f.uid == uid)
+            .map(|f| (f.name.clone(), f.avatar.clone()))
+            .or_else(|| {
+                s.threads
+                    .iter()
+                    .find(|t| !t.group && !t.oa && !t.cloud && t.id == uid)
+                    .map(|t| (t.name.clone(), t.avatar.clone()))
+            });
+        if let Some((fnm, fav)) = friend_meta {
+            api::seed_user_mini(uid, "", &fnm, &fav);
+            if let Some(mm) = s
+                .group_info
+                .members
+                .iter_mut()
+                .find(|mm| mm.uid == uid || (!mm.global.is_empty() && mm.global == uid))
+            {
+                if mm.avatar.is_empty() && !fav.is_empty() {
+                    mm.avatar = fav.clone();
+                    seeded_local = true;
+                }
+                if api::looks_unresolved_uid_name(&mm.name, uid)
+                    && !api::looks_unresolved_uid_name(&fnm, uid)
+                {
+                    mm.name = fnm.clone();
+                    seeded_local = true;
+                }
+            }
+            if !api::looks_unresolved_uid_name(&fnm, uid) && !fav.is_empty() {
+                continue;
+            }
+        }
+        need.push(uid.to_string());
+    }
+    if seeded_local {
+        let updated = s.group_info.clone();
+        s.set_group_info(updated.clone());
+        s.cache_group_info(gtid.to_string(), updated);
+    }
+    need
+}
+
+fn spawn_hydrate_group_senders(
+    store: Entity<AppStore>,
+    gtid: String,
+    sess_gen: u64,
+    missing_senders: Vec<String>,
+    cx: &mut AsyncApp,
+) {
+    if missing_senders.is_empty() {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
-        load_chat_async(store, tid, cx).await;
+        let fetched = spawn_bg(async move { api::resolve_user_profiles_batch(missing_senders).await })
+            .await
+            .unwrap_or_default();
+        if fetched.is_empty() {
+            return;
+        }
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            if s.active.as_deref() == Some(gtid.as_str()) {
+                let mut updated = s.group_info.clone();
+                let mut group_changed = false;
+                for (uid, u) in &fetched {
+                    if let Some(mm) = updated
+                        .members
+                        .iter_mut()
+                        .find(|mm| mm.uid == *uid || (!mm.global.is_empty() && mm.global == *uid))
+                    {
+                        if mm.avatar.is_empty() && !u.avatar.is_empty() {
+                            mm.avatar = u.avatar.clone();
+                            group_changed = true;
+                        }
+                        if api::looks_unresolved_uid_name(&mm.name, uid)
+                            && !api::looks_unresolved_uid_name(&u.name, uid)
+                        {
+                            mm.name = u.name.clone();
+                            group_changed = true;
+                        }
+                    }
+                }
+                for m in &mut s.messages {
+                    if !m.mine && !m.sender_uid.is_empty() {
+                        if let Some(u) = fetched.get(m.sender_uid.trim()) {
+                            if !api::looks_unresolved_uid_name(&u.name, &m.sender_uid)
+                                && api::looks_unresolved_uid_name(&m.sender, &m.sender_uid)
+                            {
+                                m.sender = u.name.clone();
+                            }
+                        }
+                    }
+                }
+                if group_changed {
+                    s.set_group_info(updated.clone());
+                    s.cache_group_info(gtid.clone(), updated);
+                }
+                if !s.has_newer {
+                    api::update_thread_msg_cache(&gtid, &s.messages);
+                }
+                cx.notify();
+            } else if let Some(mut cached) = s.group_info_cache.get(&gtid).cloned() {
+                let mut group_changed = false;
+                for (uid, u) in &fetched {
+                    if let Some(mm) = cached
+                        .members
+                        .iter_mut()
+                        .find(|mm| mm.uid == *uid || (!mm.global.is_empty() && mm.global == *uid))
+                    {
+                        if mm.avatar.is_empty() && !u.avatar.is_empty() {
+                            mm.avatar = u.avatar.clone();
+                            group_changed = true;
+                        }
+                        if api::looks_unresolved_uid_name(&mm.name, uid)
+                            && !api::looks_unresolved_uid_name(&u.name, uid)
+                        {
+                            mm.name = u.name.clone();
+                            group_changed = true;
+                        }
+                    }
+                }
+                if group_changed {
+                    s.cache_group_info(gtid.clone(), cached);
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+pub fn load_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
+    load_chat_with_seq(store, tid, None, cx);
+}
+
+fn load_chat_with_seq(
+    store: Entity<AppStore>,
+    tid: String,
+    pre_seq: Option<u64>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        load_chat_async_inner(store, tid, pre_seq, cx).await;
     })
     .detach();
 }
@@ -974,9 +1323,27 @@ pub fn load_chat_now(store: Entity<AppStore>, tid: String, cx: &mut App) {
 }
 
 pub async fn load_chat_async(store: Entity<AppStore>, tid: String, cx: &mut AsyncApp) {
-    let (seq, had_local, is_group, need_group_info, cleared_unread) = store.update(cx, |s, cx| {
-        let seq = s.chat_seq.wrapping_add(1);
-        s.chat_seq = seq;
+    load_chat_async_inner(store, tid, None, cx).await;
+}
+
+async fn load_chat_async_inner(
+    store: Entity<AppStore>,
+    tid: String,
+    pre_seq: Option<u64>,
+    cx: &mut AsyncApp,
+) {
+    let init = store.update(cx, |s, cx| {
+        if !s.logged_in || s.active.as_deref() != Some(tid.as_str()) {
+            return None;
+        }
+        let seq = match pre_seq {
+            Some(ps) => ps,
+            None => {
+                let next = s.chat_seq.wrapping_add(1);
+                s.chat_seq = next;
+                next
+            }
+        };
         s.unread_below = 0;
         s.chat_search_open = false;
         s.chat_search_q.clear();
@@ -985,16 +1352,22 @@ pub async fn load_chat_async(store: Entity<AppStore>, tid: String, cx: &mut Asyn
 
         let mut had_local = false;
         let was_empty = s.messages.is_empty();
-        match api::history_instant(&tid) {
-            Ok(mut local) => {
-                dedupe_messages(&mut local);
-                had_local = !local.is_empty();
-                let already_hydrated = had_local && s.messages == local;
-                if !already_hydrated {
-                    apply_loaded_messages(s, &tid, local, was_empty, cx);
+        // Nếu người dùng vừa nhảy tới cửa sổ lịch sử cũ (`s.has_newer == true` hoặc `s.chat_seq != seq`),
+        // không ghi đè cửa sổ tin nhắn đã nhảy.
+        if s.chat_seq == seq && !s.has_newer {
+            match api::history_instant(&tid) {
+                Ok(mut local) => {
+                    dedupe_messages(&mut local);
+                    had_local = !local.is_empty();
+                    let already_hydrated = had_local && s.messages == local;
+                    if !already_hydrated {
+                        apply_loaded_messages(s, &tid, local, was_empty, cx);
+                    }
                 }
+                Err(e) => s.show_toast(e, true, cx),
             }
-            Err(e) => s.show_toast(e, true, cx),
+        } else {
+            had_local = !s.messages.is_empty();
         }
 
         let is_group = s
@@ -1007,12 +1380,13 @@ pub async fn load_chat_async(store: Entity<AppStore>, tid: String, cx: &mut Asyn
         s.loading_chat = !had_local && is_group;
         s.typing_until = 0;
 
-        let need_group_info = is_group
-            && (s.group_info.id != tid || s.group_info.members.is_empty() || s.group_info.total <= 0);
         let cleared_unread = clear_unread_in_store(s, &tid);
         cx.notify();
-        (seq, had_local, is_group, need_group_info, cleared_unread)
+        Some((s.session_gen, seq, had_local, is_group, cleared_unread))
     });
+    let Some((sess_gen, seq, had_local, is_group, cleared_unread)) = init else {
+        return;
+    };
 
     // 2a) Tin ghim
     {
@@ -1024,7 +1398,10 @@ pub async fn load_chat_async(store: Entity<AppStore>, tid: String, cx: &mut Asyn
                 .await
                 .unwrap_or_default();
             store_pin.update(cx, |s, cx| {
-                if s.chat_seq == seq && s.active.as_deref() == Some(ptid.as_str()) {
+                if s.logged_in
+                    && s.session_gen == sess_gen
+                    && s.active.as_deref() == Some(ptid.as_str())
+                {
                     s.pinned = pins;
                     cx.notify();
                 }
@@ -1041,23 +1418,29 @@ pub async fn load_chat_async(store: Entity<AppStore>, tid: String, cx: &mut Asyn
             let stid_bg = stid.clone();
             let res = spawn_bg(async move { api::sync_history_remote(&stid_bg).await }).await;
             store_sync.update(cx, |s, cx| {
-                if s.chat_seq == seq && s.active.as_deref() == Some(stid.as_str()) {
+                if !s.logged_in
+                    || s.session_gen != sess_gen
+                    || s.active.as_deref() != Some(stid.as_str())
+                {
+                    return;
+                }
+                if s.chat_seq == seq && !s.has_newer {
                     if let Ok(Ok(Some(mut fresh))) = res {
                         dedupe_messages(&mut fresh);
                         if s.messages != fresh {
-                            apply_loaded_messages(s, &stid, fresh, !had_local, cx);
+                            apply_loaded_messages(s, &stid, fresh, !had_local && !s.has_newer, cx);
                         }
                     }
-                    s.loading_chat = false;
-                    cx.notify();
                 }
+                s.loading_chat = false;
+                cx.notify();
             });
         })
         .detach();
     }
 
     // 2c) Sĩ số + danh sách thành viên nhóm (luôn sync & cache theo group_id, tự retry 1 lần nếu trống,
-    // đồng thời batch-resolve mọi `sender_uid` trong tin nhắn nhóm còn thiếu avatar!).
+    // đồng thời batch-resolve mọi `sender_uid` trong tin nhắn nhóm — kể cả thành viên ngoài 100 người đầu!).
     if is_group {
         let store_grp = store.clone();
         let gtid = tid.clone();
@@ -1080,6 +1463,9 @@ pub async fn load_chat_async(store: Entity<AppStore>, tid: String, cx: &mut Asyn
 
             let has_data = !g.id.is_empty() || !g.members.is_empty() || g.total > 0;
             let missing_senders: Vec<String> = store_grp.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return Vec::new();
+                }
                 if has_data {
                     // Nếu lần trả về này không có members nhưng cache cũ có, giữ members cũ.
                     if g.members.is_empty() {
@@ -1092,7 +1478,7 @@ pub async fn load_chat_async(store: Entity<AppStore>, tid: String, cx: &mut Asyn
                             }
                         }
                     }
-                    s.group_info_cache.insert(gtid.clone(), g.clone());
+                    s.cache_group_info(gtid.clone(), g.clone());
                     // Đồng bộ avatar/member_avatars/total lên danh sách thread sidebar luôn.
                     if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
                         if !g.avatar.is_empty() && th.avatar.is_empty() {
@@ -1109,87 +1495,28 @@ pub async fn load_chat_async(store: Entity<AppStore>, tid: String, cx: &mut Asyn
                 if s.active.as_deref() == Some(gtid.as_str()) {
                     if has_data {
                         s.group_name_draft = g.name.clone();
-                        s.group_info = g.clone();
+                        s.set_group_info(g.clone());
                     }
-                    if let Ok(mut fresh) = fresh_res {
-                        dedupe_messages(&mut fresh);
-                        if !fresh.is_empty() && s.messages != fresh {
-                            apply_loaded_messages(s, &gtid, fresh, false, cx);
+                    if s.chat_seq == seq && !s.has_newer {
+                        if let Ok(mut fresh) = fresh_res {
+                            dedupe_messages(&mut fresh);
+                            if !fresh.is_empty() && s.messages != fresh {
+                                apply_loaded_messages(s, &gtid, fresh, false, cx);
+                            }
                         }
                     }
+                    let missing = collect_unresolved_group_sender_uids(s, &gtid);
                     cx.notify();
-                    // Gom tất cả sender_uid trong tin nhắn hiện tại còn thiếu avatar để batch-resolve.
-                    let mut need = Vec::new();
-                    let mut seen = HashSet::new();
-                    for m in &s.messages {
-                        if m.mine {
-                            continue;
-                        }
-                        let uid = m.sender_uid.trim();
-                        if uid.is_empty() || uid == "0" || !seen.insert(uid.to_string()) {
-                            continue;
-                        }
-                        let has_av = s
-                            .group_info
-                            .members
-                            .iter()
-                            .any(|mm| (mm.uid == uid || mm.global == uid) && !mm.avatar.is_empty())
-                            || api::cached_user_mini(uid).is_some_and(|u| !u.avatar.is_empty())
-                            || s.friends.iter().any(|f| f.uid == uid && !f.avatar.is_empty())
-                            || s.threads.iter().any(|t| !t.group && t.id == uid && !t.avatar.is_empty());
-                        if !has_av {
-                            need.push(uid.to_string());
-                        }
-                    }
-                    need
+                    missing
                 } else {
                     Vec::new()
                 }
             });
 
-            if !missing_senders.is_empty() {
-                let fetched = spawn_bg(async move {
-                    api::resolve_user_profiles_batch(missing_senders).await
-                })
-                .await
-                .unwrap_or_default();
-                if !fetched.is_empty() {
-                    store_grp.update(cx, |s, cx| {
-                        // Cập nhật vào group_info.members & cache để hiển thị ngay lập tức.
-                        if s.active.as_deref() == Some(gtid.as_str()) {
-                            for (uid, u) in &fetched {
-                                if let Some(mm) = s
-                                    .group_info
-                                    .members
-                                    .iter_mut()
-                                    .find(|mm| mm.uid == *uid || mm.global == *uid)
-                                {
-                                    if mm.avatar.is_empty() && !u.avatar.is_empty() {
-                                        mm.avatar = u.avatar.clone();
-                                    }
-                                    if (mm.name.is_empty() || mm.name == *uid) && !u.name.is_empty() {
-                                        mm.name = u.name.clone();
-                                    }
-                                } else {
-                                    s.group_info.members.push(api::GroupMember {
-                                        uid: uid.clone(),
-                                        name: u.name.clone(),
-                                        avatar: u.avatar.clone(),
-                                        global: String::new(),
-                                        admin: false,
-                                    });
-                                }
-                            }
-                            s.group_info_cache.insert(gtid.clone(), s.group_info.clone());
-                            cx.notify();
-                        }
-                    });
-                }
-            }
+            spawn_hydrate_group_senders(store_grp, gtid, sess_gen, missing_senders, cx);
         })
         .detach();
     }
-    let _ = need_group_info;
 
     // 2d) Persist clear unread cục bộ + báo server mark_seen ở nền
     let mtid = tid.clone();
@@ -1211,7 +1538,13 @@ pub fn reload_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
 
 pub async fn reload_chat_async(store: Entity<AppStore>, tid: String, cx: &mut AsyncApp) {
     api::invalidate_thread_msg_cache(&tid);
-    let is_active = cx.update(|cx| store.read(cx).active.as_deref() == Some(tid.as_str()));
+    let (is_active, sess_gen) = cx.update(|cx| {
+        let s = store.read(cx);
+        (
+            s.logged_in && s.active.as_deref() == Some(tid.as_str()),
+            s.session_gen,
+        )
+    });
     if !is_active {
         return;
     }
@@ -1222,7 +1555,10 @@ pub async fn reload_chat_async(store: Entity<AppStore>, tid: String, cx: &mut As
         return;
     };
     let should_reload_info = store.update(cx, |s, cx| {
-        if s.active.as_deref() == Some(tid.as_str()) {
+        if s.logged_in
+            && s.session_gen == sess_gen
+            && s.active.as_deref() == Some(tid.as_str())
+        {
             apply_loaded_messages(s, &tid, fresh, true, cx);
             s.show_info
         } else {
@@ -1341,8 +1677,11 @@ pub fn sync_thread_preview(store: Entity<AppStore>, tid: &str, text: &str, ts: i
 
 /// Nạp panel Thông tin hội thoại (ảnh/file/link, ghim, nhắc hẹn, thông tin nhóm).
 pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
-    let (tid, is_group) = {
+    let (sess_gen, tid, is_group) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(tid) = s.active.clone() else {
             return;
         };
@@ -1352,11 +1691,11 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
             .find(|t| t.id == tid)
             .map(|t| t.group)
             .unwrap_or(false);
-        (tid, is_group)
+        (s.session_gen, tid, is_group)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let Ok((media, pins, reminders, group)) = spawn_bg(async move {
+        let Ok((media, pins, reminders, mut group)) = spawn_bg(async move {
             tokio::join!(
                 api::media(&tid_bg),
                 api::pinned(&tid_bg),
@@ -1375,14 +1714,31 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
             return;
         };
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             if s.active.as_deref() == Some(tid.as_str()) {
                 s.media = media;
                 s.pinned = pins;
                 s.reminders = reminders;
                 if is_group {
-                    s.group_name_draft = group.name.clone();
+                    let has_data =
+                        !group.id.is_empty() || !group.members.is_empty() || group.total > 0;
+                    if has_data {
+                        if group.members.is_empty() {
+                            if let Some(prev) = s.group_info_cache.get(&tid) {
+                                if !prev.members.is_empty() {
+                                    group.members = prev.members.clone();
+                                }
+                            }
+                        }
+                        s.group_name_draft = group.name.clone();
+                        s.cache_group_info(tid.clone(), group.clone());
+                        s.set_group_info(group);
+                    }
+                } else {
+                    s.set_group_info(group);
                 }
-                s.group_info = group;
                 cx.notify();
             }
         });
@@ -1393,10 +1749,10 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
 /// Nạp thêm trang tin cũ hơn khi cuộn lên đỉnh khung chat.
 pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
     let params = store.update(cx, |s, cx| {
-        let tid = s.active.clone()?;
-        if s.load_older_busy {
+        if !s.logged_in || !s.has_older || s.load_older_busy || s.loading_chat {
             return None;
         }
+        let tid = s.active.clone()?;
         let oldest = s.messages.first().map(|m| m.ts).unwrap_or(0);
         if oldest <= 0 {
             s.has_older = false;
@@ -1404,58 +1760,127 @@ pub fn load_older(store: Entity<AppStore>, cx: &mut App) {
             return None;
         }
         s.load_older_busy = true;
+        s.load_older_tid = Some(tid.clone());
         cx.notify();
-        Some((tid, oldest))
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        Some((s.session_gen, s.chat_seq, tid, oldest, is_group))
     });
-    let Some((tid, oldest)) = params else {
+    let Some((sess_gen, chat_seq, tid, oldest, is_group)) = params else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let older_res = spawn_bg(async move { api::history_before(&tid_bg, oldest).await }).await;
-        store.update(cx, |s, cx| {
-            if s.active.as_deref() == Some(tid.as_str()) {
-                match older_res {
-                    Ok(Ok(list)) if list.is_empty() => {
-                        s.has_older = false;
-                        let msg = i18n::t(s.lang(), "Đã hết tin cũ hơn", "No older messages");
-                        s.show_toast(msg, false, cx);
-                    }
-                    Ok(Ok(list)) => {
-                        let count = list.len();
-                        let mut merged = s.messages.clone();
-                        let seen_ids: HashSet<String> = merged
-                            .iter()
-                            .filter(|m| !m.id.is_empty())
-                            .map(|m| m.id.clone())
-                            .collect();
-                        let seen_fallback: HashSet<(i64, String)> = merged
-                            .iter()
-                            .filter(|m| m.id.is_empty())
-                            .map(|m| (m.ts, m.text.clone()))
-                            .collect();
-                        for m in list {
-                            let dup = if !m.id.is_empty() {
-                                seen_ids.contains(&m.id)
-                            } else {
-                                seen_fallback.contains(&(m.ts, m.text.clone()))
-                            };
-                            if !dup {
-                                merged.push(m);
-                            }
-                        }
-                        dedupe_messages(&mut merged);
-                        merged.sort_by_key(|m| m.ts);
-                        s.has_older = count >= api::OLDER_PAGE_LIMIT;
-                        s.messages = merged;
-                    }
-                    Ok(Err(e)) => s.show_toast(e, true, cx),
-                    Err(e) => s.show_toast(e.to_string(), true, cx),
-                }
+        let missing_senders = store.update(cx, |s, cx| {
+            if s.load_older_tid.as_deref() == Some(tid.as_str()) {
+                s.load_older_busy = false;
+                s.load_older_tid = None;
             }
-            s.load_older_busy = false;
+            if !s.logged_in
+                || s.session_gen != sess_gen
+                || s.chat_seq != chat_seq
+                || s.active.as_deref() != Some(tid.as_str())
+            {
+                cx.notify();
+                return Vec::new();
+            }
+            match older_res {
+                Ok(Ok(list)) if list.is_empty() => {
+                    s.has_older = false;
+                    let msg = i18n::t(s.lang(), "Đã hết tin cũ hơn", "No older messages");
+                    s.show_toast(msg, false, cx);
+                }
+                Ok(Ok(list)) => {
+                    let count = list.len();
+                    let mut merged = s.messages.clone();
+                    merged.extend(list);
+                    dedupe_messages(&mut merged);
+                    merged.sort_by_key(|m| m.ts);
+                    s.has_older = count >= api::OLDER_PAGE_LIMIT;
+                    s.messages = merged;
+                }
+                Ok(Err(e)) => s.show_toast(e, true, cx),
+                Err(e) => s.show_toast(e.to_string(), true, cx),
+            }
+            let missing = if is_group {
+                collect_unresolved_group_sender_uids(s, &tid)
+            } else {
+                Vec::new()
+            };
             cx.notify();
+            missing
         });
+        spawn_hydrate_group_senders(store, tid, sess_gen, missing_senders, cx);
+    })
+    .detach();
+}
+
+/// Nạp thêm trang tin mới hơn khi cuộn xuống đáy từ cửa sổ lịch sử tìm kiếm (`has_newer == true`).
+pub fn load_newer(store: Entity<AppStore>, cx: &mut App) {
+    let params = store.update(cx, |s, cx| {
+        if !s.logged_in || !s.has_newer || s.load_newer_busy || s.loading_chat {
+            return None;
+        }
+        let tid = s.active.clone()?;
+        let newest_ts = s.messages.last().map(|m| m.ts).unwrap_or(0);
+        if newest_ts <= 0 {
+            return None;
+        }
+        s.load_newer_busy = true;
+        s.load_newer_tid = Some(tid.clone());
+        cx.notify();
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        Some((s.session_gen, s.chat_seq, tid, newest_ts, is_group))
+    });
+    let Some((sess_gen, chat_seq, tid, newest_ts, is_group)) = params else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        let newer_res = spawn_bg(async move { api::history_newer(&tid_bg, newest_ts).await }).await;
+        let missing_senders = store.update(cx, |s, cx| {
+            if s.load_newer_tid.as_deref() == Some(tid.as_str()) {
+                s.load_newer_busy = false;
+                s.load_newer_tid = None;
+            }
+            if !s.logged_in
+                || s.session_gen != sess_gen
+                || s.chat_seq != chat_seq
+                || s.active.as_deref() != Some(tid.as_str())
+            {
+                cx.notify();
+                return Vec::new();
+            }
+            match newer_res {
+                Ok(Ok(list)) => {
+                    let returned_count = list.len();
+                    if !list.is_empty() {
+                        s.messages.extend(list);
+                        dedupe_messages(&mut s.messages);
+                        s.messages.sort_by_key(|m| m.ts);
+                    }
+                    if returned_count < api::OLDER_PAGE_LIMIT {
+                        s.has_newer = false;
+                        api::update_thread_msg_cache(&tid, &s.messages);
+                    }
+                    if s.messages.len() > MSG_WINDOW_MAX {
+                        let excess = s.messages.len() - MSG_WINDOW_MAX;
+                        s.messages.drain(0..excess);
+                        s.has_older = true;
+                    }
+                }
+                Ok(Err(e)) => s.show_toast(e, true, cx),
+                Err(e) => s.show_toast(e.to_string(), true, cx),
+            }
+            let missing = if is_group {
+                collect_unresolved_group_sender_uids(s, &tid)
+            } else {
+                Vec::new()
+            };
+            cx.notify();
+            missing
+        });
+        spawn_hydrate_group_senders(store, tid, sess_gen, missing_senders, cx);
     })
     .detach();
 }
@@ -1596,6 +2021,7 @@ pub fn send_pending_with_caption(
         s.show_toast(msg, false, cx);
     });
 
+    let sess_gen = store.read(cx).session_gen;
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let caption_bg = caption.clone();
@@ -1635,6 +2061,10 @@ pub fn send_pending_with_caption(
         .await
         .unwrap_or((0, false, Vec::new()));
 
+        let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+        if !still_valid {
+            return;
+        }
         for err in errors {
             store.update(cx, |s, cx| s.show_toast(err, true, cx));
         }
@@ -1698,25 +2128,11 @@ pub fn send_text_payload(
         cx.emit(AppEvent::ComposerSetDraft(String::new()));
 
         let reply = s.reply_to.take();
-        let my_uid = if !s.me.uid.is_empty() {
-            s.me.uid.clone()
-        } else {
-            s.my_uid.clone()
-        };
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
 
         let quote = reply.map(|m| {
-            let from_uid = if m.mine {
-                my_uid.clone()
-            } else if !m.sender_uid.is_empty() {
-                m.sender_uid.clone()
-            } else {
-                s.group_info
-                    .members
-                    .iter()
-                    .find(|mem| !mem.name.is_empty() && mem.name == m.sender)
-                    .map(|mem| mem.uid.clone())
-                    .unwrap_or_else(|| tid.clone())
-            };
+            let from_uid = resolve_msg_owner_uid_for_protocol(s, &tid, is_group, &m)
+                .unwrap_or_else(|| "0".to_string());
             let attach = m.attachment.as_ref().map(|a| {
                 json!({
                     "title": a.title,
@@ -1746,6 +2162,9 @@ pub fn send_text_payload(
 
         let ts = now_ms();
         let pending_id = format!("pending-{ts}");
+        let opt_quote_meta = quote
+            .as_ref()
+            .and_then(|q| api::parse_quote_meta(&json!({ "quote": q })));
         let text_props_str = rich_styles
             .as_ref()
             .map(|st| json!({ "styles": st, "ver": 0 }).to_string());
@@ -1791,6 +2210,7 @@ pub fn send_text_payload(
             mine: true,
             kind: "webchat".into(),
             raw: opt_raw,
+            quote: opt_quote_meta,
             rtf: opt_rtf,
             pending: true,
             ..Default::default()
@@ -1802,10 +2222,10 @@ pub fn send_text_payload(
         sync_thread_preview_in_store(s, &tid, &text, ts);
         cx.notify();
 
-        Some((tid, text, quote, rich_styles, pending_id))
+        Some((s.session_gen, tid, text, quote, rich_styles, pending_id))
     });
 
-    let Some((tid, text, quote, rich_styles, pending_id)) = prepared else {
+    let Some((sess_gen, tid, text, quote, rich_styles, pending_id)) = prepared else {
         return;
     };
 
@@ -1845,6 +2265,9 @@ pub fn send_text_payload(
         .unwrap_or_else(|e| (Err(e.to_string()), false));
 
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             if quote_fallback_used {
                 let msg = i18n::t(
                     s.lang(),
@@ -1855,19 +2278,23 @@ pub fn send_text_payload(
             }
             match sent_res {
                 Ok((cli, mid)) => {
-                    if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
-                        m.id = if mid.is_empty() { cli.clone() } else { mid };
-                        m.cli_id = cli;
-                        m.pending = false;
-                        m.failed = false;
+                    if s.active.as_deref() == Some(tid.as_str()) {
+                        if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
+                            m.id = if mid.is_empty() { cli.clone() } else { mid };
+                            m.cli_id = cli;
+                            m.pending = false;
+                            m.failed = false;
+                        }
+                        dedupe_messages(&mut s.messages);
                     }
-                    dedupe_messages(&mut s.messages);
                     api::invalidate_thread_msg_cache(&tid);
                 }
                 Err(e) => {
-                    if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
-                        m.pending = false;
-                        m.failed = true;
+                    if s.active.as_deref() == Some(tid.as_str()) {
+                        if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
+                            m.pending = false;
+                            m.failed = true;
+                        }
                     }
                     s.show_toast(e, true, cx);
                 }
@@ -1960,7 +2387,14 @@ pub fn paste_clipboard_media(store: Entity<AppStore>, explicit: bool, cx: &mut A
 }
 
 pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App) {
-    let Some(tid) = store.read(cx).active.clone() else {
+    let (sess_gen, tid_opt) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        (s.session_gen, s.active.clone())
+    };
+    let Some(tid) = tid_opt else {
         return;
     };
     if paths.is_empty() {
@@ -2016,11 +2450,14 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
         .await
         .unwrap_or((0, Vec::new()));
 
-        for err in errors {
-            store.update(cx, |s, cx| s.show_toast(err, true, cx));
-        }
-        if sent > 0 {
-            store.update(cx, |s, cx| {
+        let valid = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
+            for err in errors {
+                s.show_toast(err, true, cx);
+            }
+            if sent > 0 {
                 let lang = s.lang();
                 let msg = if sent == 1 {
                     i18n::t(lang, "Đã gửi tệp", "File sent").to_string()
@@ -2030,7 +2467,10 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
                     format!("Đã gửi {sent}/{total} tệp")
                 };
                 s.show_toast(msg, false, cx);
-            });
+            }
+            true
+        });
+        if valid && sent > 0 {
             reload_chat_async(store, tid, cx).await;
         }
     })
@@ -2094,6 +2534,9 @@ pub fn trigger_reaction_burst(
 pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
     let code_owned = code.to_string();
     let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let m = msg_at(s, idx)?;
         let tid = s.active.clone()?;
         if !reaction::can_send_reaction(&m) {
@@ -2133,13 +2576,15 @@ pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
             removed: code_owned.is_empty(),
         };
         if reaction::apply_reaction_active(Some(&tid), &mut s.messages, &ev) {
-            api::update_thread_msg_cache(&tid, &s.messages);
+            if !s.has_newer {
+                api::update_thread_msg_cache(&tid, &s.messages);
+            }
             cx.notify();
         }
-        Some((tid, m))
+        Some((s.session_gen, tid, m))
     });
 
-    let Some((tid, m)) = prepared else {
+    let Some((sess_gen, tid, m)) = prepared else {
         return;
     };
     if !code_owned.is_empty() {
@@ -2166,12 +2611,18 @@ pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
                 cx.background_executor().timer(Duration::from_secs(5)).await;
                 let should_reload = cx.update(|cx| {
                     let s = store.read(cx);
-                    if s.active.as_deref() != Some(tid.as_str()) {
+                    if !s.logged_in
+                        || s.session_gen != sess_gen
+                        || s.active.as_deref() != Some(tid.as_str())
+                    {
                         return false;
                     }
                     s.messages
                         .iter()
-                        .find(|x| x.id == before.id || x.cli_id == before.cli_id)
+                        .find(|x| {
+                            (!before.id.is_empty() && x.id == before.id)
+                                || (!before.cli_id.is_empty() && x.cli_id == before.cli_id)
+                        })
                         .map(|x| x.reactions == before.reactions)
                         .unwrap_or(false)
                 });
@@ -2180,7 +2631,11 @@ pub fn react_to(store: Entity<AppStore>, idx: usize, code: &str, cx: &mut App) {
                 }
             }
             Err(e) => {
-                store.update(cx, |s, cx| s.show_toast(e, true, cx));
+                store.update(cx, |s, cx| {
+                    if s.logged_in && s.session_gen == sess_gen {
+                        s.show_toast(e, true, cx);
+                    }
+                });
             }
         }
     })
@@ -2323,6 +2778,9 @@ pub fn reset_personal_quick_react(store: Entity<AppStore>, cx: &mut App) {
 
 pub fn pin_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let m = msg_at(s, idx)?;
         let tid = s.active.clone()?;
         if m.id.is_empty() && m.cli_id.is_empty() {
@@ -2334,30 +2792,38 @@ pub fn pin_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             s.show_toast(msg, true, cx);
             return None;
         }
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        let Some(sender_uid) = resolve_msg_owner_uid_for_protocol(s, &tid, is_group, &m) else {
+            let msg = i18n::t(
+                s.lang(),
+                "Không xác định được người gửi tin nhắn để ghim",
+                "Cannot identify message sender to pin",
+            );
+            s.show_toast(msg, true, cx);
+            return None;
+        };
         let text = if m.text.trim().is_empty() {
             api::preview_text(&m)
         } else {
             m.text.clone()
-        };
-        let sender_uid = if m.mine {
-            if !s.me.uid.is_empty() {
-                s.me.uid.clone()
-            } else {
-                s.my_uid.clone()
-            }
-        } else if !m.sender_uid.is_empty() {
-            m.sender_uid.clone()
-        } else {
-            tid.clone()
         };
         let sender_name = if m.mine {
             s.me.name.clone()
         } else {
             m.sender.clone()
         };
-        Some((tid, m.id, m.cli_id, sender_uid, sender_name, text, m.kind))
+        Some((
+            s.session_gen,
+            tid,
+            m.id,
+            m.cli_id,
+            sender_uid,
+            sender_name,
+            text,
+            m.kind,
+        ))
     });
-    let Some((tid, mid, cid, sender_uid, sender_name, text, msg_type)) = prepared else {
+    let Some((sess_gen, tid, mid, cid, sender_uid, sender_name, text, msg_type)) = prepared else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -2382,7 +2848,10 @@ pub fn pin_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 let pins = spawn_bg(async move { api::pinned(&tid_p).await })
                     .await
                     .unwrap_or_default();
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let msg = i18n::t(s.lang(), "Đã ghim tin nhắn", "Message pinned");
                     s.show_toast(msg, false, cx);
                     if s.active.as_deref() == Some(tid.as_str()) {
@@ -2390,11 +2859,18 @@ pub fn pin_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                         s.pinned_hidden = false;
                     }
                     cx.notify();
+                    true
                 });
-                reload_chat_async(store, tid, cx).await;
+                if valid {
+                    reload_chat_async(store, tid, cx).await;
+                }
             }
             Err(e) => {
-                store.update(cx, |s, cx| s.show_toast(e, true, cx));
+                store.update(cx, |s, cx| {
+                    if s.logged_in && s.session_gen == sess_gen {
+                        s.show_toast(e, true, cx);
+                    }
+                });
             }
         }
     })
@@ -2402,7 +2878,14 @@ pub fn pin_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 }
 
 pub fn unpin_msg_now(store: Entity<AppStore>, topic_id: String, cx: &mut App) {
-    let Some(tid) = store.read(cx).active.clone() else {
+    let (sess_gen, tid_opt) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        (s.session_gen, s.active.clone())
+    };
+    let Some(tid) = tid_opt else {
         return;
     };
     if topic_id.is_empty() {
@@ -2416,16 +2899,21 @@ pub fn unpin_msg_now(store: Entity<AppStore>, topic_id: String, cx: &mut App) {
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
-        store.update(cx, |s, cx| match res {
-            Ok(list) => {
-                let msg = i18n::t(s.lang(), "Đã bỏ ghim tin nhắn", "Message unpinned");
-                s.show_toast(msg, false, cx);
-                if s.active.as_deref() == Some(tid.as_str()) {
-                    s.pinned = list;
-                }
-                cx.notify();
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
             }
-            Err(e) => s.show_toast(e, true, cx),
+            match res {
+                Ok(list) => {
+                    let msg = i18n::t(s.lang(), "Đã bỏ ghim tin nhắn", "Message unpinned");
+                    s.show_toast(msg, false, cx);
+                    if s.active.as_deref() == Some(tid.as_str()) {
+                        s.pinned = list;
+                    }
+                    cx.notify();
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
         });
     })
     .detach();
@@ -2433,34 +2921,64 @@ pub fn unpin_msg_now(store: Entity<AppStore>, topic_id: String, cx: &mut App) {
 
 pub fn star_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let m = msg_at(s, idx)?;
         let tid = s.active.clone()?;
         let prev = m.starred;
         if let Some(x) = s.messages.get_mut(idx) {
             x.starred = !prev;
         }
+        if !s.has_newer {
+            api::update_thread_msg_cache(&tid, &s.messages);
+        }
         cx.notify();
-        Some((tid, m.ts, m.text, prev))
+        Some((s.session_gen, tid, m.id, m.cli_id, m.ts, m.text, prev))
     });
-    let Some((tid, ts, text, prev)) = prepared else {
+    let Some((sess_gen, tid, msg_id, cli_id, ts, text, prev)) = prepared else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
         let res = spawn_bg(async move {
-            tokio::task::spawn_blocking(move || api::star(&tid, ts, &text))
+            tokio::task::spawn_blocking(move || api::star(&tid_bg, ts, &text))
                 .await
                 .map_err(|e| e.to_string())?
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
-        if let Err(e) = res {
-            store.update(cx, |s, cx| {
-                if let Some(x) = s.messages.get_mut(idx) {
-                    x.starred = prev;
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            match res {
+                Ok(()) => {
+                    if s.active.as_deref() == Some(tid.as_str()) && !s.has_newer {
+                        api::update_thread_msg_cache(&tid, &s.messages);
+                    } else {
+                        api::invalidate_thread_msg_cache(&tid);
+                    }
                 }
-                s.show_toast(e, true, cx);
-            });
-        }
+                Err(e) => {
+                    if s.active.as_deref() == Some(tid.as_str()) {
+                        if let Some(pos) = find_msg_pos(&s.messages, &msg_id, &cli_id, ts) {
+                            if let Some(x) = s.messages.get_mut(pos) {
+                                x.starred = prev;
+                            }
+                        }
+                        if !s.has_newer {
+                            api::update_thread_msg_cache(&tid, &s.messages);
+                        } else {
+                            api::invalidate_thread_msg_cache(&tid);
+                        }
+                    } else {
+                        api::invalidate_thread_msg_cache(&tid);
+                    }
+                    s.show_toast(e, true, cx);
+                }
+            }
+        });
     })
     .detach();
 }
@@ -2560,8 +3078,11 @@ pub fn forward_batch_now(
     note: String,
     cx: &mut App,
 ) {
-    let (tid, items) = {
+    let (sess_gen, tid, items) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(tid) = s.active.clone() else {
             return;
         };
@@ -2578,7 +3099,7 @@ pub fn forward_batch_now(
         if items.is_empty() {
             return;
         }
-        (tid, items)
+        (s.session_gen, tid, items)
     };
 
     let companion_note = note.trim().to_string();
@@ -2610,7 +3131,10 @@ pub fn forward_batch_now(
         .unwrap_or((0, Some("Task cancelled".into())));
 
         if ok_count > 0 {
-            let active_hit = store.update(cx, |s, cx| {
+            let outcome = store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return None;
+                }
                 s.forward_batch = None;
                 s.forward_search.clear();
                 s.select_mode = false;
@@ -2626,16 +3150,24 @@ pub fn forward_batch_now(
                     )
                 };
                 s.show_toast(text, false, cx);
-                s.active
-                    .clone()
-                    .filter(|aid| targets.iter().any(|t| t == aid))
+                Some(
+                    s.active
+                        .clone()
+                        .filter(|aid| targets.iter().any(|t| t == aid)),
+                )
             });
+            let Some(active_hit) = outcome else {
+                return;
+            };
             if let Some(active_id) = active_hit {
                 reload_chat_async(store.clone(), active_id, cx).await;
             }
             load_threads_async(store, cx).await;
         } else {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 let msg = last_err.unwrap_or_else(|| {
                     i18n::t(s.lang(), "Chia sẻ thất bại", "Share failed").to_string()
                 });
@@ -2648,6 +3180,9 @@ pub fn forward_batch_now(
 
 pub fn recall_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let tid = s.active.clone()?;
         let targets: Vec<(String, String)> = s
             .selected_msgs
@@ -2668,9 +3203,9 @@ pub fn recall_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         s.select_mode = false;
         s.selected_msgs.clear();
         cx.notify();
-        Some((tid, targets))
+        Some((s.session_gen, tid, targets))
     });
-    let Some((tid, targets)) = prepared else {
+    let Some((sess_gen, tid, targets)) = prepared else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -2686,7 +3221,11 @@ pub fn recall_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         })
         .await
         .unwrap_or(0);
-        if ok > 0 {
+        let valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if valid && ok > 0 {
             reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store, cx).await;
         }
@@ -2696,7 +3235,11 @@ pub fn recall_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
 
 pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let tid = s.active.clone()?;
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
         let targets: Vec<(String, String, String)> = s
             .selected_msgs
             .iter()
@@ -2705,10 +3248,9 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
             .map(|m| {
                 let owner = if m.mine {
                     String::new()
-                } else if !m.sender_uid.is_empty() {
-                    m.sender_uid.clone()
                 } else {
-                    tid.clone()
+                    resolve_msg_owner_uid_for_protocol(s, &tid, is_group, m)
+                        .unwrap_or_else(|| "0".to_string())
                 };
                 (m.id.clone(), m.cli_id.clone(), owner)
             })
@@ -2719,9 +3261,9 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         s.select_mode = false;
         s.selected_msgs.clear();
         cx.notify();
-        Some((tid, targets))
+        Some((s.session_gen, tid, targets))
     });
-    let Some((tid, targets)) = prepared else {
+    let Some((sess_gen, tid, targets)) = prepared else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -2740,7 +3282,11 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         })
         .await
         .unwrap_or(0);
-        if ok > 0 {
+        let valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if valid && ok > 0 {
             reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store, cx).await;
         }
@@ -2749,13 +3295,16 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn recall_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (tid, mid, cid) = {
+    let (sess_gen, tid, mid, cid) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (tid, m.id, m.cli_id)
+        (s.session_gen, tid, m.id, m.cli_id)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
@@ -2764,30 +3313,43 @@ pub fn recall_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             .unwrap_or_else(|e| Err(e.to_string()));
         match res {
             Ok(()) => {
-                reload_chat_async(store.clone(), tid, cx).await;
-                load_threads_async(store, cx).await;
+                let valid = cx.update(|cx| {
+                    let s = store.read(cx);
+                    s.logged_in && s.session_gen == sess_gen
+                });
+                if valid {
+                    reload_chat_async(store.clone(), tid, cx).await;
+                    load_threads_async(store, cx).await;
+                }
             }
-            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+            Err(e) => store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen {
+                    s.show_toast(e, true, cx);
+                }
+            }),
         }
     })
     .detach();
 }
 
 pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (tid, mid, cid, owner_uid) = {
+    let (sess_gen, tid, mid, cid, owner_uid) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
         let owner_uid = if m.mine {
             String::new()
-        } else if !m.sender_uid.is_empty() {
-            m.sender_uid
         } else {
-            tid.clone()
+            resolve_msg_owner_uid_for_protocol(s, &tid, is_group, &m)
+                .unwrap_or_else(|| "0".to_string())
         };
-        (tid, m.id, m.cli_id, owner_uid)
+        (s.session_gen, tid, m.id, m.cli_id, owner_uid)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
@@ -2797,16 +3359,33 @@ pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 .unwrap_or_else(|e| Err(e.to_string()));
         match res {
             Ok(()) => {
-                reload_chat_async(store.clone(), tid, cx).await;
-                load_threads_async(store, cx).await;
+                let valid = cx.update(|cx| {
+                    let s = store.read(cx);
+                    s.logged_in && s.session_gen == sess_gen
+                });
+                if valid {
+                    reload_chat_async(store.clone(), tid, cx).await;
+                    load_threads_async(store, cx).await;
+                }
             }
-            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+            Err(e) => store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen {
+                    s.show_toast(e, true, cx);
+                }
+            }),
         }
     })
     .detach();
 }
 
 pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String, cx: &mut App) {
+    let (logged_in, sess_gen, cloud_opt) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen, resolve_cloud_id(s))
+    };
+    if !logged_in {
+        return;
+    }
     let url = url.trim().to_string();
     if url.is_empty() {
         store.update(cx, |s, cx| {
@@ -2819,7 +3398,7 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
         });
         return;
     }
-    let Some(cloud_id) = resolve_cloud_id(store.read(cx)) else {
+    let Some(cloud_id) = cloud_opt else {
         store.update(cx, |s, cx| {
             let msg = i18n::t(
                 s.lang(),
@@ -2833,7 +3412,7 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
 
     static IN_FLIGHT_CLOUD: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let guard_set = IN_FLIGHT_CLOUD.get_or_init(|| Mutex::new(HashSet::new()));
-    let inflight_key = format!("{cloud_id}:{url}");
+    let inflight_key = format!("{sess_gen}:{cloud_id}:{url}");
     if let Ok(mut set) = guard_set.lock() {
         if !set.insert(inflight_key.clone()) {
             return;
@@ -2857,16 +3436,27 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
         if let Ok(mut set) = guard_set.lock() {
             set.remove(&inflight_key);
         }
+        let state = cx.update(|cx| {
+            let s = store.read(cx);
+            (
+                s.logged_in && s.session_gen == sess_gen,
+                s.active.as_deref() == Some(cloud_id.as_str()),
+            )
+        });
+        if !state.0 {
+            return;
+        }
         match res {
             Ok(()) => {
                 api::invalidate_thread_msg_cache(&cloud_id);
-                let is_active =
-                    cx.update(|cx| store.read(cx).active.as_deref() == Some(cloud_id.as_str()));
-                if is_active {
+                if state.1 {
                     reload_chat_async(store.clone(), cloud_id, cx).await;
                 }
                 load_threads_async(store.clone(), cx).await;
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     let msg = i18n::t(
                         s.lang(),
                         "Đã lưu vào My Documents (Cloud)",
@@ -2877,6 +3467,9 @@ pub fn save_url_to_cloud_now(store: Entity<AppStore>, url: String, name: String,
             }
             Err(e) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     let prefix = i18n::t(s.lang(), "Lưu vào Cloud lỗi", "Failed to save to Cloud");
                     s.show_toast(format!("{prefix}: {e}"), true, cx);
                 });
@@ -2895,6 +3488,9 @@ pub fn forward_many_now(
 ) {
     let prepared = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
@@ -2922,9 +3518,16 @@ pub fn forward_many_now(
                 Some((u, file_name_hint(&a.kind, &a.title, &a.url)))
             }
         });
-        (tid, payload, msg_type, is_cloud_only, fallback_media)
+        (
+            s.session_gen,
+            tid,
+            payload,
+            msg_type,
+            is_cloud_only,
+            fallback_media,
+        )
     };
-    let (tid, payload, msg_type, is_cloud_only, fallback_media) = prepared;
+    let (sess_gen, tid, payload, msg_type, is_cloud_only, fallback_media) = prepared;
     let count = targets.len();
     let companion_note = note.trim().to_string();
 
@@ -2967,7 +3570,10 @@ pub fn forward_many_now(
 
         match outcome {
             Ok(used_cloud_fallback) => {
-                let active_hit = store.update(cx, |s, cx| {
+                let res = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return None;
+                    }
                     s.forward_for = None;
                     s.forward_search.clear();
                     let lang = s.lang();
@@ -2993,17 +3599,26 @@ pub fn forward_many_now(
                         format!("Đã chuyển tiếp tới {count} hội thoại")
                     };
                     s.show_toast(msg, false, cx);
-                    s.active
-                        .clone()
-                        .filter(|aid| targets.iter().any(|t| t == aid))
+                    Some(
+                        s.active
+                            .clone()
+                            .filter(|aid| targets.iter().any(|t| t == aid)),
+                    )
                 });
+                let Some(active_hit) = res else {
+                    return;
+                };
                 if let Some(active_id) = active_hit {
                     reload_chat_async(store.clone(), active_id, cx).await;
                 }
                 load_threads_async(store, cx).await;
             }
             Err(e) => {
-                store.update(cx, |s, cx| s.show_toast(e, true, cx));
+                store.update(cx, |s, cx| {
+                    if s.logged_in && s.session_gen == sess_gen {
+                        s.show_toast(e, true, cx);
+                    }
+                });
             }
         }
     })
@@ -3020,6 +3635,13 @@ pub fn poll_create_now(
     is_anonymous: bool,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     let q = question.trim().to_string();
     let clean_opts: Vec<String> = options
         .into_iter()
@@ -3056,7 +3678,10 @@ pub fn poll_create_now(
         .unwrap_or_else(|e| Err(e.to_string()));
         match res {
             Ok(_) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     s.poll_modal_open = false;
                     s.poll_copy_detail.clear();
                     let msg = i18n::t(
@@ -3065,10 +3690,17 @@ pub fn poll_create_now(
                         "Created new group poll",
                     );
                     s.show_toast(msg, false, cx);
+                    true
                 });
-                reload_chat_async(store, group_id, cx).await;
+                if valid {
+                    reload_chat_async(store, group_id, cx).await;
+                }
             }
-            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+            Err(e) => store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen {
+                    s.show_toast(e, true, cx);
+                }
+            }),
         }
     })
     .detach();
@@ -3076,16 +3708,21 @@ pub fn poll_create_now(
 
 pub fn poll_copy_new(store: Entity<AppStore>, poll: api::PollInfo, cx: &mut App) {
     let pid = poll.poll_id;
-    store.update(cx, |s, cx| {
+    let sess_gen = store.update(cx, |s, cx| {
         s.poll_prefill = Some(poll);
         s.poll_modal_open = true;
         cx.notify();
+        s.session_gen
     });
     if pid > 0 {
         cx.spawn(async move |cx: &mut AsyncApp| {
             if let Ok(Ok(fresh)) = spawn_bg(async move { api::poll_detail(pid).await }).await {
                 if !fresh.options.is_empty() {
                     store.update(cx, |s, cx| {
+                        if !s.logged_in || s.session_gen != sess_gen {
+                            return;
+                        }
+                        s.cache_poll_info(pid, fresh.clone());
                         s.poll_prefill = Some(fresh);
                         cx.notify();
                     });
@@ -3097,19 +3734,21 @@ pub fn poll_copy_new(store: Entity<AppStore>, poll: api::PollInfo, cx: &mut App)
 }
 
 pub fn toggle_msg_hidden_now(store: Entity<AppStore>, idx: usize, hidden: bool, cx: &mut App) {
-    let (tid, m) = {
+    let (sess_gen, tid, msg_id, cli_id, ts) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (tid, m)
+        (s.session_gen, tid, m.id, m.cli_id, m.ts)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let mid_bg = m.id.clone();
-        let cid_bg = m.cli_id.clone();
-        let ts = m.ts;
+        let mid_bg = msg_id.clone();
+        let cid_bg = cli_id.clone();
         let res = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
                 api::set_message_hidden(&tid_bg, &mid_bg, &cid_bg, ts, hidden)?;
@@ -3121,45 +3760,83 @@ pub fn toggle_msg_hidden_now(store: Entity<AppStore>, idx: usize, hidden: bool, 
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
 
-        store.update(cx, |s, cx| match res {
-            Ok(hidden_cache) => {
-                if let Some(x) = s.messages.get_mut(idx) {
-                    x.hidden = hidden;
-                }
-                let tail_start = s.messages.len().saturating_sub(api::THREAD_MSG_CACHE_MAX_LEN);
-                api::update_thread_msg_cache(&tid, &s.messages[tail_start..]);
-                s.hidden_msgs_cache = hidden_cache;
-                let msg = if hidden {
-                    i18n::t(
-                        s.lang(),
-                        "Đã ẩn tin nhắn (bấm biểu tượng Mắt trên thanh chat hoặc vào Thùng rác để xem)",
-                        "Message hidden (click the Eye icon on the chat bar or open Trash to view)",
-                    )
-                } else {
-                    i18n::t(s.lang(), "Đã hiển thị lại tin nhắn", "Message unhidden")
-                };
-                s.show_toast(msg, false, cx);
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
             }
-            Err(e) => s.show_toast(e, true, cx),
+            match res {
+                Ok(hidden_cache) => {
+                    s.hidden_msgs_cache = hidden_cache;
+                    if s.active.as_deref() == Some(tid.as_str()) {
+                        if let Some(pos) = find_msg_pos(&s.messages, &msg_id, &cli_id, ts) {
+                            if let Some(x) = s.messages.get_mut(pos) {
+                                x.hidden = hidden;
+                            }
+                        }
+                        if !s.has_newer {
+                            let tail_start = s
+                                .messages
+                                .len()
+                                .saturating_sub(api::THREAD_MSG_CACHE_MAX_LEN);
+                            api::update_thread_msg_cache(&tid, &s.messages[tail_start..]);
+                            if let Some(prev) = s
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| !m.hidden && m.kind != "chat.delete")
+                                .cloned()
+                            {
+                                if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                                    th.last = api::preview_text(&prev);
+                                    th.last_ts = prev.ts;
+                                    th.last_mine = prev.mine;
+                                    th.last_sender = if prev.mine {
+                                        String::new()
+                                    } else {
+                                        prev.sender.clone()
+                                    };
+                                }
+                            }
+                        } else {
+                            api::invalidate_thread_msg_cache(&tid);
+                        }
+                    } else {
+                        api::invalidate_thread_msg_cache(&tid);
+                    }
+                    let msg = if hidden {
+                        i18n::t(
+                            s.lang(),
+                            "Đã ẩn tin nhắn (bấm biểu tượng Mắt trên thanh chat hoặc vào Thùng rác để xem)",
+                            "Message hidden (click the Eye icon on the chat bar or open Trash to view)",
+                        )
+                    } else {
+                        i18n::t(s.lang(), "Đã hiển thị lại tin nhắn", "Message unhidden")
+                    };
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
         });
     })
     .detach();
 }
 
 pub fn trash_msg_now(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (tid, m) = {
+    let (sess_gen, tid, msg_id, cli_id, ts) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (tid, m)
+        (s.session_gen, tid, m.id, m.cli_id, m.ts)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let mid_bg = m.id.clone();
-        let cid_bg = m.cli_id.clone();
-        let ts = m.ts;
+        let mid_bg = msg_id.clone();
+        let cid_bg = cli_id.clone();
         let res = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
                 api::set_message_trashed(&tid_bg, &mid_bg, &cid_bg, ts, true)?;
@@ -3171,43 +3848,71 @@ pub fn trash_msg_now(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
 
-        store.update(cx, |s, cx| match res {
-            Ok(hidden_cache) => {
-                if idx < s.messages.len() {
-                    s.messages.remove(idx);
-                }
-                let tail_start = s
-                    .messages
-                    .len()
-                    .saturating_sub(api::THREAD_MSG_CACHE_MAX_LEN);
-                api::update_thread_msg_cache(&tid, &s.messages[tail_start..]);
-                if let Some(prev) = s
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| !m.hidden && m.kind != "chat.delete")
-                    .cloned()
-                {
-                    if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
-                        th.last = api::preview_text(&prev);
-                        th.last_ts = prev.ts;
-                        th.last_mine = prev.mine;
-                        th.last_sender = if prev.mine {
-                            String::new()
-                        } else {
-                            prev.sender.clone()
-                        };
-                    }
-                }
-                s.hidden_msgs_cache = hidden_cache;
-                let msg = i18n::t(
-                    s.lang(),
-                    "Đã chuyển tin nhắn vào Thùng rác",
-                    "Moved message to Trash",
-                );
-                s.show_toast(msg, false, cx);
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
             }
-            Err(e) => s.show_toast(e, true, cx),
+            match res {
+                Ok(hidden_cache) => {
+                    s.hidden_msgs_cache = hidden_cache;
+                    if s.active.as_deref() == Some(tid.as_str()) {
+                        if let Some(pos) = find_msg_pos(&s.messages, &msg_id, &cli_id, ts) {
+                            s.messages.remove(pos);
+                            s.selected_msgs.retain(|&i| i != pos);
+                            for sel in &mut s.selected_msgs {
+                                if *sel > pos {
+                                    *sel -= 1;
+                                }
+                            }
+                            if s.hovered_msg_idx.is_some_and(|h| h >= s.messages.len()) {
+                                s.hovered_msg_idx = None;
+                            }
+                            if s.msg_menu.as_ref().is_some_and(|(mi, _, _)| *mi == pos || *mi >= s.messages.len()) {
+                                s.msg_menu = None;
+                            }
+                            if s.react_for.as_ref().is_some_and(|ri| *ri == pos || *ri >= s.messages.len()) {
+                                s.react_for = None;
+                            }
+                        }
+                        if !s.has_newer {
+                            let tail_start = s
+                                .messages
+                                .len()
+                                .saturating_sub(api::THREAD_MSG_CACHE_MAX_LEN);
+                            api::update_thread_msg_cache(&tid, &s.messages[tail_start..]);
+                            if let Some(prev) = s
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| !m.hidden && m.kind != "chat.delete")
+                                .cloned()
+                            {
+                                if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                                    th.last = api::preview_text(&prev);
+                                    th.last_ts = prev.ts;
+                                    th.last_mine = prev.mine;
+                                    th.last_sender = if prev.mine {
+                                        String::new()
+                                    } else {
+                                        prev.sender.clone()
+                                    };
+                                }
+                            }
+                        } else {
+                            api::invalidate_thread_msg_cache(&tid);
+                        }
+                    } else {
+                        api::invalidate_thread_msg_cache(&tid);
+                    }
+                    let msg = i18n::t(
+                        s.lang(),
+                        "Đã chuyển tin nhắn vào Thùng rác",
+                        "Moved message to Trash",
+                    );
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
         });
     })
     .detach();
@@ -3216,7 +3921,10 @@ pub fn trash_msg_now(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 const RECALLED_PAGE_SIZE: usize = 40;
 
 pub fn load_recalled_page(store: Entity<AppStore>, reset: bool, cx: &mut App) {
-    let before_ts = store.update(cx, |s, cx| {
+    let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return Err(());
+        }
         if !reset && (s.recalled_loading || !s.recalled_has_more) {
             return Err(());
         }
@@ -3227,9 +3935,9 @@ pub fn load_recalled_page(store: Entity<AppStore>, reset: bool, cx: &mut App) {
             s.recalled_msgs.last().map(|x| x.ts)
         };
         cx.notify();
-        Ok(cursor)
+        Ok((s.session_gen, cursor))
     });
-    let Ok(before_ts) = before_ts else {
+    let Ok((sess_gen, before_ts)) = prepared else {
         return;
     };
 
@@ -3245,6 +3953,9 @@ pub fn load_recalled_page(store: Entity<AppStore>, reset: bool, cx: &mut App) {
         .unwrap_or_default();
 
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             let fetched_len = page.len();
             if reset {
                 s.recalled_msgs = page;
@@ -3262,7 +3973,8 @@ pub fn load_recalled_page(store: Entity<AppStore>, reset: bool, cx: &mut App) {
                 }
             }
             s.recalled_total = total.max(s.recalled_msgs.len());
-            s.recalled_has_more = fetched_len >= RECALLED_PAGE_SIZE && s.recalled_msgs.len() < s.recalled_total;
+            s.recalled_has_more =
+                fetched_len >= RECALLED_PAGE_SIZE && s.recalled_msgs.len() < s.recalled_total;
             s.recalled_loading = false;
             cx.notify();
         });
@@ -3271,6 +3983,13 @@ pub fn load_recalled_page(store: Entity<AppStore>, reset: bool, cx: &mut App) {
 }
 
 pub fn refresh_hidden_msgs_now(store: Entity<AppStore>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     load_recalled_page(store.clone(), true, cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         let items = spawn_bg(async move {
@@ -3281,6 +4000,9 @@ pub fn refresh_hidden_msgs_now(store: Entity<AppStore>, cx: &mut App) {
         .await
         .unwrap_or_default();
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             s.hidden_msgs_cache = items;
             cx.notify();
         });
@@ -3289,6 +4011,13 @@ pub fn refresh_hidden_msgs_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid = item.thread_id.clone();
         let res = spawn_bg(async move {
@@ -3320,18 +4049,27 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
 
-        store.update(cx, |s, cx| match res {
-            Ok((cache, fresh)) => {
-                s.hidden_msgs_cache = cache;
-                if s.active.as_deref() == Some(tid.as_str()) {
-                    if let Some(list) = fresh {
-                        s.messages = list;
-                    }
-                }
-                let msg = i18n::t(s.lang(), "Đã khôi phục tin nhắn", "Message restored");
-                s.show_toast(msg, false, cx);
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
             }
-            Err(e) => s.show_toast(e, true, cx),
+            match res {
+                Ok((cache, fresh)) => {
+                    s.hidden_msgs_cache = cache;
+                    if s.active.as_deref() == Some(tid.as_str()) && !s.has_newer {
+                        if let Some(mut list) = fresh {
+                            dedupe_messages(&mut list);
+                            s.messages = list;
+                            api::update_thread_msg_cache(&tid, &s.messages);
+                        }
+                    } else {
+                        api::invalidate_thread_msg_cache(&tid);
+                    }
+                    let msg = i18n::t(s.lang(), "Đã khôi phục tin nhắn", "Message restored");
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
         });
     })
     .detach();
@@ -3344,6 +4082,9 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
 pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
     let trimmed = q.trim().to_string();
     let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         s.chat_search_q = q;
         if trimmed.is_empty() {
             s.chat_search_hits.clear();
@@ -3353,9 +4094,9 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
         }
         let tid = s.active.clone()?;
         cx.notify();
-        Some((tid, s.messages.clone()))
+        Some((s.session_gen, tid, s.messages.clone()))
     });
-    let Some((tid, local_msgs)) = prepared else {
+    let Some((sess_gen, tid, local_msgs)) = prepared else {
         return;
     };
     let q_lower = trimmed.to_lowercase();
@@ -3367,7 +4108,10 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
             .await;
         let still_same = cx.update(|cx| {
             let s = store.read(cx);
-            s.chat_search_q.trim() == trimmed && s.active.as_deref() == Some(tid.as_str())
+            s.logged_in
+                && s.session_gen == sess_gen
+                && s.chat_search_q.trim() == trimmed
+                && s.active.as_deref() == Some(tid.as_str())
         });
         if !still_same {
             return;
@@ -3404,7 +4148,11 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
         .unwrap_or_default();
 
         let first = store.update(cx, |s, cx| {
-            if s.chat_search_q.trim() != trimmed || s.active.as_deref() != Some(tid.as_str()) {
+            if !s.logged_in
+                || s.session_gen != sess_gen
+                || s.chat_search_q.trim() != trimmed
+                || s.active.as_deref() != Some(tid.as_str())
+            {
                 return None;
             }
             let first = hits.first().cloned();
@@ -3478,6 +4226,9 @@ pub fn jump_to_with_preview(
     fallback: Option<MsgPreviewModalState>,
     cx: &mut App,
 ) {
+    if !store.read(cx).logged_in {
+        return;
+    }
     if let Some(i) = find_msg_pos(&store.read(cx).messages, &msg_id, &cli_id, ts) {
         scroll_and_flash(store, i, ts, cx);
         return;
@@ -3508,7 +4259,16 @@ pub fn jump_to_with_preview(
         return;
     }
 
-    let initial_merged = store.read(cx).messages.clone();
+    let (sess_gen, seq, is_group, initial_merged) = store.update(cx, |s, _cx| {
+        s.chat_seq = s.chat_seq.wrapping_add(1);
+        s.load_older_busy = false;
+        s.load_older_tid = None;
+        s.load_newer_busy = false;
+        s.load_newer_tid = None;
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        (s.session_gen, s.chat_seq, is_group, s.messages.clone())
+    });
+
     cx.spawn(async move |cx: &mut AsyncApp| {
         // Nhánh nhanh O(log N): nếu có `ts > 0`, mở trực tiếp cửa sổ quanh `ts`
         // bằng 1 truy vấn SQLite duy nhất (`history_around`) thay vì cuộn từng trang.
@@ -3518,24 +4278,60 @@ pub fn jump_to_with_preview(
                 spawn_bg(async move { api::history_around(&tid_fast, ts, 35, 35).await }).await
             {
                 dedupe_messages(&mut win);
-                if let Some(i) = find_msg_pos(&win, &msg_id, &cli_id, ts) {
-                    let still_active =
-                        cx.update(|cx| store.read(cx).active.as_deref() == Some(tid.as_str()));
-                    if !still_active {
-                        return;
-                    }
-                    store.update(cx, |s, cx| {
+                if find_msg_pos(&win, &msg_id, &cli_id, ts).is_some() {
+                    let applied = store.update(cx, |s, cx| {
+                        if !s.logged_in
+                            || s.session_gen != sess_gen
+                            || s.chat_seq != seq
+                            || s.active.as_deref() != Some(tid.as_str())
+                        {
+                            return None;
+                        }
                         s.messages = win;
                         s.has_older = has_older;
                         s.has_newer = has_newer;
                         s.at_bottom = !has_newer;
                         s.loading_chat = false;
+                        let missing = if is_group {
+                            collect_unresolved_group_sender_uids(s, &tid)
+                        } else {
+                            Vec::new()
+                        };
                         cx.notify();
+                        Some(missing)
                     });
+                    let Some(missing_senders) = applied else {
+                        return;
+                    };
+                    spawn_hydrate_group_senders(
+                        store.clone(),
+                        tid.clone(),
+                        sess_gen,
+                        missing_senders,
+                        cx,
+                    );
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
-                    cx.update(|cx| scroll_and_flash(store, i, ts, cx));
+                    let mid_chk = msg_id.clone();
+                    let cid_chk = cli_id.clone();
+                    cx.update(|cx| {
+                        let pos_opt = {
+                            let s = store.read(cx);
+                            if !s.logged_in
+                                || s.session_gen != sess_gen
+                                || s.chat_seq != seq
+                                || s.active.as_deref() != Some(tid.as_str())
+                            {
+                                None
+                            } else {
+                                find_msg_pos(&s.messages, &mid_chk, &cid_chk, ts)
+                            }
+                        };
+                        if let Some(pos) = pos_opt {
+                            scroll_and_flash(store, pos, ts, cx);
+                        }
+                    });
                     return;
                 }
             }
@@ -3586,27 +4382,28 @@ pub fn jump_to_with_preview(
         .await
         .unwrap_or_else(|_| (Vec::new(), false));
 
-        let still_active = cx.update(|cx| store.read(cx).active.as_deref() == Some(tid.as_str()));
-        if !still_active {
-            return;
-        }
-        if exhausted {
-            store.update(cx, |s, cx| {
+        let found_in_merged = find_msg_pos(&merged, &msg_id, &cli_id, ts).is_some();
+        let applied = store.update(cx, |s, cx| {
+            if !s.logged_in
+                || s.session_gen != sess_gen
+                || s.chat_seq != seq
+                || s.active.as_deref() != Some(tid.as_str())
+            {
+                return None;
+            }
+            if exhausted {
                 s.has_older = false;
-                cx.notify();
-            });
-        }
-        if let Some(i) = find_msg_pos(&merged, &msg_id, &cli_id, ts) {
-            store.update(cx, |s, cx| {
+            }
+            if found_in_merged {
                 s.messages = merged;
+                let missing = if is_group {
+                    collect_unresolved_group_sender_uids(s, &tid)
+                } else {
+                    Vec::new()
+                };
                 cx.notify();
-            });
-            cx.background_executor()
-                .timer(Duration::from_millis(60))
-                .await;
-            cx.update(|cx| scroll_and_flash(store, i, ts, cx));
-        } else {
-            store.update(cx, |s, cx| {
+                Some(Some(missing))
+            } else {
                 if let Some(fb) = fallback {
                     s.msg_preview_modal = Some(fb);
                     cx.notify();
@@ -3618,32 +4415,110 @@ pub fn jump_to_with_preview(
                     );
                     s.show_toast(msg, true, cx);
                 }
-            });
-        }
+                Some(None)
+            }
+        });
+        let Some(Some(missing_senders)) = applied else {
+            return;
+        };
+        spawn_hydrate_group_senders(store.clone(), tid.clone(), sess_gen, missing_senders, cx);
+        cx.background_executor()
+            .timer(Duration::from_millis(60))
+            .await;
+        cx.update(|cx| {
+            let pos_opt = {
+                let s = store.read(cx);
+                if !s.logged_in
+                    || s.session_gen != sess_gen
+                    || s.chat_seq != seq
+                    || s.active.as_deref() != Some(tid.as_str())
+                {
+                    None
+                } else {
+                    find_msg_pos(&s.messages, &msg_id, &cli_id, ts)
+                }
+            };
+            if let Some(pos) = pos_opt {
+                scroll_and_flash(store, pos, ts, cx);
+            }
+        });
     })
     .detach();
 }
 
 /// Quay tức thì từ cửa sổ lịch sử cũ (`has_newer == true`) về các tin nhắn mới nhất.
 pub fn jump_to_latest(store: Entity<AppStore>, cx: &mut App) {
-    let tid_opt = store.update(cx, |s, cx| {
+    let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let tid = s.active.clone()?;
+        s.chat_seq = s.chat_seq.wrapping_add(1);
+        let seq = s.chat_seq;
         s.has_newer = false;
+        s.load_newer_busy = false;
+        s.load_newer_tid = None;
+        s.load_older_busy = false;
+        s.load_older_tid = None;
         s.at_bottom = true;
         s.unread_below = 0;
+        let mut had_cached = false;
         if let Ok(mut local) = api::history_instant(&tid) {
             dedupe_messages(&mut local);
-            s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
-            s.messages = local;
+            if !local.is_empty() {
+                had_cached = true;
+                s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
+                s.messages = local;
+            }
         }
         s.scroll_seq = s.scroll_seq.wrapping_add(1);
         cx.emit(AppEvent::ScrollChatBottom);
         cx.notify();
-        Some(tid)
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        Some((s.session_gen, seq, tid, is_group, had_cached))
     });
-    if tid_opt.is_some() {
-        mark_active_read_now(store, cx);
-    }
+    let Some((sess_gen, seq, tid, is_group, _had_cached)) = prepared else {
+        return;
+    };
+    mark_active_read_now(store.clone(), cx);
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        let Ok(Ok(mut fresh)) =
+            spawn_bg(async move { api::history_local_fresh_async(&tid_bg).await }).await
+        else {
+            return;
+        };
+        dedupe_messages(&mut fresh);
+        let missing_opt = store.update(cx, |s, cx| {
+            if !s.logged_in
+                || s.session_gen != sess_gen
+                || s.chat_seq != seq
+                || s.active.as_deref() != Some(tid.as_str())
+                || s.has_newer
+            {
+                return None;
+            }
+            if !fresh.is_empty() && s.messages != fresh {
+                s.has_older = fresh.len() >= INITIAL_CHAT_LIMIT;
+                s.messages = fresh;
+                api::update_thread_msg_cache(&tid, &s.messages);
+                s.scroll_seq = s.scroll_seq.wrapping_add(1);
+                s.at_bottom = true;
+                cx.emit(AppEvent::ScrollChatBottom);
+            }
+            let missing = if is_group {
+                collect_unresolved_group_sender_uids(s, &tid)
+            } else {
+                Vec::new()
+            };
+            cx.notify();
+            Some(missing)
+        });
+        if let Some(missing) = missing_opt {
+            spawn_hydrate_group_senders(store, tid, sess_gen, missing, cx);
+        }
+    })
+    .detach();
 }
 
 // ---------------------------------------------------------------------------
@@ -3652,6 +4527,9 @@ pub fn jump_to_latest(store: Entity<AppStore>, cx: &mut App) {
 
 pub fn reminder_now(store: Entity<AppStore>, cx: &mut App) {
     let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         let tid = s.active.clone()?;
         let title = s.reminder_title.trim().to_string();
         if title.is_empty() {
@@ -3661,9 +4539,9 @@ pub fn reminder_now(store: Entity<AppStore>, cx: &mut App) {
         }
         let delay_mins = s.reminder_delay_mins.max(1);
         let start_ms = now_ms() + delay_mins * 60_000;
-        Some((tid, title, start_ms))
+        Some((s.session_gen, tid, title, start_ms))
     });
-    let Some((tid, title, start_ms)) = prepared else {
+    let Some((sess_gen, tid, title, start_ms)) = prepared else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -3676,24 +4554,41 @@ pub fn reminder_now(store: Entity<AppStore>, cx: &mut App) {
         .unwrap_or_else(|e| Err(e.to_string()));
         match res {
             Ok(list) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     s.reminder_title.clear();
                     if s.active.as_deref() == Some(tid.as_str()) {
                         s.reminders = list;
                     }
                     let msg = i18n::t(s.lang(), "Đã tạo nhắc hẹn", "Reminder created");
                     s.show_toast(msg, false, cx);
+                    true
                 });
-                cx.update(|cx| load_notifications_now(store, cx));
+                if valid {
+                    cx.update(|cx| load_notifications_now(store, cx));
+                }
             }
-            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+            Err(e) => store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen {
+                    s.show_toast(e, true, cx);
+                }
+            }),
         }
     })
     .detach();
 }
 
 pub fn reminder_remove_now(store: Entity<AppStore>, rid: String, cx: &mut App) {
-    let Some(tid) = store.read(cx).active.clone() else {
+    let (sess_gen, tid_opt) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        (s.session_gen, s.active.clone())
+    };
+    let Some(tid) = tid_opt else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -3706,39 +4601,52 @@ pub fn reminder_remove_now(store: Entity<AppStore>, rid: String, cx: &mut App) {
         .unwrap_or_else(|e| Err(e.to_string()));
         match res {
             Ok(list) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     if s.active.as_deref() == Some(tid.as_str()) {
                         s.reminders = list;
                     }
                     let msg = i18n::t(s.lang(), "Đã xoá nhắc hẹn", "Reminder deleted");
                     s.show_toast(msg, false, cx);
+                    true
                 });
-                cx.update(|cx| load_notifications_now(store, cx));
+                if valid {
+                    cx.update(|cx| load_notifications_now(store, cx));
+                }
             }
-            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+            Err(e) => store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen {
+                    s.show_toast(e, true, cx);
+                }
+            }),
         }
     })
     .detach();
 }
 
 pub fn load_todos_now(store: Entity<AppStore>, cx: &mut App) {
-    let busy = store.update(cx, |s, cx| {
-        if s.todo_loading {
-            true
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in || s.todo_loading {
+            None
         } else {
             s.todo_loading = true;
             cx.notify();
-            false
+            Some(s.session_gen)
         }
     });
-    if busy {
+    let Some(sess_gen) = sess_opt else {
         return;
-    }
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(api::todo_list())
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             match res {
                 Ok(list) => s.todos = list,
                 Err(e) if e.contains("-69") => s.todos.clear(),
@@ -3760,6 +4668,13 @@ pub fn todo_create_now(
     tid: Option<String>,
     cx: &mut App,
 ) {
+    let (logged_in, sess_gen, me) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen, s.my_uid.clone())
+    };
+    if !logged_in {
+        return;
+    }
     let content = content.trim().to_string();
     if content.is_empty() {
         store.update(cx, |s, cx| {
@@ -3768,7 +4683,6 @@ pub fn todo_create_now(
         });
         return;
     }
-    let me = store.read(cx).my_uid.clone();
     let assignees = if me.is_empty() { vec![] } else { vec![me] };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res =
@@ -3779,43 +4693,75 @@ pub fn todo_create_now(
             .unwrap_or_else(|e| Err(e.to_string()));
         match res {
             Ok(()) => {
-                store.update(cx, |s, cx| {
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     s.todo_draft.clear();
                     let msg = i18n::t(s.lang(), "Đã giao việc mới", "Task created");
                     s.show_toast(msg, false, cx);
+                    true
                 });
-                cx.update(|cx| load_todos_now(store, cx));
+                if valid {
+                    cx.update(|cx| load_todos_now(store, cx));
+                }
             }
-            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+            Err(e) => store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen {
+                    s.show_toast(e, true, cx);
+                }
+            }),
         }
     })
     .detach();
 }
 
 pub fn todo_toggle_now(store: Entity<AppStore>, id: String, done: bool, cx: &mut App) {
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         if let Some(t) = s.todos.iter_mut().find(|x| x.id == id) {
             t.done = done;
             cx.notify();
         }
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::todo_set_done(&id, done).await })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
         if let Err(e) = res {
-            store.update(cx, |s, cx| s.show_toast(e, true, cx));
-            cx.update(|cx| load_todos_now(store, cx));
+            let valid = store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return false;
+                }
+                s.show_toast(e, true, cx);
+                true
+            });
+            if valid {
+                cx.update(|cx| load_todos_now(store, cx));
+            }
         }
     })
     .detach();
 }
 
 pub fn todo_delete_now(store: Entity<AppStore>, id: String, cx: &mut App) {
-    store.update(cx, |s, cx| {
+    let sess_opt = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
         s.todos.retain(|x| x.id != id);
         cx.notify();
+        Some(s.session_gen)
     });
+    let Some(sess_gen) = sess_opt else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move { api::todo_delete(&id).await })
             .await
@@ -3823,13 +4769,24 @@ pub fn todo_delete_now(store: Entity<AppStore>, id: String, cx: &mut App) {
         match res {
             Ok(()) => {
                 store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
                     let msg = i18n::t(s.lang(), "Đã xoá công việc", "Task deleted");
                     s.show_toast(msg, false, cx);
                 });
             }
             Err(e) => {
-                store.update(cx, |s, cx| s.show_toast(e, true, cx));
-                cx.update(|cx| load_todos_now(store, cx));
+                let valid = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
+                    s.show_toast(e, true, cx);
+                    true
+                });
+                if valid {
+                    cx.update(|cx| load_todos_now(store, cx));
+                }
             }
         }
     })
@@ -3885,6 +4842,10 @@ pub fn reply_to_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 
 pub fn open_msg_detail(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     let prepared = store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return None;
+        }
+        let m = msg_at(s, idx)?;
         let tid = s.active.clone()?;
         let is_group = s
             .threads
@@ -3910,9 +4871,9 @@ pub fn open_msg_detail(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             error: None,
         });
         cx.notify();
-        Some((tid, is_group, member_ids))
+        Some((s.session_gen, tid, is_group, member_ids, m.id, m.cli_id, m.ts))
     });
-    let Some((tid, is_group, mut member_ids)) = prepared else {
+    let Some((sess_gen, tid, is_group, mut member_ids, msg_id, cli_id, ts)) = prepared else {
         return;
     };
 
@@ -3937,11 +4898,19 @@ pub fn open_msg_detail(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         .unwrap_or_else(|e| (None, Err(e.to_string())));
 
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             if let Some(gi) = loaded_gi {
+                s.cache_group_info(tid.clone(), gi.clone());
                 if s.active.as_deref() == Some(tid.as_str()) {
-                    s.group_info = gi;
+                    s.set_group_info(gi);
                 }
             }
+            if s.active.as_deref() != Some(tid.as_str()) {
+                return;
+            }
+            let resolved_idx = find_msg_pos(&s.messages, &msg_id, &cli_id, ts).unwrap_or(idx);
             match status_res {
                 Ok(entries) => {
                     let max_seen = entries.iter().map(|e| e.seen_msg_id).max().unwrap_or(0);
@@ -3966,9 +4935,9 @@ pub fn open_msg_detail(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                         }
                     }
                     if let Some(cur) = s.msg_detail.as_ref() {
-                        if cur.idx == idx {
+                        if cur.idx == idx || cur.idx == resolved_idx {
                             s.msg_detail = Some(MsgDetailState {
-                                idx,
+                                idx: resolved_idx,
                                 loading: false,
                                 entries,
                                 error: None,
@@ -3978,7 +4947,8 @@ pub fn open_msg_detail(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 }
                 Err(e) => {
                     if let Some(cur) = s.msg_detail.as_mut() {
-                        if cur.idx == idx {
+                        if cur.idx == idx || cur.idx == resolved_idx {
+                            cur.idx = resolved_idx;
                             cur.loading = false;
                             cur.error = Some(e);
                         }
@@ -4099,8 +5069,11 @@ pub fn copy_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 }
 
 pub fn remind_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (tid, title) = {
+    let (sess_gen, tid, title) = {
         let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
         let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
@@ -4110,7 +5083,7 @@ pub fn remind_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         } else {
             m.text
         };
-        (tid, title)
+        (s.session_gen, tid, title)
     };
     let start = now_ms() + 10 * 60 * 1000;
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -4121,6 +5094,9 @@ pub fn remind_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         match res {
             Ok(()) => {
                 let show_info = store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return false;
+                    }
                     let msg = i18n::t(
                         s.lang(),
                         "Đã tạo nhắc hẹn sau 10 phút",
@@ -4135,14 +5111,21 @@ pub fn remind_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                         .await
                         .unwrap_or_default();
                     store.update(cx, |s, cx| {
-                        if s.active.as_deref() == Some(tid.as_str()) {
+                        if s.logged_in
+                            && s.session_gen == sess_gen
+                            && s.active.as_deref() == Some(tid.as_str())
+                        {
                             s.reminders = list;
                             cx.notify();
                         }
                     });
                 }
             }
-            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+            Err(e) => store.update(cx, |s, cx| {
+                if s.logged_in && s.session_gen == sess_gen {
+                    s.show_toast(e, true, cx);
+                }
+            }),
         }
     })
     .detach();
@@ -4154,6 +5137,13 @@ pub fn remind_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 /// - Nếu tệp đã có trong kho tài khoản (`accounts/<uid>/files/...`) thì copy tức thì không tải mạng lại;
 ///   chưa có thì stream trực tiếp không giới hạn dung lượng.
 pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String, cx: &mut App) {
+    let (logged_in, sess_gen, lang) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen, s.lang())
+    };
+    if !logged_in {
+        return;
+    }
     let url = url.trim().to_string();
     if url.is_empty() {
         store.update(cx, |s, cx| {
@@ -4171,7 +5161,6 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
     } else {
         name.trim().to_string()
     };
-    let lang = store.read(cx).lang();
     let dlg_title = i18n::t(lang, "Lưu tệp về máy", "Save file as").to_string();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -4188,7 +5177,10 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
         };
 
         let (started, active_tid) = store.update(cx, |s, cx| {
-            if s.downloading_files.contains(&url) {
+            if !s.logged_in
+                || s.session_gen != sess_gen
+                || s.downloading_files.contains(&url)
+            {
                 return (false, String::new());
             }
             s.downloading_files.insert(url.clone());
@@ -4211,6 +5203,9 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
 
         let reload_info = store.update(cx, |s, cx| {
             s.downloading_files.remove(&url);
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
             match res {
                 Ok(saved_path) => {
                     // Cập nhật `saved_files` để bubble & Info sidebar chuyển ngay sang "Đã tải"
@@ -4287,14 +5282,14 @@ pub fn open_or_download_file(
         }
     }
 
-    let (started, active_tid) = store.update(cx, |s, cx| {
-        if s.downloading_files.contains(&url) {
-            return (false, String::new());
+    let (started, sess_gen, active_tid) = store.update(cx, |s, cx| {
+        if !s.logged_in || s.downloading_files.contains(&url) {
+            return (false, 0, String::new());
         }
         s.downloading_files.insert(url.clone());
         let tid = s.active.clone().unwrap_or_default();
         cx.notify();
-        (true, tid)
+        (true, s.session_gen, tid)
     });
     if !started {
         return;
@@ -4324,6 +5319,9 @@ pub fn open_or_download_file(
 
         let reload_info = store.update(cx, |s, cx| {
             s.downloading_files.remove(&url);
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
             match res {
                 Ok((path, from_cache)) => {
                     s.saved_files.insert(url, path.clone());
@@ -4369,7 +5367,7 @@ pub fn media_rot_store(store: Entity<AppStore>, key: &str, deg: u32, cx: &mut Ap
 
 /// Mở Lightbox media + lazy-hydrate toàn bộ kho ảnh/video lịch sử của hội thoại ở nền.
 pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &mut App) {
-    let (active_tid, need_hydrate) = store.update(cx, |s, cx| {
+    let (sess_gen, active_tid, need_hydrate) = store.update(cx, |s, cx| {
         let active_tid = s.active.clone().unwrap_or_default();
         let cached_media = if !s.media.photos.is_empty() {
             s.media.photos.clone()
@@ -4386,8 +5384,8 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
         s.hovered_msg_idx = None;
         s.lightbox = Some(LightboxState { items, index });
         cx.notify();
-        let need_hydrate = !active_tid.is_empty() && cached_media.is_empty();
-        (active_tid, need_hydrate)
+        let need_hydrate = s.logged_in && !active_tid.is_empty() && cached_media.is_empty();
+        (s.session_gen, active_tid, need_hydrate)
     });
 
     if need_hydrate {
@@ -4400,7 +5398,10 @@ pub fn open_media_lightbox(store: Entity<AppStore>, clicked: LightboxItem, cx: &
                 return;
             }
             store.update(cx, |s, cx| {
-                if s.active.as_deref() != Some(active_tid.as_str()) {
+                if !s.logged_in
+                    || s.session_gen != sess_gen
+                    || s.active.as_deref() != Some(active_tid.as_str())
+                {
                     return;
                 }
                 if s.media.photos.is_empty() {

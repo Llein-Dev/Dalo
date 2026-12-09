@@ -62,6 +62,7 @@ pub struct Palette {
 }
 
 /// Alias tương thích cho các module tham chiếu `ThemePalette`.
+#[allow(dead_code)]
 pub type ThemePalette = Palette;
 
 /// Kiểm tra chuỗi cấu hình theme có đang là chế độ sáng (`"light"`) hay không.

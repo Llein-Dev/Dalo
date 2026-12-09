@@ -30,6 +30,7 @@ use crate::ui::theme::{Palette, hex, hexa};
 #[allow(unused_imports)]
 pub use crate::ui::media::{MediaKind, MediaSrc, media_src};
 
+#[allow(dead_code)]
 pub const EMOJIS: &[&str] = &[
     "😀", "😄", "😁", "😆", "😅", "😂", "🙂", "😉", "😊", "😍", "🥰", "😘", "😋", "😎", "🤓", "🤔",
     "😐", "😴", "😢", "😭", "😡", "🤯", "🥳", "😇", "🤗", "🤭", "🫡", "🙃", "😌", "😏", "👍", "👎",
@@ -215,6 +216,7 @@ pub fn initials(name: &str) -> String {
 }
 
 /// Fallback avatar theo loại thread: OA thiếu ảnh → `"OA"`, còn lại lấy `initials(name)`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn avatar_fallback_text(name: &str, oa: bool) -> String {
     if oa {
         "OA".to_string()
@@ -1733,7 +1735,7 @@ pub fn modal_backdrop(
         .items_center()
         .justify_center()
         .p(px(16.0))
-        .on_scroll_wheel(|_, _, cx| {
+        .on_scroll(|_, _, cx| {
             cx.stop_propagation();
         })
         .on_click(move |_, window, cx| {
@@ -1748,7 +1750,7 @@ pub fn modal_backdrop(
                 .flex()
                 .items_center()
                 .justify_center()
-                .on_scroll_wheel(|_, _, cx| {
+                .on_scroll(|_, _, cx| {
                     cx.stop_propagation();
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {

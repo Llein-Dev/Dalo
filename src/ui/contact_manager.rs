@@ -192,15 +192,54 @@ impl ContactManagerModalView {
     fn build_rows(&self, mode: usize, cx: &App) -> (Vec<ManagedRow>, Vec<api::ConvLabel>) {
         let s = self.store.read(cx);
         let labels = s.conv_labels.clone();
+        let label_meta_by_id: HashMap<i64, (String, String)> = labels
+            .iter()
+            .map(|lb| (lb.id, (lb.text.clone(), lb.color.clone())))
+            .collect();
         let mut label_by_tid: HashMap<&str, Vec<(i64, String, String)>> = HashMap::new();
         for lb in &labels {
             for cid in &lb.conversations {
-                label_by_tid
-                    .entry(cid.as_str())
-                    .or_default()
-                    .push((lb.id, lb.text.clone(), lb.color.clone()));
+                let raw = cid.as_str();
+                let entry = label_by_tid.entry(raw).or_default();
+                if !entry.iter().any(|(id, _, _)| *id == lb.id) {
+                    entry.push((lb.id, lb.text.clone(), lb.color.clone()));
+                }
+                if let Some(stripped) = raw.strip_prefix('g').filter(|s| !s.is_empty()) {
+                    let norm_entry = label_by_tid.entry(stripped).or_default();
+                    if !norm_entry.iter().any(|(id, _, _)| *id == lb.id) {
+                        norm_entry.push((lb.id, lb.text.clone(), lb.color.clone()));
+                    }
+                }
             }
         }
+        let resolve_labels_for = |tid: &str, th_opt: Option<&api::Thread>| -> Vec<(i64, String, String)> {
+            let mut merged: Vec<(i64, String, String)> = Vec::new();
+            if let Some(th) = th_opt {
+                for &lid in &th.label_ids {
+                    if !merged.iter().any(|(id, _, _)| *id == lid) {
+                        if let Some((txt, col)) = label_meta_by_id.get(&lid) {
+                            merged.push((lid, txt.clone(), col.clone()));
+                        }
+                    }
+                }
+            }
+            if let Some(extra) = label_by_tid.get(tid) {
+                for item in extra {
+                    if !merged.iter().any(|(id, _, _)| *id == item.0) {
+                        merged.push(item.clone());
+                    }
+                }
+            }
+            let g_key = format!("g{tid}");
+            if let Some(extra_g) = label_by_tid.get(g_key.as_str()) {
+                for item in extra_g {
+                    if !merged.iter().any(|(id, _, _)| *id == item.0) {
+                        merged.push(item.clone());
+                    }
+                }
+            }
+            merged
+        };
         let thread_map: HashMap<&str, &api::Thread> =
             s.threads.iter().map(|th| (th.id.as_str(), th)).collect();
 
@@ -213,7 +252,7 @@ impl ContactManagerModalView {
                     .map(|x| x.last_ts)
                     .unwrap_or(0)
                     .max(th.map(|x| x.last_ts).unwrap_or(0));
-                let lbs = label_by_tid.get(f.uid.as_str()).cloned().unwrap_or_default();
+                let lbs = resolve_labels_for(f.uid.as_str(), th);
                 rows.push(ManagedRow {
                     id: f.uid.clone(),
                     name: f.name.clone(),
@@ -237,7 +276,7 @@ impl ContactManagerModalView {
             for th in s.threads.iter().filter(|t| t.group) {
                 let st = self.stats.get(&th.id);
                 let last_ts = st.map(|x| x.last_ts).unwrap_or(0).max(th.last_ts);
-                let lbs = label_by_tid.get(th.id.as_str()).cloned().unwrap_or_default();
+                let lbs = resolve_labels_for(th.id.as_str(), Some(th));
                 rows.push(ManagedRow {
                     id: th.id.clone(),
                     name: th.name.clone(),

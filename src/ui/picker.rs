@@ -340,6 +340,7 @@ impl PickerView {
 
     /// Kiểm tra xem bảng chọn có vừa bị đóng bởi click ra ngoài cho đúng `tab` trong 250ms gần đây không
     /// (tránh hiện tượng bấm nút toggle tab trên composer vừa đóng rồi mở lại ngay).
+    #[allow(dead_code)]
     pub fn was_just_dismissed_for_tab(&self, tab: usize) -> bool {
         self.last_outside_dismiss
             .is_some_and(|(t_prev, at)| t_prev == tab && at.elapsed() < Duration::from_millis(250))

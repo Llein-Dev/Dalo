@@ -114,8 +114,18 @@ impl ChatPaneView {
                 }
             }
 
+            let mut should_load_newer = false;
             let (trimmed, returned_bottom) = st_scroll.update(cx, |s, cx| {
                 if s.has_newer {
+                    let near_bottom_edge =
+                        near_bottom || (ev.count >= 10 && ev.visible_range.end + 2 >= ev.count);
+                    if near_bottom_edge
+                        && !s.load_newer_busy
+                        && !s.loading_chat
+                        && !s.messages.is_empty()
+                    {
+                        should_load_newer = true;
+                    }
                     if s.at_bottom {
                         s.at_bottom = false;
                         cx.notify();
@@ -142,6 +152,10 @@ impl ChatPaneView {
                 }
                 (trimmed, near_bottom && was_away)
             });
+
+            if should_load_newer {
+                chat_actions::load_newer(st_scroll.clone(), cx);
+            }
 
             if returned_bottom {
                 chat_actions::mark_active_read_now(st_scroll.clone(), cx);
@@ -855,7 +869,7 @@ impl ChatPaneView {
                         .bottom(px(8.0))
                         .left(px(12.0))
                         .occlude()
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(picker_el),
                 )
@@ -1783,7 +1797,7 @@ impl ChatPaneView {
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
             for (i, p) in items.iter().enumerate() {

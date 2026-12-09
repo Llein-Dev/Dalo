@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -57,6 +57,8 @@ fn poll_fetched_once() -> &'static RwLock<HashSet<i64>> {
     SET.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
+const MAX_BANKCARD_CACHE_ENTRIES: usize = 256;
+
 fn bankcard_cache() -> &'static RwLock<HashMap<String, Option<BankCardInfo>>> {
     static MAP: OnceLock<RwLock<HashMap<String, Option<BankCardInfo>>>> = OnceLock::new();
     MAP.get_or_init(|| RwLock::new(HashMap::new()))
@@ -65,6 +67,32 @@ fn bankcard_cache() -> &'static RwLock<HashMap<String, Option<BankCardInfo>>> {
 fn bankcard_inflight() -> &'static RwLock<HashSet<String>> {
     static SET: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn poll_voter_fetched() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn clear_bubble_static_caches() {
+    if let Ok(mut g) = recalled_expanded().write() {
+        g.clear();
+    }
+    if let Ok(mut g) = file_disk_checked().write() {
+        g.clear();
+    }
+    if let Ok(mut g) = poll_fetched_once().write() {
+        g.clear();
+    }
+    if let Ok(mut g) = bankcard_cache().write() {
+        g.clear();
+    }
+    if let Ok(mut g) = bankcard_inflight().write() {
+        g.clear();
+    }
+    if let Ok(mut g) = poll_voter_fetched().lock() {
+        g.clear();
+    }
 }
 
 fn hash_u64(s: &str) -> u64 {
@@ -194,8 +222,49 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
     })
 }
 
-/// Quote từ payload gốc của tin.
+/// Quote từ trường `m.quote` đã parse sẵn (0 chi phí JSON trên mỗi frame 120Hz),
+/// fallback sang `m.raw` chỉ khi `m.quote.is_none()`.
 pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
+    if let Some(ref qm) = m.quote {
+        let mut msg = qm.msg.trim().to_string();
+        let cli_msg_type = qm.media_type.trim().parse::<i64>().unwrap_or(0);
+        if msg.is_empty() {
+            let fb = match qm.media_type.trim() {
+                "photo" | "image" | "chat.photo" => tr("[Hình ảnh]", "[Photo]"),
+                "video" | "chat.video.msg" => "[Video]",
+                "gif" | "chat.gif" => "[GIF]",
+                "sticker" | "chat.sticker" => "[Sticker]",
+                "voice" | "chat.voice" => tr("[Tin nhắn thoại]", "[Voice message]"),
+                "file" | "share.file" | "chat.file" => tr("[Tệp]", "[File]"),
+                "location" | "chat.location.new" => tr("[Vị trí]", "[Location]"),
+                "contact" | "recommend.user" => tr("[Danh thiếp]", "[Contact]"),
+                "link" => tr("[Liên kết]", "[Link]"),
+                _ => quote_fallback_label(cli_msg_type),
+            };
+            if !fb.is_empty() {
+                msg = fb.to_string();
+            }
+        }
+        if !qm.owner.is_empty()
+            || !qm.owner_id.is_empty()
+            || !msg.is_empty()
+            || qm.ts != 0
+            || !qm.msg_id.is_empty()
+            || !qm.cli_id.is_empty()
+            || !qm.thumb.is_empty()
+        {
+            return Some(QuoteInfo {
+                owner: qm.owner.clone(),
+                owner_id: qm.owner_id.clone(),
+                msg,
+                msg_id: qm.msg_id.clone(),
+                cli_id: qm.cli_id.clone(),
+                cli_msg_type,
+                ts: qm.ts,
+            });
+        }
+        return None;
+    }
     let t = m.raw.trim_start();
     if !t.starts_with('{') {
         return None;
@@ -235,11 +304,6 @@ pub fn voice_duration(m: &api::Message) -> i64 {
 pub fn mmss(secs: i64) -> String {
     let s = secs.max(0);
     format!("{}:{:02}", s / 60, s % 60)
-}
-
-/// URL ảnh sticker chuẩn Zalo.
-pub fn sticker_src(id: i64) -> String {
-    api::sticker_url(id, 130)
 }
 
 /// Nhận diện sticker gửi dưới dạng GIF/ảnh (`chat.gif`/`chat.photo`) không có field `sticker`.
@@ -472,6 +536,13 @@ fn resolve_bankcard_for_store(
     if url.is_empty() {
         return BankCardLoad::Failed;
     }
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return BankCardLoad::Failed;
+    }
     if let Ok(cache) = bankcard_cache().read() {
         if let Some(entry) = cache.get(url) {
             return match entry {
@@ -499,16 +570,23 @@ fn resolve_bankcard_for_store(
             .await
             .ok()
             .flatten();
-            if let Ok(mut cache) = bankcard_cache().write() {
-                if cache.len() >= 128 {
-                    cache.clear();
+            let _ = weak.update(cx, |s, cx| {
+                if s.session_gen == sess_gen && s.logged_in {
+                    if let Ok(mut cache) = bankcard_cache().write() {
+                        if cache.len() >= MAX_BANKCARD_CACHE_ENTRIES && !cache.contains_key(&url_key)
+                        {
+                            if let Some(evict_k) = cache.keys().next().cloned() {
+                                cache.remove(&evict_k);
+                            }
+                        }
+                        cache.insert(url_key.clone(), parsed);
+                    }
+                    if let Ok(mut set) = bankcard_inflight().write() {
+                        set.remove(&url_key);
+                    }
+                    cx.notify();
                 }
-                cache.insert(url_key.clone(), parsed);
-            }
-            if let Ok(mut set) = bankcard_inflight().write() {
-                set.remove(&url_key);
-            }
-            let _ = weak.update(cx, |_, cx| cx.notify());
+            });
         })
         .detach();
     }
@@ -719,35 +797,37 @@ pub fn sender_avatar_src(
     }
 }
 
-/// Tra cứu avatar & tên người gửi tin nhắn nhóm bằng UID trước (group_info → cached_user_mini
-/// → friends → threads → fallback tên), đảm bảo hiển thị ổn định kể cả khi user đổi biệt danh
-/// hoặc nhóm >100 thành viên.
+/// Tra cứu avatar & tên người gửi tin nhắn nhóm bằng `GroupMemberIndex` `O(1)` trước
+/// (`group_member_index.resolve` → `cached_user_mini` → `friends` → `threads`),
+/// đảm bảo hiển thị ổn định ở 120Hz không cần clone `Vec<GroupMember>`.
 fn sender_avatar_for_msg(
     store: &AppStore,
     msg: &api::Message,
     is_group: bool,
     thread_avatar: &str,
     thread_name: &str,
-    members: &[api::GroupMember],
+    member_index: &api::GroupMemberIndex,
 ) -> (String, String, String) {
     if !is_group {
-        return sender_avatar_src(&msg.sender, false, thread_avatar, thread_name, members);
+        return sender_avatar_src(&msg.sender, false, thread_avatar, thread_name, &[]);
     }
     let uid = msg.sender_uid.trim();
+    let valid_uid = !uid.is_empty() && uid != "0";
     let mut name = msg.sender.trim().to_string();
     let mut avatar = String::new();
 
-    if !uid.is_empty() && uid != "0" {
-        if let Some(mm) = members.iter().find(|m| m.uid == uid || m.global == uid) {
-            if !mm.avatar.trim().is_empty() && !mm.avatar.ends_with("/default") {
-                avatar = mm.avatar.trim().to_string();
-            }
-            if (name.is_empty() || api::looks_unresolved_uid_name(&name, uid))
-                && !mm.name.trim().is_empty()
-            {
-                name = mm.name.trim().to_string();
-            }
+    if let Some(mm) = member_index.resolve(uid, &name) {
+        if !mm.avatar.trim().is_empty() && !mm.avatar.ends_with("/default") {
+            avatar = mm.avatar.trim().to_string();
         }
+        if (name.is_empty() || (valid_uid && api::looks_unresolved_uid_name(&name, uid)))
+            && !mm.name.trim().is_empty()
+        {
+            name = mm.name.trim().to_string();
+        }
+    }
+
+    if valid_uid {
         if avatar.is_empty() || name.is_empty() || api::looks_unresolved_uid_name(&name, uid) {
             if let Some(u) = api::cached_user_mini(uid) {
                 if avatar.is_empty() && !u.avatar.trim().is_empty() && !u.avatar.ends_with("/default")
@@ -784,17 +864,63 @@ fn sender_avatar_for_msg(
             }
         }
     }
-    if avatar.is_empty() && !name.is_empty() {
-        if let Some(mm) = members.iter().find(|mm| {
-            mm.name.trim().eq_ignore_ascii_case(&name)
-                && !mm.avatar.trim().is_empty()
-                && !mm.avatar.ends_with("/default")
-        }) {
-            avatar = mm.avatar.trim().to_string();
-        }
-    }
     let ini = initials(&name);
     (avatar, name, ini)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_sender_person_for_card(
+    store: &AppStore,
+    msg: &api::Message,
+    is_group: bool,
+    resolved_name: &str,
+    resolved_avatar: &str,
+    thread_avatar: &str,
+    group_creator_id: &str,
+    member_index: &api::GroupMemberIndex,
+) -> Option<api::GroupMember> {
+    if is_group {
+        let suid = msg.sender_uid.trim();
+        member_index
+            .resolve(suid, resolved_name)
+            .cloned()
+            .or_else(|| {
+                (!suid.is_empty() && suid != "0").then(|| {
+                    let (m_name, m_av) = if let Some(u) = api::cached_user_mini(suid) {
+                        (
+                            if !resolved_name.trim().is_empty()
+                                && !api::looks_unresolved_uid_name(resolved_name, suid)
+                            {
+                                resolved_name.to_string()
+                            } else {
+                                u.name
+                            },
+                            if !resolved_avatar.is_empty() {
+                                resolved_avatar.to_string()
+                            } else {
+                                u.avatar
+                            },
+                        )
+                    } else {
+                        (resolved_name.to_string(), resolved_avatar.to_string())
+                    };
+                    api::GroupMember {
+                        uid: suid.to_string(),
+                        name: m_name,
+                        avatar: m_av,
+                        admin: !group_creator_id.is_empty() && suid == group_creator_id,
+                        ..Default::default()
+                    }
+                })
+            })
+    } else {
+        store.active.clone().map(|tid| api::GroupMember {
+            uid: tid,
+            name: resolved_name.to_string(),
+            avatar: thread_avatar.to_string(),
+            ..Default::default()
+        })
+    }
 }
 
 /// Trích nội dung gốc đã lưu cục bộ trước khi tin nhắn bị thu hồi (`chat.undo`).
@@ -1212,7 +1338,9 @@ pub fn render_message_row(
                 font_px,
                 thread_av,
                 thread_name,
-                members,
+                member_index,
+                group_creator_id,
+                sign_admin_msg,
                 reveal_hidden_msgs,
             ) = {
                 let s = store.read(cx);
@@ -1225,7 +1353,9 @@ pub fn render_message_row(
                     msg_font_px(&s.shell_settings.font_size),
                     th.map(|t| t.avatar.clone()).unwrap_or_default(),
                     th.map(|t| t.name.clone()).unwrap_or_default(),
-                    s.group_info.members.clone(),
+                    Arc::clone(&s.group_member_index),
+                    s.group_info.creator_id.clone(),
+                    s.group_info.settings.sign_admin_msg,
                     s.reveal_hidden_msgs,
                 )
             };
@@ -1290,7 +1420,6 @@ pub fn render_message_row(
                                     store,
                                     poll,
                                     &msg,
-                                    &members,
                                     bubble_max_w,
                                     pal,
                                     lang,
@@ -1386,7 +1515,7 @@ pub fn render_message_row(
                     inner_text_max_w,
                     &thread_av,
                     &thread_name,
-                    &members,
+                    &member_index,
                     pal,
                     lang,
                     window,
@@ -1651,30 +1780,109 @@ pub fn render_message_row(
                 bubble_col = bubble_col.items_start();
             }
 
-            // Nhãn tên người gửi (chỉ trong nhóm, tin đến, đầu cụm)
+            // Nhãn tên người gửi + huy hiệu quản trị viên + click mở PersonCard (nhóm, tin đến, đầu cụm)
             if *show_sender && !*mine {
-                let (_, resolved_name, _) = sender_avatar_for_msg(
+                let (resolved_av, resolved_name, _) = sender_avatar_for_msg(
                     store.read(cx),
                     &msg,
                     is_group,
                     &thread_av,
                     &thread_name,
-                    &members,
+                    &member_index,
                 );
                 let sname = if resolved_name.trim().is_empty() {
                     t(lang, "Thành viên", "Member").to_string()
                 } else {
-                    resolved_name
+                    resolved_name.clone()
                 };
-                bubble_col = bubble_col.child(
-                    div()
-                        .pl(px(4.0))
-                        .pb(px(3.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if pal.is_dark { hex(0x8da6cc) } else { pal.muted })
-                        .child(sname),
+                let resolved_mem = member_index.resolve(&msg.sender_uid, &resolved_name);
+                let suid = msg.sender_uid.trim();
+                let is_creator = !group_creator_id.is_empty()
+                    && ((!suid.is_empty() && suid == group_creator_id)
+                        || resolved_mem.is_some_and(|m| m.uid == group_creator_id));
+                let is_admin = is_creator || resolved_mem.is_some_and(|m| m.admin);
+                let show_admin_badge = is_group && is_admin;
+                let person_opt = resolve_sender_person_for_card(
+                    store.read(cx),
+                    &msg,
+                    is_group,
+                    &sname,
+                    &resolved_av,
+                    &thread_av,
+                    &group_creator_id,
+                    &member_index,
                 );
+
+                let mut sender_row = div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "msg-sender-{idx}"
+                    ))))
+                    .pl(px(4.0))
+                    .pb(px(3.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0));
+
+                let sender_color = if is_group && sign_admin_msg && is_admin {
+                    if is_creator {
+                        pal.amber
+                    } else {
+                        pal.accent_fg
+                    }
+                } else if pal.is_dark {
+                    hex(0x8da6cc)
+                } else {
+                    pal.muted
+                };
+                let mut name_lbl = div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(sender_color)
+                    .child(sname);
+                if person_opt.is_some() {
+                    let hov_col = pal.accent_fg;
+                    name_lbl = name_lbl.hover(move |s| s.text_color(hov_col));
+                }
+                sender_row = sender_row.child(name_lbl);
+
+                if show_admin_badge {
+                    let (badge_txt, badge_bg, badge_fg) = if is_creator {
+                        (
+                            t(lang, "Trưởng nhóm", "Owner"),
+                            hexa(0xf59e0b, 0.16),
+                            pal.amber,
+                        )
+                    } else {
+                        (
+                            t(lang, "Phó nhóm", "Admin"),
+                            pal.accent_soft,
+                            pal.accent_fg,
+                        )
+                    };
+                    sender_row = sender_row.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .rounded_full()
+                            .bg(badge_bg)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_fg)
+                            .child(badge_txt),
+                    );
+                }
+
+                if let Some(p) = person_opt {
+                    let st_p = store.clone();
+                    sender_row = sender_row
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            social_actions::open_person_card(st_p.clone(), p.clone(), cx);
+                        });
+                }
+                bubble_col = bubble_col.child(sender_row);
             }
 
             // Bọc bong bóng + pill cảm xúc neo sát góc dưới-phải của chính bong bóng.
@@ -1773,33 +1981,18 @@ pub fn render_message_row(
                         is_group,
                         &thread_av,
                         &thread_name,
-                        &members,
+                        &member_index,
                     );
-                    let person = if is_group {
-                        let suid = msg.sender_uid.trim();
-                        members
-                            .iter()
-                            .find(|mm| {
-                                (!suid.is_empty() && (mm.uid == suid || mm.global == suid))
-                                    || (!name.trim().is_empty() && mm.name.eq_ignore_ascii_case(&name))
-                            })
-                            .cloned()
-                            .or_else(|| {
-                                (!suid.is_empty()).then(|| api::GroupMember {
-                                    uid: suid.to_string(),
-                                    name: name.clone(),
-                                    avatar: src.clone(),
-                                    ..Default::default()
-                                })
-                            })
-                    } else {
-                        store.read(cx).active.clone().map(|tid| api::GroupMember {
-                            uid: tid,
-                            name: name.clone(),
-                            avatar: thread_av.clone(),
-                            ..Default::default()
-                        })
-                    };
+                    let person = resolve_sender_person_for_card(
+                        store.read(cx),
+                        &msg,
+                        is_group,
+                        &name,
+                        &src,
+                        &thread_av,
+                        &group_creator_id,
+                        &member_index,
+                    );
                     let av_el = render_avatar(store, &src, &name, 30.0, false, pal, cx);
                     if let Some(p) = person {
                         let st_p = store.clone();
@@ -2064,6 +2257,55 @@ fn render_tick(m: &api::Message, pal: Palette) -> AnyElement {
 // Trích dẫn (Quote / Reply)
 // ---------------------------------------------------------------------------
 
+fn resolve_quote_owner_name(s: &AppStore, raw_owner: &str, raw_owner_id: &str, lang: Lang) -> String {
+    let owner = raw_owner.trim();
+    let oid = raw_owner_id.trim();
+    let needs_resolve =
+        owner.is_empty() || (!oid.is_empty() && api::looks_unresolved_uid_name(owner, oid));
+    if !needs_resolve {
+        return owner.to_string();
+    }
+    if !oid.is_empty() && oid != "0" {
+        let my_uid = if !s.my_uid.trim().is_empty() {
+            s.my_uid.trim()
+        } else {
+            s.me.uid.trim()
+        };
+        if !my_uid.is_empty() && oid == my_uid {
+            return t(lang, "Bạn", "You").to_string();
+        }
+        if let Some(mm) = s.group_member_index.get_by_uid(oid) {
+            let n = mm.name.trim();
+            if !n.is_empty() && !api::looks_unresolved_uid_name(n, oid) {
+                return n.to_string();
+            }
+        }
+        if let Some(mini) = api::cached_user_mini(oid) {
+            let n = mini.name.trim();
+            if !n.is_empty() && !api::looks_unresolved_uid_name(n, oid) {
+                return n.to_string();
+            }
+        }
+        if let Some(f) = s.friends.iter().find(|f| f.uid == oid) {
+            let n = f.name.trim();
+            if !n.is_empty() && !api::looks_unresolved_uid_name(n, oid) {
+                return n.to_string();
+            }
+        }
+        if let Some(th) = s.threads.iter().find(|th| !th.group && th.id == oid) {
+            let n = th.name.trim();
+            if !n.is_empty() && !api::looks_unresolved_uid_name(n, oid) {
+                return n.to_string();
+            }
+        }
+    }
+    if !owner.is_empty() {
+        owner.to_string()
+    } else {
+        t(lang, "Tin nhắn gốc", "Original message").to_string()
+    }
+}
+
 fn render_quote_block(
     store: &Entity<AppStore>,
     q: QuoteInfo,
@@ -2072,11 +2314,7 @@ fn render_quote_block(
     lang: Lang,
     cx: &mut App,
 ) -> AnyElement {
-    let owner_display = if q.owner.trim().is_empty() {
-        t(lang, "Tin nhắn gốc", "Original message").to_string()
-    } else {
-        q.owner.clone()
-    };
+    let owner_display = resolve_quote_owner_name(store.read(cx), &q.owner, &q.owner_id, lang);
     let owner_for_click = owner_display.clone();
     let preview: String = if q.msg.trim().is_empty() {
         t(lang, "[Tin nhắn]", "[Message]").to_string()
@@ -2190,7 +2428,7 @@ fn render_bubble_body(
     inner_text_max_w: f32,
     thread_av: &str,
     thread_name: &str,
-    members: &[api::GroupMember],
+    member_index: &api::GroupMemberIndex,
     pal: Palette,
     lang: Lang,
     window: &mut Window,
@@ -2213,7 +2451,7 @@ fn render_bubble_body(
 
     // 3. Bình chọn nhóm (Poll)
     if let Some(poll) = poll_of(msg) {
-        return render_poll_bubble(store, poll, msg, members, bubble_max_w, pal, lang, cx);
+        return render_poll_bubble(store, poll, msg, bubble_max_w, pal, lang, cx);
     }
 
     // 4. Rich OA / ZInstant / Webcontent (trước attachment vì OA hay đính kèm link cũ)
@@ -2233,7 +2471,7 @@ fn render_bubble_body(
             return render_photo_album(
                 store,
                 &photos,
-                members,
+                member_index,
                 idx,
                 bubble_max_w,
                 pal,
@@ -2253,7 +2491,7 @@ fn render_bubble_body(
                     msg,
                     att,
                     &caption,
-                    members,
+                    member_index,
                     idx,
                     bubble_max_w,
                     pal,
@@ -2275,7 +2513,7 @@ fn render_bubble_body(
                     is_group,
                     thread_av,
                     thread_name,
-                    members,
+                    member_index,
                 );
                 return render_location_bubble(store, att, &sav, &sname, pal, lang, cx);
             }
@@ -2300,7 +2538,7 @@ fn render_bubble_body(
                             store,
                             &msg.text,
                             &msg.mentions,
-                            members,
+                            member_index,
                             font_px,
                             link_w,
                             pal.text,
@@ -2367,7 +2605,7 @@ fn render_bubble_body(
         store,
         &text,
         &msg.mentions,
-        members,
+        member_index,
         eff_font_px,
         inner_text_max_w,
         pal.text,
@@ -2568,7 +2806,7 @@ fn render_media_bubble(
     msg: &api::Message,
     att: &api::Attachment,
     caption: &str,
-    members: &[api::GroupMember],
+    member_index: &api::GroupMemberIndex,
     msg_idx: usize,
     bubble_max_w: f32,
     pal: Palette,
@@ -2799,7 +3037,7 @@ fn render_media_bubble(
                     store,
                     caption,
                     &msg.mentions,
-                    members,
+                    member_index,
                     font_px,
                     (w - 24.0).max(140.0),
                     pal.text,
@@ -2859,7 +3097,7 @@ fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
 fn render_photo_album(
     store: &Entity<AppStore>,
     photos: &[api::Message],
-    members: &[api::GroupMember],
+    member_index: &api::GroupMemberIndex,
     msg_idx: usize,
     bubble_max_w: f32,
     pal: Palette,
@@ -3058,7 +3296,7 @@ fn render_photo_album(
                     store,
                     &album_caption,
                     &album_mentions,
-                    members,
+                    member_index,
                     font_px,
                     (total_w - 24.0).max(140.0),
                     pal.text,
@@ -4496,12 +4734,10 @@ fn render_call_bubble(
 // Poll Bubble (đọc trực tiếp `store.poll_cache` + quick vote + Xem chi tiết)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn render_poll_bubble(
     store: &Entity<AppStore>,
     initial: api::PollInfo,
     msg: &api::Message,
-    members: &[api::GroupMember],
     bubble_max_w: f32,
     pal: Palette,
     lang: Lang,
@@ -4529,11 +4765,9 @@ fn render_poll_bubble(
         .max(cur.options.iter().map(|o| o.votes).sum::<i64>());
     let creator = poll_creator_of(&msg.raw);
     let empty_extra: HashMap<String, api::UserMini> = HashMap::new();
-    let _ = members;
 
     // Tự batch-resolve các voter trong bubble bình chọn còn thiếu tên/avatar (chạy đúng 1 lần mỗi UID).
     {
-        static VOTER_FETCHED: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
         let mut missing_voters = Vec::new();
         {
             let s = store.read(cx);
@@ -4542,9 +4776,7 @@ fn render_poll_bubble(
                     let (vn, vav) =
                         crate::ui::common::resolve_person_identity(s, vuid, "", &empty_extra);
                     if crate::ui::common::person_needs_profile_fetch(vuid, &vn, &vav) {
-                        if let Ok(mut guard) =
-                            VOTER_FETCHED.get_or_init(|| std::sync::Mutex::new(HashSet::new())).lock()
-                        {
+                        if let Ok(mut guard) = poll_voter_fetched().lock() {
                             if guard.insert(vuid.clone()) {
                                 missing_voters.push(vuid.clone());
                             }
@@ -5865,7 +6097,7 @@ fn render_mention_rich_text(
     store: &Entity<AppStore>,
     text: &str,
     mentions: &[api::MentionSpan],
-    members: &[api::GroupMember],
+    member_index: &api::GroupMemberIndex,
     font_px: f32,
     max_inner_w: f32,
     color: Hsla,
@@ -5873,7 +6105,12 @@ fn render_mention_rich_text(
     msg_idx: usize,
     cx: &mut App,
 ) -> AnyElement {
-    let segs = split_mentions(text, mentions, members);
+    let segs = if !mentions.is_empty() || !text.contains('@') {
+        split_mentions(text, mentions, &[])
+    } else {
+        let s = store.read(cx);
+        split_mentions(text, mentions, &s.group_info.members)
+    };
     let has_mention = segs
         .iter()
         .any(|s| matches!(s, MentionSegment::Mention { .. }));
@@ -5973,9 +6210,8 @@ fn render_mention_rich_text(
                 uid,
                 is_all,
             } => {
-                let mem_match = members
-                    .iter()
-                    .find(|m| (!uid.is_empty() && m.uid == uid) || m.name == label.trim_start_matches('@'))
+                let mem_match = member_index
+                    .resolve(&uid, label.trim_start_matches('@'))
                     .cloned();
                 let clickable_mention = !is_all && !uid.is_empty() && uid != "-1";
                 let mention_key = format!("{msg_idx}-{si}");
@@ -6098,5 +6334,28 @@ mod tests {
         assert_eq!(card.bin, "970422");
         assert_eq!(card.short_name, "MB");
         assert_eq!(card.account_no, "9988776655");
+    }
+
+    #[test]
+    fn quote_of_prefers_preparsed_quote_meta_without_reparsing_raw_json() {
+        let m = api::Message {
+            raw: "not-even-valid-json{{{".into(),
+            quote: Some(api::QuoteMeta {
+                owner: "Minh".into(),
+                owner_id: "100001".into(),
+                msg: "".into(),
+                msg_id: "m99".into(),
+                cli_id: "c99".into(),
+                ts: 1_700_000_000_000,
+                thumb: "https://example.com/t.jpg".into(),
+                media_type: "photo".into(),
+            }),
+            ..Default::default()
+        };
+        let q = quote_of(&m).expect("pre-parsed quote used");
+        assert_eq!(q.owner, "Minh");
+        assert_eq!(q.owner_id, "100001");
+        assert_eq!(q.msg_id, "m99");
+        assert!(!q.msg.is_empty());
     }
 }

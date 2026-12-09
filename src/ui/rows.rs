@@ -115,8 +115,10 @@ pub fn same_sender(a: &Message, b: &Message) -> bool {
     }
     let ua = a.sender_uid.trim();
     let ub = b.sender_uid.trim();
-    if !ua.is_empty() && !ub.is_empty() {
-        return ua == ub;
+    let ua = if ua == "0" { "" } else { ua };
+    let ub = if ub == "0" { "" } else { ub };
+    if !ua.is_empty() || !ub.is_empty() {
+        return !ua.is_empty() && ua == ub;
     }
     let sa = a.sender.trim();
     let sb = b.sender.trim();
@@ -647,5 +649,49 @@ mod tests {
             Row::Msg { run, .. } => assert_eq!(run, &vec![0, 1, 2]),
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn distinct_sender_uids_with_identical_display_name_do_not_group() {
+        let t0 = 1_700_000_100_000;
+        let mut m1 = msg(t0, false, "Minh", "Xin chào");
+        m1.sender_uid = "100001".into();
+        let mut m2 = msg(t0 + 4_000, false, "Minh", "Mình cũng tên Minh");
+        m2.sender_uid = "100002".into();
+
+        assert!(!same_sender(&m1, &m2));
+        assert!(!same_group(&m1, &m2));
+
+        let rows = build_rows(&[m1, m2], true);
+        let flags: Vec<(bool, bool, bool, bool)> = rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Msg {
+                    show_avatar,
+                    show_sender,
+                    first_of_group,
+                    last_of_group,
+                    ..
+                } => Some((*show_avatar, *show_sender, *first_of_group, *last_of_group)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            vec![(true, true, true, true), (true, true, true, true)],
+            "2 thành viên khác sender_uid nhưng trùng tên 'Minh' tuyệt đối không được gom chung cụm"
+        );
+    }
+
+    #[test]
+    fn same_sender_uid_groups_even_when_display_name_changes() {
+        let t0 = 1_700_000_100_000;
+        let mut m1 = msg(t0, false, "Minh", "Tin 1");
+        m1.sender_uid = "100001".into();
+        let mut m2 = msg(t0 + 4_000, false, "Minh Nguyễn", "Tin 2");
+        m2.sender_uid = "100001".into();
+
+        assert!(same_sender(&m1, &m2));
+        assert!(same_group(&m1, &m2));
     }
 }

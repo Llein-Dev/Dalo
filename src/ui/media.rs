@@ -116,6 +116,7 @@ pub fn media_dims(raw: &str) -> Option<(u32, u32)> {
 /// Giá trị `aspect-ratio` CSS cho khung ảnh: dims khai báo, xoay 90/270 thì
 /// lật (hoán đổi w/h) — như `boxRatio` của `Image.svelte`. Không có dims →
 /// `"4 / 3"` (mặc định Zalo khi thiếu metadata).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn ratio_css(dims: Option<(u32, u32)>, rot: u32) -> String {
     match dims {
         Some((w, h)) if w > 0 && h > 0 => {
@@ -182,6 +183,7 @@ pub const PAN_LIMIT: f64 = 800.0;
 
 /// Nhân zoom một bước rồi kẹp [0.5..6], làm tròn 2 số thập phân để chữ số
 /// không trôi (`+(zoom * f).toFixed(2)`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn zoom_step(cur: f64, factor: f64) -> f64 {
     let next = (cur * factor * 100.0).round() / 100.0;
     next.clamp(ZOOM_MIN, ZOOM_MAX)

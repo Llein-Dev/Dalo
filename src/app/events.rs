@@ -31,6 +31,26 @@ fn json_id(v: Option<&Value>) -> String {
     }
 }
 
+fn last_sync_reload_slot() -> &'static Mutex<(Option<u64>, Instant)> {
+    static LAST_SYNC_RELOAD: OnceLock<Mutex<(Option<u64>, Instant)>> = OnceLock::new();
+    LAST_SYNC_RELOAD
+        .get_or_init(|| Mutex::new((None, Instant::now() - Duration::from_secs(20))))
+}
+
+fn reset_last_sync_reload() {
+    if let Ok(mut g) = last_sync_reload_slot().lock() {
+        *g = (None, Instant::now());
+    }
+}
+
+fn clear_all_static_ui_caches() {
+    crate::ui::rich::clear_link_cache();
+    crate::ui::info::clear_person_cache();
+    crate::ui::bubbles::clear_bubble_static_caches();
+    reset_last_sync_reload();
+    clear_all_app_caches();
+}
+
 pub fn sync_summary(v: &Value) -> String {
     let status = v.get("status").and_then(|x| x.as_str()).unwrap_or("");
     let running = v.get("running").and_then(|x| x.as_bool()).unwrap_or(false);
@@ -119,6 +139,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
         });
     }
 
+    let boot_gen = store.read(cx).session_gen;
     cx.spawn(async move |cx: &mut AsyncApp| {
         let st = spawn_bg(api::restore())
             .await
@@ -133,32 +154,52 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
                 .and_then(|x| x.as_str())
                 .unwrap_or("?")
                 .to_string();
-            store.update(cx, |s, cx| {
+            let accepted = store.update(cx, |s, cx| {
+                if s.session_gen != boot_gen && s.logged_in {
+                    return false;
+                }
+                s.session_gen = s.session_gen.max(api::current_session_gen());
                 s.account = format!("uid {uid}");
                 s.my_uid = uid;
                 s.logged_in = true;
                 cx.emit(AppEvent::LoggedInChanged(true));
                 cx.notify();
+                true
             });
+            if !accepted {
+                return;
+            }
+            let maint_gen = api::current_session_gen();
             // Tầng 1 tức thì (< 10ms) từ SQLite cục bộ.
             chat_actions::hydrate_threads_local_instant_async(store.clone(), cx).await;
             cx.update(|cx| {
-                load_emoji(store.clone(), cx);
-                load_me(store.clone(), cx);
-                chat_actions::load_threads(store.clone(), cx);
+                if store.read(cx).logged_in {
+                    load_emoji(store.clone(), cx);
+                    load_me(store.clone(), cx);
+                    chat_actions::load_threads(store.clone(), cx);
+                }
             });
             // Bảo trì lưu trữ & tối ưu DB âm thầm 1 lần sau khi UI đã khởi động xong (3s).
-            spawn_bg(async {
+            spawn_bg(async move {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                let _ = tokio::task::spawn_blocking(api::run_background_storage_maintenance).await;
+                if api::current_session_gen() == maint_gen {
+                    let _ = tokio::task::spawn_blocking(api::run_background_storage_maintenance)
+                        .await;
+                }
             });
         } else {
-            store.update(cx, |s, cx| {
+            let should_qr = store.update(cx, |s, cx| {
+                if s.session_gen != boot_gen && s.logged_in {
+                    return false;
+                }
                 s.logged_in = false;
                 cx.emit(AppEvent::LoggedInChanged(false));
                 cx.notify();
+                true
             });
-            cx.update(|cx| start_qr(store.clone(), cx));
+            if should_qr {
+                cx.update(|cx| start_qr(store.clone(), cx));
+            }
         }
     })
     .detach();
@@ -252,33 +293,11 @@ pub fn logout_now(store: Entity<AppStore>, cx: &mut App) {
 pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {
     system::sound::stop_ringtone_loop();
     system::notification::close_incoming_call_notification();
-    crate::ui::rich::clear_link_cache();
-    clear_all_app_caches();
+    clear_all_static_ui_caches();
     store.update(cx, |s, cx| {
         s.logged_in = false;
         s.account.clear();
         s.my_uid.clear();
-        s.threads.clear();
-        s.active = None;
-        s.messages.clear();
-        s.loading_threads = false;
-        s.loading_chat = false;
-        s.has_older = true;
-        s.load_older_busy = false;
-        s.pinned.clear();
-        s.pinned_hidden = false;
-        s.pinned_index = 0;
-        s.media = api::Media::default();
-        s.group_info = api::GroupInfo::default();
-        s.group_name_draft.clear();
-        s.alias.clear();
-        s.reminders.clear();
-        s.reminder_title.clear();
-        s.todos.clear();
-        s.todo_draft.clear();
-        s.todo_loading = false;
-        s.show_info = false;
-        s.person_card = None;
         s.me = api::MeProfile::default();
         s.qr_image = None;
         s.qr_msg.clear();
@@ -286,102 +305,12 @@ pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {
         s.qr_busy = false;
         s.qr_name.clear();
         s.qr_avatar.clear();
-        s.draft.clear();
-        s.pending_attachments.clear();
-        s.composer_fmt_open = false;
-        s.composer_fmt.clear();
-        s.rich_styles_json = None;
-        s.typing_until = 0;
-        s.reply_to = None;
         s.settings_open = false;
         s.sync_open = false;
         s.sync_msg.clear();
         s.sync_progress = SyncProgress::default();
-        s.chat_menu = false;
-        s.call_state = None;
-        s.group_call = None;
-        s.msg_menu = None;
-        s.menu_more = false;
-        s.thread_menu = None;
-        s.thread_mute_sub = false;
-        s.side_ctx = None;
-        s.side_filter_open = false;
-        s.at_bottom = true;
-        s.unread_below = 0;
-        s.uploads.clear();
-        s.react_for = None;
-        s.react_more_open = false;
-        s.react_detail = None;
-        s.pending_own_reacts.clear();
-        s.heart_bursts.clear();
-        s.msg_detail = None;
-        s.msg_preview_modal = None;
-        s.reminder_detail = None;
-        s.flash_ts = 0;
-        s.lightbox = None;
-        s.chat_search_open = false;
-        s.chat_search_q.clear();
-        s.chat_search_hits.clear();
-        s.chat_search_idx = 0;
-        s.search.clear();
-        s.search_open = false;
-        s.global_msg_search_hits.clear();
-        s.only_unread = false;
-        s.only_groups = false;
-        s.stranger_filter = false;
-        s.label_manager_open = false;
-        s.group_popup_open = false;
-        s.group_popup_settings = false;
-        s.group_popup_members = false;
-        s.group_call_invite_open = false;
-        s.group_call_pick_open = false;
-        s.add_to_group_for = None;
-        s.confirm_thread_act = None;
-        s.hide_conv_for = None;
-        s.label_filter = None;
-        s.conv_labels.clear();
-        s.recent_searches.clear();
-        s.unlocked_hidden.clear();
-        s.sticker_open = false;
-        s.saved_packs.clear();
-        s.owned_packs.clear();
-        s.sticker_packs.clear();
-        s.sticker_store_packs.clear();
-        s.sticker_pack_hits.clear();
-        s.sticker_pack_loading.clear();
-        s.sticker_preview_pack = None;
-        s.sticker_preview_detail = None;
-        s.sticker_recent.clear();
-        s.sticker_hits.clear();
-        s.gif_items.clear();
-        s.friends.clear();
-        s.friends_loading = false;
-        s.incoming_reqs.clear();
-        s.sent_reqs.clear();
-        s.reqs_loading = false;
-        s.notifications.clear();
-        s.notifs_loading = false;
-        s.notifs_seen_ts = 0;
-        s.notifs_read_ids.clear();
-        s.notifs_state_loaded = false;
-        s.hidden_msgs_cache.clear();
-        s.poll_cache.clear();
-        s.poll_detail_modal = None;
-        s.poll_detail_edit = false;
-        s.poll_modal_open = false;
-        s.poll_prefill = None;
-        s.poll_copy_detail.clear();
-        s.create_group_open = false;
-        s.invite_group_open = false;
-        s.profile_modal_open = false;
-        s.select_mode = false;
-        s.selected_msgs.clear();
-        s.forward_for = None;
-        s.forward_batch = None;
-        s.forward_search.clear();
-        s.saved_files.clear();
-        s.downloading_files.clear();
-        s.playing_voice_url = None;
+        s.logout_confirm = false;
+        s.reset_account_session_state();
         s.rail_tab = 0;
         s.side_tab = 0;
         s.contacts_tab = 0;
@@ -534,6 +463,8 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
         "group-call-ended" => handle_group_call_ended(store, payload, cx),
         "data-wiped" | "logged-out" => reset_session(store.clone(), cx),
         "sync-progress" => handle_sync_progress(store, payload, cx),
+        "sync-postprocess-done" => handle_post_sync_or_reconnect(store, false, cx),
+        "ws-reconnected" | "ws_reconnected" => handle_post_sync_or_reconnect(store, true, cx),
         "session-expired" => {
             reset_session(store.clone(), cx);
             store.update(cx, |s, cx| {
@@ -668,41 +599,33 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         .get("auto_sync")
         .and_then(|x| x.as_bool())
         .unwrap_or(false);
-    crate::ui::rich::clear_link_cache();
-    clear_all_app_caches();
+    system::sound::stop_ringtone_loop();
+    system::notification::close_incoming_call_notification();
+    clear_all_static_ui_caches();
     let saved_packs = api::saved_packs();
     let sticker_recent = api::recent_stickers();
 
     store.update(cx, |s, cx| {
-        s.threads.clear();
-        s.active = None;
-        s.messages.clear();
-        s.pinned.clear();
-        s.media = api::Media::default();
-        s.group_info = api::GroupInfo::default();
-        s.reminders.clear();
-        s.todos.clear();
+        let qr_name = std::mem::take(&mut s.qr_name);
+        let qr_avatar = std::mem::take(&mut s.qr_avatar);
+        s.reset_account_session_state();
         s.saved_packs = saved_packs;
         s.sticker_recent = sticker_recent;
-        s.owned_packs.clear();
-        s.sticker_packs.clear();
-        s.conv_labels.clear();
-        s.stranger_filter = false;
-        s.group_popup_open = false;
-        s.group_popup_settings = false;
-        s.group_popup_members = false;
-        s.recent_searches.clear();
-        s.unlocked_hidden.clear();
         s.account = format!("uid {uid}");
         s.my_uid = uid;
         s.logged_in = true;
         s.qr_image = None;
         s.qr_msg.clear();
+        s.qr_err = false;
+        s.qr_busy = false;
         s.me = api::MeProfile {
-            name: std::mem::take(&mut s.qr_name),
-            avatar: std::mem::take(&mut s.qr_avatar),
+            name: qr_name,
+            avatar: qr_avatar,
             ..Default::default()
         };
+        s.rail_tab = 0;
+        s.side_tab = 0;
+        s.contacts_tab = 0;
         let lang = s.lang();
         if auto_sync {
             s.sync_open = true;
@@ -724,9 +647,17 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                 percent: 5,
                 ..Default::default()
             };
+        } else {
+            s.sync_open = false;
+            s.sync_msg.clear();
+            s.sync_progress = SyncProgress::default();
         }
+        s.sync_unread_badge();
         let logged_msg = i18n::t(lang, "Đã đăng nhập", "Logged in");
         s.show_toast(logged_msg, false, cx);
+        cx.emit(AppEvent::ComposerSetDraft(String::new()));
+        cx.emit(AppEvent::SyncIncomingCallWindow(None));
+        cx.emit(AppEvent::SyncActiveCallWindow(ActiveCallSnapshot::None));
         cx.emit(AppEvent::LoggedInChanged(true));
         cx.notify();
     });
@@ -905,6 +836,7 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     }
 
     if terminal {
+        let sess_gen = store.read(cx).session_gen;
         if !sync_peer_after_call.is_empty() {
             let store_sync = store.clone();
             let peer_ref = sync_peer_after_call;
@@ -912,6 +844,13 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                 cx.background_executor()
                     .timer(Duration::from_millis(1200))
                     .await;
+                let still_valid = cx.update(|cx| {
+                    let s = store_sync.read(cx);
+                    s.logged_in && s.session_gen == sess_gen
+                });
+                if !still_valid {
+                    return;
+                }
                 api::invalidate_thread_msg_cache(&peer_ref);
                 let is_active = cx
                     .update(|cx| store_sync.read(cx).active.as_deref() == Some(peer_ref.as_str()));
@@ -931,6 +870,9 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                 .timer(Duration::from_millis(2200))
                 .await;
             store_clear.update(cx, |s, cx| {
+                if s.session_gen != sess_gen {
+                    return;
+                }
                 let ended = s
                     .call_state
                     .as_ref()
@@ -1195,11 +1137,19 @@ fn handle_group_call_ended(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     });
 
     if !sync_group_id.is_empty() {
+        let sess_gen = store.read(cx).session_gen;
         let store_sync = store.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             cx.background_executor()
                 .timer(Duration::from_millis(1500))
                 .await;
+            let still_valid = cx.update(|cx| {
+                let s = store_sync.read(cx);
+                s.logged_in && s.session_gen == sess_gen
+            });
+            if !still_valid {
+                return;
+            }
             api::invalidate_thread_msg_cache(&sync_group_id);
             let is_active = cx
                 .update(|cx| store_sync.read(cx).active.as_deref() == Some(sync_group_id.as_str()));
@@ -1220,6 +1170,9 @@ fn handle_group_call_ended(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
 // ---------------------------------------------------------------------------
 
 fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
+    if !store.read(cx).logged_in {
+        return;
+    }
     let prog = SyncProgress::from_value(&payload);
     let chunk_done = payload.get("chunk_done").and_then(|x| x.as_u64());
     let summary = sync_summary(&payload);
@@ -1229,13 +1182,14 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
         cx.notify();
     });
 
-    static LAST_SYNC_RELOAD: OnceLock<Mutex<(Option<u64>, Instant)>> = OnceLock::new();
+    if prog.done {
+        reset_last_sync_reload();
+    }
     let is_final = prog.done && !prog.running;
     let should_refresh = if is_final {
         true
     } else if prog.running {
-        LAST_SYNC_RELOAD
-            .get_or_init(|| Mutex::new((None, Instant::now() - Duration::from_secs(20))))
+        last_sync_reload_slot()
             .lock()
             .map(|mut state| {
                 let first_chunk_ready = chunk_done == Some(0) && state.0 != Some(0);
@@ -1255,17 +1209,26 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
 
     if should_refresh {
         api::invalidate_all_msg_caches();
-        let (active, active_empty) = {
+        let (sess_gen, active, active_empty) = {
             let s = store.read(cx);
-            (s.active.clone(), s.messages.is_empty())
+            (s.session_gen, s.active.clone(), s.messages.is_empty())
         };
         let should_reload_active = is_final || active_empty;
         let store_s = store.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
+            let still_valid =
+                store_s.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+            if !still_valid {
+                return;
+            }
             load_threads_async(store_s.clone(), cx).await;
             if should_reload_active {
-                if let Some(tid) = active {
-                    reload_chat_async(store_s, tid, cx).await;
+                let still_valid =
+                    store_s.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+                if still_valid {
+                    if let Some(tid) = active {
+                        reload_chat_async(store_s, tid, cx).await;
+                    }
                 }
             }
         })
@@ -1273,16 +1236,74 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
     }
 }
 
+/// Xử lý `"sync-postprocess-done"` (sau khi `repair_synced_message_labels` & `resolve_unknown_senders`
+/// hoàn tất trên SQLite) hoặc `"ws_reconnected"` (sau khi WebSocket kết nối lại):
+/// xoá `thread_msg_cache`, nạp lại danh sách hội thoại, và làm mới hội thoại đang mở từ SQLite
+/// để tên người gửi & nhãn vừa sửa hiển thị tức thì.
+fn handle_post_sync_or_reconnect(
+    store: &Entity<AppStore>,
+    is_ws_reconnect: bool,
+    cx: &mut App,
+) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    api::invalidate_all_msg_caches();
+    let store_s = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let still_valid = store_s.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+        if !still_valid {
+            return;
+        }
+        load_threads_async(store_s.clone(), cx).await;
+        let active_tid = store_s.read_with(cx, |s, _| {
+            (s.logged_in && s.session_gen == sess_gen)
+                .then(|| s.active.clone())
+                .flatten()
+        });
+        let Some(tid) = active_tid else {
+            return;
+        };
+        api::invalidate_thread_msg_cache(&tid);
+        if is_ws_reconnect {
+            load_chat_async(store_s, tid, cx).await;
+        } else {
+            let tid_bg = tid.clone();
+            if let Ok(Ok(fresh)) =
+                spawn_bg(async move { api::history_local_fresh_async(&tid_bg).await }).await
+            {
+                store_s.update(cx, |s, cx| {
+                    if s.logged_in
+                        && s.session_gen == sess_gen
+                        && s.active.as_deref() == Some(tid.as_str())
+                    {
+                        chat_actions::apply_loaded_messages(s, &tid, fresh, false, cx);
+                    }
+                });
+            }
+        }
+    })
+    .detach();
+}
+
 fn sync_check_now(store: Entity<AppStore>, cx: &mut App) {
-    store.update(cx, |s, cx| {
+    let sess_gen = store.update(cx, |s, cx| {
         s.sync_msg = i18n::t(s.lang(), "Đang kiểm tra…", "Checking…").into();
         cx.notify();
+        s.session_gen
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(api::sync_status())
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             match res {
                 Ok(v) => {
                     s.sync_progress = SyncProgress::from_value(&v);
@@ -1297,6 +1318,13 @@ fn sync_check_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let Ok((friends_res, inc_res, sent_res)) = spawn_bg(async move {
             tokio::join!(
@@ -1310,6 +1338,9 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
             return;
         };
         store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
             if let Ok(list) = friends_res {
                 s.friends = list;
             }
@@ -1330,7 +1361,18 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
 // ---------------------------------------------------------------------------
 
 pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
+    if !store.read(cx).logged_in {
+        return;
+    }
     let kind = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    if matches!(kind, "ws_reconnected" | "ws-reconnected") {
+        handle_post_sync_or_reconnect(store, true, cx);
+        return;
+    }
+    if matches!(kind, "sync-postprocess-done" | "sync_postprocess_done") {
+        handle_post_sync_or_reconnect(store, false, cx);
+        return;
+    }
     let tid = payload
         .get("thread_id")
         .and_then(|x| x.as_str())
@@ -1713,16 +1755,23 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             chat_actions::load_threads(store.clone(), cx);
         }
         "cloud_sync" => {
+            let sess_gen = store.read(cx).session_gen;
             let store_c = store.clone();
             let tid2 = tid.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
                 api::invalidate_thread_msg_cache(&tid2);
-                let is_active =
-                    cx.update(|cx| store_c.read(cx).active.as_deref() == Some(tid2.as_str()));
+                let is_active = cx.update(|cx| {
+                    let s = store_c.read(cx);
+                    s.logged_in && s.session_gen == sess_gen && s.active.as_deref() == Some(tid2.as_str())
+                });
                 if is_active {
                     load_chat_async(store_c.clone(), tid2, cx).await;
                 }
-                load_threads_async(store_c, cx).await;
+                let still_valid =
+                    store_c.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+                if still_valid {
+                    load_threads_async(store_c, cx).await;
+                }
             })
             .detach();
         }
@@ -1769,6 +1818,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                             m.kind = "chat.undo".to_string();
                             m.text = recalled_label.clone();
                             m.attachment = None;
+                            m.quote = None;
                             m.sticker = None;
                             m.rich = None;
                             m.rtf = None;
@@ -1807,6 +1857,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             }
         }
         "pin" => {
+            let sess_gen = store.read(cx).session_gen;
             let store_p = store.clone();
             let tid2 = tid.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1815,7 +1866,10 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     .await
                     .unwrap_or_default();
                 store_p.update(cx, |s, cx| {
-                    if s.active.as_deref() == Some(tid2.as_str()) {
+                    if s.logged_in
+                        && s.session_gen == sess_gen
+                        && s.active.as_deref() == Some(tid2.as_str())
+                    {
                         s.pinned = pins;
                         s.pinned_hidden = false;
                         cx.notify();
@@ -1883,7 +1937,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             store.update(cx, |s, cx| {
                 if let Some(info) = api::parse_poll_value(&payload) {
                     if info.poll_id > 0 {
-                        s.poll_cache.insert(info.poll_id, info);
+                        s.cache_poll_info(info.poll_id, info);
                     }
                 }
                 s.poll_rev = s.poll_rev.wrapping_add(1);
@@ -1990,7 +2044,6 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
                     .iter()
                     .find(|t| !t.hidden && t.unread > 0)
                     .or_else(|| s.threads.iter().find(|t| !t.hidden))
-                    .or_else(|| s.threads.first())
                     .map(|t| t.id.clone());
                 cx.emit(AppEvent::FocusMainWindow);
                 cx.notify();

@@ -180,6 +180,7 @@ pub fn render_reaction_glyph(code: &str, size_px: f32) -> AnyElement {
 // Placement thuần (neo + clamp + lật) cho popup reaction
 // ---------------------------------------------------------------------------
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Placement {
     pub x: f64,
@@ -187,6 +188,7 @@ pub struct Placement {
     pub flipped_up: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn picker_placement(anchor: (f64, f64, f64, f64), vw: f64, vh: f64, mine: bool) -> Placement {
     let (ax, ay, aw, ah) = anchor;
     let w = PICKER_W.min((vw - 2.0 * PICKER_EDGE).max(1.0));
