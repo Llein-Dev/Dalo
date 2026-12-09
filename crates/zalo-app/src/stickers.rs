@@ -196,7 +196,7 @@ impl AppCore {
             return Ok(v);
         }
 
-        // Fallback 1: repo (`ui/assets`) — dev/self-build.
+        // Fallback: thư mục tài nguyên của repo (`assets` hoặc `ui/assets`) — dev/self-build.
         if let Some(src) = find_repo_ui_assets() {
             // Copy vào data dir để lần sau không phụ thuộc vị trí repo.
             let dir = copy_emoji_assets(&src, &self.data_dir).unwrap_or(src);
@@ -205,14 +205,9 @@ impl AppCore {
             }
         }
 
-        // Fallback 2: trích xuất từ thư mục tài nguyên cục bộ trên hệ thống nếu có.
-        if let Some(pack) = extract_appimage_emoji(&self.data_dir) {
-            return Ok(pack);
-        }
-
         Err(
             "không tìm thấy emoji: cần emoji-sprite.png + emoji-map.json trong data dir \
-             hoặc ui/assets của repo"
+             hoặc thư mục assets của ứng dụng"
                 .into(),
         )
     }
@@ -868,16 +863,18 @@ fn copy_emoji_assets(src: &Path, data_dir: &Path) -> Option<PathBuf> {
     Some(data_dir.to_path_buf())
 }
 
-/// Tìm `ui/assets` của repo: cwd → cạnh binary (và các parent) → compile-time.
+/// Tìm thư mục tài nguyên (`assets` hoặc `ui/assets`): cwd → cạnh binary (và các parent) → compile-time.
 fn find_repo_ui_assets() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("assets"));
         candidates.push(cwd.join("ui/assets"));
     }
     if let Ok(exe) = std::env::current_exe() {
         let mut dir = exe.parent();
         let mut depth = 0;
         while let Some(d) = dir {
+            candidates.push(d.join("assets"));
             candidates.push(d.join("ui/assets"));
             dir = d.parent();
             depth += 1;
@@ -886,82 +883,12 @@ fn find_repo_ui_assets() -> Option<PathBuf> {
             }
         }
     }
-    // `CARGO_MANIFEST_DIR` = crates/zalo-app → ../../ui/assets.
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets"));
     candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui/assets"));
 
     candidates
         .into_iter()
         .find(|dir| dir.join("emoji-sprite.png").is_file() && dir.join("emoji-map.json").is_file())
-}
-
-/// Fallback trích xuất bảng ánh xạ và ảnh sprite emoji từ thư mục giải nén tạm trên máy nếu có.
-fn extract_appimage_emoji(data_dir: &Path) -> Option<Value> {
-    let base = find_appimage_pc_dist()?;
-    let assets = base.join("assets");
-    let sprite_src = std::fs::read_dir(&assets).ok()?.flatten().find_map(|e| {
-        let n = e.file_name().to_string_lossy().to_string();
-        (n.starts_with("emoji.") && n.ends_with(".png")).then(|| e.path())
-    })?;
-
-    let mut map_json = String::from("{}");
-    if let Ok(rd) = std::fs::read_dir(&base) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().to_string();
-            if n.starts_with("compact-app-pc") && n.ends_with(".js") {
-                if let Ok(txt) = std::fs::read_to_string(e.path()) {
-                    if let Some(parsed) = emoji_map_from_js(&txt) {
-                        map_json = parsed;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    if !map_json.trim_start().starts_with('{') {
-        return None;
-    }
-
-    let sprite = std::fs::read(&sprite_src).ok()?;
-    let _ = std::fs::create_dir_all(data_dir);
-    let sprite_path = data_dir.join("emoji-sprite.png");
-    let map_path = data_dir.join("emoji-map.json");
-    let _ = std::fs::write(&sprite_path, &sprite);
-    let _ = std::fs::write(&map_path, &map_json);
-
-    // Ưu tiên bản đã cache; nếu ghi lỗi thì trả path nguồn.
-    read_emoji_pack(data_dir).or_else(|| {
-        Some(json!({
-            "sprite": sprite_src.to_string_lossy(),
-            "map": map_json,
-        }))
-    })
-}
-
-fn find_appimage_pc_dist() -> Option<PathBuf> {
-    let entries = std::fs::read_dir("/tmp").ok()?;
-    for e in entries.flatten() {
-        if e.file_name()
-            .to_string_lossy()
-            .starts_with("appimage_extracted")
-        {
-            let d = e.path().join("app/pc-dist");
-            if d.join("assets").is_dir() {
-                return Some(d);
-            }
-        }
-    }
-    None
-}
-
-/// Trích xuất chuỗi JSON bảng ánh xạ emoji từ tệp tài nguyên JS, giữ nguyên thứ tự khoá.
-/// JS escape duy nhất trong map là `\'` (code `":'")`).
-fn emoji_map_from_js(txt: &str) -> Option<String> {
-    let needle = "owK0:function(e){e.exports=JSON.parse('";
-    let i = txt.find(needle)?;
-    let start = i + needle.len();
-    let end = txt[start..].find("')}")?;
-    let cleaned = txt[start..start + end].replace("\\'", "'");
-    cleaned.trim_start().starts_with('{').then_some(cleaned)
 }
 
 fn now_millis() -> i64 {
@@ -1117,16 +1044,6 @@ mod tests {
         ]}});
         assert_eq!(extract_cat_ids(&pt), vec![10, 11, 12]);
         assert!(extract_cat_ids(&json!({})).is_empty());
-    }
-
-    #[test]
-    fn emoji_map_extracts_json_and_unescapes_quote() {
-        let js = r#"
-            owK0:function(e){e.exports=JSON.parse('{"a":1,"q":"can\'t"}')}garbage
-        "#;
-        let got = emoji_map_from_js(js).expect("map");
-        assert_eq!(got, r#"{"a":1,"q":"can't"}"#);
-        assert!(emoji_map_from_js("nothing here").is_none());
     }
 
     #[test]
