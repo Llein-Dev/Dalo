@@ -28,6 +28,8 @@ pub fn tokio_rt() -> &'static tokio::runtime::Runtime {
     TOKIO_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
+            .max_blocking_threads(12)
+            .thread_keep_alive(std::time::Duration::from_secs(15))
             .enable_all()
             .build()
             .expect("khoi tao tokio runtime that bai")

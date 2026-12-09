@@ -10,8 +10,8 @@ use std::sync::{OnceLock, RwLock};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, MouseButton, SharedString, Window,
-    div, px,
+    AnyElement, App, AsyncApp, ElementId, Entity, FontWeight, ImageSource, MouseButton, ObjectFit,
+    SharedString, Window, div, img, linear_color_stop, linear_gradient, px,
 };
 use zalo_app::rich::{
     RichBlock, RichGreeting, RichInline, RichMessage, RichSource, banner_for_theme, fallback_image,
@@ -20,7 +20,9 @@ use zalo_app::rich::{
 use crate::api;
 use crate::app::{AppStore, media_actions, social_actions, spawn_bg};
 use crate::i18n::{Lang, t};
-use crate::ui::common::{render_async_img, render_avatar, render_sticker_img};
+use crate::ui::common::{
+    render_async_img, render_avatar, render_picker_sticker_img, request_image_for_store,
+};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa};
 
@@ -398,9 +400,18 @@ pub fn render_rich_card(
         );
     }
 
-    // Banner ảnh
+    // Banner ảnh (tự co giãn chiều cao theo tỷ lệ ảnh thật — nếu ảnh cao cho hiển thị cao tự nhiên tới 460px, bo góc 10px trực tiếp)
     if let Some(banner_src) = chosen_banner {
-        let banner_img = render_async_img(store, &banner_src, 480, 0, 330.0, 162.0, 10.0, pal, cx);
+        let banner_h = request_image_for_store(store, &banner_src, 640, 0, cx)
+            .map(|im| {
+                let sz = im.size(0);
+                let nw = (sz.width.0 as f32).max(1.0);
+                let nh = (sz.height.0 as f32).max(1.0);
+                ((330.0 * nh) / nw).clamp(120.0, 460.0).round()
+            })
+            .unwrap_or(168.0);
+        let banner_img =
+            render_async_img(store, &banner_src, 640, 0, 330.0, banner_h, 10.0, pal, cx);
         if let Some(u) = primary_url.clone() {
             card = card.child(
                 div()
@@ -716,7 +727,15 @@ fn render_rich_block(
             render_rich_inline(inl, 13.0, pal.text2, pal, seed)
         }
         RichBlock::Image { url, .. } => {
-            render_async_img(store, url, 480, 0, 300.0, 150.0, 9.0, pal, cx)
+            let img_h = request_image_for_store(store, url, 640, 0, cx)
+                .map(|im| {
+                    let sz = im.size(0);
+                    let nw = (sz.width.0 as f32).max(1.0);
+                    let nh = (sz.height.0 as f32).max(1.0);
+                    ((306.0 * nh) / nw).clamp(110.0, 440.0).round()
+                })
+                .unwrap_or(156.0);
+            render_async_img(store, url, 640, 0, 306.0, img_h, 10.0, pal, cx)
         }
         RichBlock::Button { label, url, action } => {
             if !url.trim().is_empty() {
@@ -1099,83 +1118,162 @@ fn render_greeting_ecard(
         friend_name.clone()
     };
 
-    let mut body = div()
+    let card_grad = if pal.is_dark {
+        linear_gradient(
+            160.0,
+            linear_color_stop(hex(0x14223b), 0.0),
+            linear_color_stop(hex(0x0d1525), 1.0),
+        )
+    } else {
+        linear_gradient(
+            160.0,
+            linear_color_stop(hex(0xeaf3ff), 0.0),
+            linear_color_stop(pal.surface, 1.0),
+        )
+    };
+    let scrim_grad = if pal.is_dark {
+        linear_gradient(
+            180.0,
+            linear_color_stop(hexa(0x0d1628, 0.30), 0.0),
+            linear_color_stop(hexa(0x0d1525, 0.94), 0.85),
+        )
+    } else {
+        linear_gradient(
+            180.0,
+            linear_color_stop(hexa(0xeaf3ff, 0.62), 0.0),
+            linear_color_stop(hexa(0xffffff, 0.96), 0.80),
+        )
+    };
+    let ring_grad = linear_gradient(
+        135.0,
+        linear_color_stop(hexa(0x3f9bff, 0.92), 0.0),
+        linear_color_stop(hexa(0x0b7cff, 0.58), 1.0),
+    );
+    let tray_bg = if pal.is_dark {
+        hexa(0x080d18, 0.54)
+    } else {
+        hexa(0x0b7cff, 0.05)
+    };
+    let tray_border = if pal.is_dark {
+        hexa(0xffffff, 0.09)
+    } else {
+        hexa(0x0b7cff, 0.14)
+    };
+
+    let mut card = div()
         .relative()
-        .w(px(360.0))
+        .w(px(396.0))
         .max_w_full()
         .rounded(px(16.0))
         .overflow_hidden()
-        .bg(pal.surface)
+        .bg(card_grad)
         .border_1()
-        .border_color(pal.border_strong)
-        .shadow_md()
+        .border_color(if pal.is_dark {
+            hexa(0x60a8ff, 0.20)
+        } else {
+            hexa(0x0b7cff, 0.18)
+        })
+        .shadow_md();
+
+    // Ảnh nền chào mừng full-bleed hoà mềm theo theme (không còn khối đen tách rời)
+    if !greeting.bg_url.is_empty() {
+        if let Some(bg_img) = request_image_for_store(store, &greeting.bg_url, 480, 0, cx) {
+            card = card.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .rounded(px(16.0))
+                    .overflow_hidden()
+                    .child(
+                        img(ImageSource::Render(bg_img))
+                            .size_full()
+                            .rounded(px(16.0))
+                            .object_fit(ObjectFit::Cover)
+                            .opacity(if pal.is_dark { 0.28 } else { 0.20 }),
+                    ),
+            );
+        }
+    }
+    card = card.child(
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .rounded(px(16.0))
+            .bg(scrim_grad),
+    );
+
+    let mut body = div()
+        .relative()
+        .w_full()
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(10.0))
-        .p(px(16.0));
+        .gap(px(7.0))
+        .px(px(16.0))
+        .pt(px(20.0))
+        .pb(px(15.0));
 
-    // Banner nền nhẹ trên đỉnh thẻ nếu có
-    if !greeting.bg_url.is_empty() {
-        body = body.child(
-            div()
-                .w_full()
-                .rounded(px(10.0))
-                .overflow_hidden()
-                .child(render_async_img(
-                    store,
-                    &greeting.bg_url,
-                    480,
-                    0,
-                    328.0,
-                    110.0,
-                    10.0,
-                    pal,
-                    cx,
-                )),
-        );
-    }
-
-    // Cặp avatar chồng nhẹ (Mình + Bạn)
+    // Cặp avatar chồng trực tiếp trên nền thẻ (có viền sáng xanh tinh tế giống bản gốc)
     body = body.child(
         div()
             .flex()
             .items_center()
             .justify_center()
+            .pb(px(2.0))
             .child(
                 div()
-                    .p(px(3.0))
+                    .p(px(2.5))
                     .rounded_full()
-                    .bg(pal.surface)
-                    .child(render_avatar(store, &self_av, &self_name, 52.0, false, pal, cx)),
+                    .bg(ring_grad)
+                    .child(
+                        div()
+                            .p(px(2.0))
+                            .rounded_full()
+                            .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
+                            .child(render_avatar(store, &self_av, &self_name, 54.0, false, pal, cx)),
+                    ),
             )
             .child(
                 div()
                     .ml(px(-14.0))
-                    .p(px(3.0))
+                    .p(px(2.5))
                     .rounded_full()
-                    .bg(pal.surface)
-                    .child(render_avatar(store, &peer_av, &peer_fallback, 52.0, false, pal, cx)),
+                    .bg(ring_grad)
+                    .child(
+                        div()
+                            .p(px(2.0))
+                            .rounded_full()
+                            .bg(if pal.is_dark { hex(0x10192b) } else { pal.surface })
+                            .child(render_avatar(store, &peer_av, &peer_fallback, 54.0, false, pal, cx)),
+                    ),
             ),
     );
 
+    // Badge tên gọn chiều dọc, đồng màu theme
     if !friend_name.is_empty() {
         body = body.child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .px(px(10.0))
-                .py(px(3.0))
+                .gap(px(5.0))
+                .px(px(9.0))
+                .py(px(1.5))
                 .rounded_full()
-                .bg(pal.surface2)
+                .bg(pal.accent_soft)
                 .border_1()
-                .border_color(pal.border)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.text2)
+                .border_color(hexa(0x0b7cff, if pal.is_dark { 0.30 } else { 0.22 }))
+                .text_size(px(11.0))
+                .line_height(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if pal.is_dark { hex(0xe6f0ff) } else { pal.accent_fg })
                 .child(self_name)
-                .child(div().text_color(pal.accent_fg).child("×"))
+                .child(div().text_color(pal.muted).child("×"))
                 .child(friend_name),
         );
     }
@@ -1183,16 +1281,17 @@ fn render_greeting_ecard(
     body = body
         .child(
             div()
-                .text_size(px(14.5))
-                .font_weight(FontWeight::SEMIBOLD)
+                .pt(px(1.0))
+                .text_size(px(14.0))
+                .font_weight(FontWeight::BOLD)
                 .text_color(pal.text)
                 .text_center()
                 .child(headline),
         )
         .child(
             div()
-                .text_size(px(12.5))
-                .text_color(pal.muted)
+                .text_size(px(12.0))
+                .text_color(pal.text2)
                 .text_center()
                 .child(pair_caption),
         )
@@ -1202,42 +1301,55 @@ fn render_greeting_ecard(
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .pt(px(4.0))
+                .pt(px(3.0))
                 .child(div().flex_1().h(px(1.0)).bg(pal.border))
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(pal.muted)
-                        .text_center()
+                        .whitespace_nowrap()
                         .child(prompt_label),
                 )
                 .child(div().flex_1().h(px(1.0)).bg(pal.border)),
         );
 
+    // 5 sticker gợi ý gọn trong ĐÚNG 1 hàng ngang (không rớt dòng) + chạy động khi hover
     if !suggested.is_empty() {
         let mut strip = div()
+            .w_full()
             .flex()
             .items_center()
-            .justify_center()
-            .flex_wrap()
-            .gap(px(8.0));
+            .justify_between()
+            .gap(px(4.0))
+            .px(px(6.0))
+            .py(px(6.0))
+            .rounded(px(12.0))
+            .bg(tray_bg)
+            .border_1()
+            .border_color(tray_border);
         for (idx, (sid, cid, skind)) in suggested.into_iter().enumerate() {
             let st = store.clone();
+            let inst_key = format!("ec-stk-{seed:x}-{idx}-{sid}");
+            let thumb_src = api::sticker_url(sid, 130);
             strip = strip.child(
                 div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "ec-stk-{seed:x}-{idx}-{sid}"
-                    ))))
-                    .p(px(4.0))
+                    .id(ElementId::Name(SharedString::from(inst_key.clone())))
+                    .flex_1()
+                    .h(px(60.0))
                     .rounded(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
-                    .hover(move |s| s.bg(pal.surface2))
+                    .hover(move |s| s.bg(pal.surface3))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
                         media_actions::send_sticker_now(st.clone(), sid, cid, skind, cx);
                     })
-                    .child(render_sticker_img(store, sid, 58.0, pal, cx)),
+                    .child(render_picker_sticker_img(
+                        store, &inst_key, sid, &thumb_src, 52.0, pal, cx,
+                    )),
             );
         }
         body = body.child(strip);
@@ -1253,7 +1365,7 @@ fn render_greeting_ecard(
                 .gap(px(6.0))
                 .px(px(14.0))
                 .py(px(7.0))
-                .rounded(px(9.0))
+                .rounded_full()
                 .bg(pal.accent_soft)
                 .border_1()
                 .border_color(pal.accent2)
@@ -1272,7 +1384,7 @@ fn render_greeting_ecard(
         );
     }
 
-    body.into_any_element()
+    card.child(body).into_any_element()
 }
 
 // ---------------------------------------------------------------------------

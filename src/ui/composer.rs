@@ -139,219 +139,336 @@ pub fn trailing_shortcode_query(draft: &str) -> Option<(usize, &str)> {
     Some((colon, after))
 }
 
-/// Nhận diện từ khoá hoặc biểu tượng emoji để gợi ý sticker tự động từ kho sticker Zalo.
-pub fn sticker_suggest_keyword(draft: &str) -> Option<&'static str> {
+/// Gấp chữ tiếng Việt có dấu về ASCII thường để khớp linh hoạt cả gõ có dấu lẫn không dấu.
+fn fold_vi_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars().flat_map(|c| c.to_lowercase()) {
+        let mapped = match ch {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' => 'o',
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+            'đ' => 'd',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Kiểm tra từ dừng phổ biến tiếng Việt/Anh không nên tự kích hoạt tìm sticker động.
+fn is_suggest_stopword(ascii_word: &str) -> bool {
+    matches!(
+        ascii_word,
+        "anh" | "em" | "ban" | "toi" | "minh" | "tao" | "may" | "cau" | "chi" | "chu" | "co"
+            | "bac" | "ong" | "ba" | "la" | "va" | "cua" | "cho" | "voi" | "nay" | "kia" | "do"
+            | "day" | "the" | "nhe" | "nha" | "nhi" | "roi" | "chua" | "khong" | "ko" | "k"
+            | "kh" | "duoc" | "dc" | "de" | "ve" | "ra" | "vao" | "len" | "xuong" | "di" | "den"
+            | "tai" | "vi" | "nen" | "nhung" | "ma" | "thi" | "cung" | "rat" | "qua" | "lam"
+            | "nhieu" | "it" | "se" | "da" | "dang" | "vua" | "moi" | "con" | "lai" | "nua"
+            | "het" | "trong" | "ngoai" | "tren" | "duoi" | "sau" | "truoc" | "khi" | "luc"
+            | "hom" | "ngay" | "mai" | "gio" | "mot" | "hai" | "bon" | "nam"
+            | "cai" | "nguoi" | "viec" | "ben" | "gui" | "xem" | "noi" | "biet" | "can" | "muon"
+            | "phai" | "hay" | "hoac" | "neu" | "nhu" | "tu" | "o" | "a" | "and" | "for"
+            | "with" | "this" | "that" | "from" | "have" | "will" | "just" | "are" | "you"
+            | "file" | "link" | "code" | "test" | "mail" | "check"
+    )
+}
+
+/// Nhận diện từ khoá hoặc biểu tượng emoji ở **đuôi câu (cửa sổ từ/cụm từ mới nhất)**
+/// để gợi ý sticker động từ kho diễn giải Zalo (`/api/message/sticker/search`).
+///
+/// - Khi gõ qua từ/cụm từ mới: tự đổi sang gợi ý mới hoặc tự ẩn nếu cụm mới là chữ trung tính.
+/// - Không còn giới hạn 36 ký tự cả câu; hỗ trợ đầy đủ tiếng Việt có dấu, không dấu, teencode và emoji.
+pub fn sticker_suggest_keyword(draft: &str) -> Option<String> {
     let raw = draft.trim();
     if raw.is_empty()
-        || raw.chars().count() > 36
-        || raw.contains('\n')
         || raw.starts_with('/')
-        || raw.starts_with('@')
         || raw.contains("http://")
         || raw.contains("https://")
+        || trailing_mention_query(raw).is_some()
+        || trailing_shortcode_query(raw).is_some()
     {
         return None;
     }
 
-    // 1) Gợi ý ngay khi người dùng đưa emoji vào ô nhập (từ Emoji Picker hoặc gõ nhanh `:D`, `:)`, `/-heart`…)
+    // 1) Ưu tiên cao nhất: Emoji ngay cuối chuỗi (chọn từ Emoji Picker hoặc gõ nhanh `:D`, `:)`, `/-heart`…).
+    // Dừng ngay khi gặp chữ/số bình thường để emoji cũ đầu câu KHÔNG chặn cụm từ mới gõ phía sau.
     const EMOJI_RULES: &[(&[char], &str)] = &[
-        (&['😂', '🤣', '😄', '😆', '😁', '😀', '🙂', '😜', '🤪', '😝', '😛'], "cười"),
-        (&['😭', '😢', '🙁', '😞', '😔', '😥', '😓', '😣', '😖', '😫', '😩'], "buồn"),
-        (&['❤', '😍', '🥰', '😘', '💖', '💕', '💗', '💘', '💝', '💓', '💞', '🫶'], "yêu"),
+        (&['😂', '🤣', '😄', '😆', '😁', '😀', '🙂', '😊', '😜', '🤪', '😝', '😛', '😹'], "cười"),
+        (&['😭', '😢', '🙁', '😞', '😔', '😥', '😓', '😣', '😖', '😫', '😩', '😿', '🥺'], "buồn"),
+        (&['❤', '😍', '🥰', '💖', '💕', '💗', '💘', '💝', '💓', '💞', '🫶', '♥', '😻'], "yêu"),
+        (&['😘', '😗', '😙', '😚', '💋'], "hôn"),
+        (&['🤗', '🫂'], "ôm"),
         (&['💔'], "thất tình"),
-        (&['😡', '😠', '🤬', '😤'], "giận"),
-        (&['😴', '😪', '🥱'], "ngủ"),
-        (&['👍', '👌', '👏', '🔥', '💯', '⭐', '🌟', '✨', '🏆', '🥇'], "tuyệt vời"),
-        (&['🙏', '🙇'], "cảm ơn"),
+        (&['😡', '😠', '🤬', '😤', '👿', '💢'], "giận"),
+        (&['😴', '😪', '🥱', '💤'], "ngủ"),
+        (&['👍', '👌', '👏', '🔥', '💯', '⭐', '🌟', '✨', '🏆', '🥇', '🙌'], "tuyệt vời"),
+        (&['🙏', '🙇', '🫡'], "cảm ơn"),
         (&['👋'], "tạm biệt"),
-        (&['🎂', '🎉', '🎊', '🎁', '🥳', '🎈'], "chúc mừng"),
-        (&['🍺', '🍻', '🥂', '🍷', '🥃'], "nhậu"),
-        (&['☕', '🧋', '🍵', '🍜', '🍕', '🍔', '🍗', '😋', '🤤', '🍰'], "ăn"),
-        (&['🤔', '🧐', '❓', '❔'], "hỏi"),
+        (&['🎂', '🎉', '🎊', '🎁', '🥳', '🎈', '🥂'], "chúc mừng"),
+        (&['🍺', '🍻', '🍷', '🥃', '🍹'], "nhậu"),
+        (&['☕', '🧋', '🍵'], "cà phê"),
+        (&['🍜', '🍕', '🍔', '🍗', '😋', '🤤', '🍰', '🍱', '🍣', '🍲', '🍛'], "ăn"),
+        (&['🤔', '🧐', '❓', '❔', '🤷'], "hỏi"),
         (&['😱', '😨', '😰', '😳', '😮', '😲', '🤯'], "bất ngờ"),
-        (&['😅', '😬', '🤭', '🙄', '😒', '😕', '🤐', '😶', '😐', '😑'], "ngại"),
-        (&['💪', '✊', '👊', '🤝', '✌'], "cố lên"),
-        (&['🤑', '💰', '💸', '💵'], "tiền"),
-        (&['🌹', '🥀', '💐', '🌸', '🌺', '🌻'], "hoa"),
-        (&['😎', '😏', '😉'], "ngầu"),
-        (&['💩', '🤡', '💀'], "bó tay"),
+        (&['😅', '😬', '🤭', '🙄', '😒', '😕', '🤐', '😶', '😐', '😑', '🫠'], "ngại"),
+        (&['💪', '✊', '👊', '🤝', '✌', '⚡'], "cố lên"),
+        (&['🤑', '💰', '💸', '💵', '💳', '🧧'], "tiền"),
+        (&['🌹', '🥀', '💐', '🌸', '🌺', '🌻', '🌷'], "hoa"),
+        (&['😎', '😏', '😉', '🤠', '🕶'], "ngầu"),
+        (&['💩', '🤡', '💀', '🤦', '🙅'], "bó tay"),
+        (&['🤒', '🤕', '🤢', '🤮', '🤧', '😷'], "ốm"),
+        (&['🐱', '🐈', '😺', '😸', '🙀'], "mèo"),
+        (&['🐶', '🐕', '🐩'], "chó"),
+        (&['🌧', '⛈', '☀', '❄', '🌈', '☔'], "thời tiết"),
+        (&['💻', '📊', '📝', '⏰', '📅'], "làm việc"),
+        (&['🚗', '✈', '🏖', '🏝', '🧳'], "đi chơi"),
+        (&['🤫', '🤐'], "bí mật"),
+        (&['👻', '😈'], "ma"),
+        (&['📞', '📱', '☎'], "gọi điện"),
     ];
     for ch in raw.chars().rev() {
-        if ch == '\u{fe0f}' || ch.is_whitespace() {
+        if ch == '\u{fe0f}' || ch == '\u{200d}' || ch.is_whitespace() {
             continue;
         }
         for &(chars, kw) in EMOJI_RULES {
             if chars.contains(&ch) {
-                return Some(kw);
+                return Some(kw.to_string());
             }
         }
-        // Chỉ xét emoji gần cuối nhất (tránh emoji cũ đầu câu át từ khoá mới gõ)
-        if !ch.is_ascii() {
-            break;
-        }
+        // Ký tự cuối không phải emoji -> dừng kiểm tra emoji để xét cụm chữ mới gõ ở cuối câu.
+        break;
     }
 
-    let t = raw.to_lowercase();
-    if t.starts_with(':') {
+    if raw.starts_with(':') {
         return None;
     }
 
-    // 2) Bộ từ khoá hội thoại tiếng Việt & tiếng Anh mở rộng
-    const RULES: &[(&[&str], &str)] = &[
+    // 2) Tách vế cuối sau dấu ngắt câu và chỉ xét cửa sổ 3 → 2 → 1 từ cuối cùng.
+    let last_clause = raw
+        .rsplit(|c: char| matches!(c, '\n' | '.' | ',' | ';' | '!' | '?'))
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or(raw);
+    let raw_words: Vec<&str> = last_clause
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '-' | '~')))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if raw_words.is_empty() {
+        return None;
+    }
+    let ascii_words: Vec<String> = raw_words.iter().map(|w| fold_vi_ascii(w)).collect();
+    let n = ascii_words.len();
+
+    // Bộ ánh xạ cụm từ cuối câu (đã gấp ASCII để khớp cả có dấu & không dấu) → từ khoá chuẩn Zalo.
+    const PHRASE_RULES: &[(&[&str], &str)] = &[
         (
             &[
-                "xin chào", "chào", "hello", "hi ", "hii", "helo", "alo", "ê ", "chào buổi sáng",
-                "good morning", "morning",
+                "xin chao", "chao", "chao anh", "chao chi", "chao em", "chao ban", "chao moi nguoi",
+                "chao buoi sang", "hello", "helo", "hi", "hii", "alo", "alo alo", "good morning",
+                "morning",
             ],
             "xin chào",
         ),
         (
             &[
-                "ok", "oke", "okie", "okay", "oki", "được", "đc rồi", "nhất trí", "đồng ý",
-                "chốt", "duyệt", "chuẩn", "rõ rồi", "hiểu rồi",
+                "ok", "oke", "okie", "okay", "oki", "okela", "ok nha", "ok anh", "ok em", "ok ban",
+                "duoc roi", "dc roi", "nhat tri", "dong y", "chot", "chot don", "duyet", "chuan",
+                "ro roi", "hieu roi", "da ro", "done", "xong roi",
             ],
             "ok",
         ),
         (
             &[
-                "haha", "hihi", "hehe", "kaka", "hoho", "cười", "buồn cười", "mắc cười", "lol",
-                "lmao", "vãi", "xỉu", "cười xỉu", "há há",
+                "haha", "hihi", "hehe", "kaka", "hoho", "ha ha", "cuoi", "buon cuoi", "mac cuoi",
+                "cuoi xiu", "lol", "lmao", "hai qua", "hai huoc", "cuoi chet",
             ],
             "cười",
         ),
         (
             &[
-                "cảm ơn", "cám ơn", "thanks", "thank", "tks", "ty", "cảm ơn nhiều", "đa tạ",
-                "đội ơn",
+                "cam on", "cam on anh", "cam on chi", "cam on em", "cam on ban", "cam on nhieu",
+                "thanks", "thank", "thank you", "tks", "ty", "da ta", "doi on", "biet on",
             ],
             "cảm ơn",
         ),
         (
             &[
-                "xin lỗi", "sorry", "sr ", "sory", "lỗi mình", "thông cảm", "bỏ qua",
+                "xin loi", "sorry", "sr", "sory", "loi minh", "thong cam", "bo qua", "tha loi",
+                "ngai qua", "ngai ghe",
             ],
             "xin lỗi",
         ),
         (
             &[
-                "ngủ ngon", "đi ngủ", "ngủ thôi", "buồn ngủ", "good night", "g9", "ngủ đây",
-                "khò", "buồn ngủ quá",
+                "ngu ngon", "di ngu", "ngu thoi", "buon ngu", "buon ngu qua", "good night", "g9",
+                "ngu day", "kho", "chuc ngu ngon", "ngu trua",
             ],
             "ngủ",
         ),
         (
             &[
-                "yêu", "thương", "love", "tim", "nhớ", "iu", "miss you", "thả tim", "mãi yêu",
+                "yeu", "yeu qua", "yeu anh", "yeu em", "thuong", "thuong qua", "love", "love you",
+                "tha tim", "mai yeu", "nho qua", "nho anh", "nho em", "miss you", "iu",
             ],
             "yêu",
         ),
+        (&["hon", "chut", "kiss", "hun"], "hôn"),
+        (&["om", "om cai", "hug"], "ôm"),
         (
             &[
-                "buồn", "khóc", "huhu", "hu hu", "chán", "tủi", "tội nghiệp", "sad", "khóc ròng",
+                "buon", "buon qua", "khoc", "huhu", "hu hu", "chan", "chan qua", "tui than",
+                "toi nghiep", "sad", "khoc rong", "tram cam",
             ],
             "buồn",
         ),
         (
             &[
-                "mệt", "đuối", "oải", "áp lực", "kiệt sức", "mệt quá", "tired", "xỉu ngang",
+                "met", "met qua", "met moi", "duoi", "duoi qua", "oai", "ap luc", "kiet suc",
+                "tired", "xiu ngang", "sap xiu", "het pin",
             ],
             "mệt",
         ),
         (
             &[
-                "giận", "cáu", "bực", "quạo", "tức", "dỗi", "angry", "cay",
+                "gian", "gian qua", "cau", "buc", "buc minh", "quao", "tuc", "tuc qua", "doi",
+                "angry", "cay", "cay cu", "nong mat",
             ],
             "giận",
         ),
         (
             &[
-                "tuyệt", "đỉnh", "xịn", "ngon", "quá đỉnh", "xuất sắc", "hay quá", "đẹp quá",
-                "xinh", "amazing", "good job", "tốt lắm",
+                "tuyet", "tuyet voi", "dinh", "qua dinh", "mai dinh", "xin", "xin so", "ngon",
+                "ngon qua", "xuat sac", "hay qua", "dep qua", "xinh", "xinh qua", "amazing",
+                "good job", "tot lam", "vip", "10 diem",
             ],
             "tuyệt vời",
         ),
         (
             &[
-                "chờ", "đợi", "bận", "xíu", "chút", "đang họp", "chờ chút", "đợi xíu",
+                "cho", "cho chut", "cho xiu", "cho ti", "doi", "doi chut", "doi xiu", "doi ti",
+                "ban", "dang ban", "dang hop", "chut nua", "lat nua",
             ],
             "chờ",
         ),
         (
             &[
-                "ăn", "đói", "trà sữa", "cà phê", "cafe", "đi ăn", "ăn trưa", "ăn tối", "đói quá",
+                "an", "di an", "an trua", "an toi", "an sang", "an gi", "doi qua", "doi bung",
+                "com trua", "bun dau", "lau", "nuong",
             ],
             "ăn",
         ),
-        (&["nhậu", "bia", "rượu", "dzô", "123 zô", "làm vài ly"], "nhậu"),
+        (
+            &["tra sua", "ca phe", "cafe", "cf", "tra da", "uong nuoc", "lam ly"],
+            "cà phê",
+        ),
+        (&["nhau", "di nhau", "bia", "ruou", "dzo", "123 zo", "lam vai ly", "say"], "nhậu"),
         (
             &[
-                "bye", "tạm biệt", "pp", "bái bai", "về đây", "đi về", "see you", "hẹn gặp lại",
+                "bye", "bye bye", "tam biet", "pp", "bai bai", "ve day", "di ve", "see you",
+                "hen gap lai", "tan lam", "ve thoi",
             ],
             "tạm biệt",
         ),
         (
             &[
-                "chúc mừng", "sinh nhật", "hpbd", "happy birthday", "chúc mừng năm mới",
-                "chúc cuối tuần", "chúc ngủ ngon", "congrats",
+                "chuc mung", "sinh nhat", "hpbd", "happy birthday", "snvv", "nam moi",
+                "chuc mung nam moi", "cuoi tuan vui ve", "congrats", "chuc may man",
             ],
             "chúc mừng",
         ),
         (
             &[
-                "cố lên", "fighting", "chiến", "quyết tâm", "cố gắng", "làm thôi", "hết mình",
+                "co len", "fighting", "chien", "chien thoi", "quyet tam", "co gang", "lam thoi",
+                "het minh", "trien thoi", "trien",
             ],
             "cố lên",
         ),
         (
             &[
-                "trời ơi", "ủa", "hả", "wtf", "thật hả", "ảo thật", "bất ngờ", "sốc", "wow",
+                "troi oi", "ua", "ha", "wtf", "that ha", "ao that", "bat ngo", "soc", "wow",
+                "oi troi", "vai", "xiu", "khong the tin",
             ],
             "bất ngờ",
         ),
         (
             &[
-                "sợ", "hoảng", "toang", "chết rồi", "hết cứu", "run quá", "nguy hiểm",
+                "so", "so qua", "hoang", "toang", "toang roi", "chet roi", "het cuu", "run qua",
+                "nguy hiem", "cuu", "cuu voi",
             ],
             "sợ",
         ),
         (
             &[
-                "tiền", "lương", "giàu", "chuyển khoản", "ting ting", "nhận tiền", "đại gia",
-                "hết tiền",
+                "tien", "luong", "luong ve", "giau", "chuyen khoan", "ting ting", "nhan tien",
+                "dai gia", "het tien", "ngheo", "li xi", "no", "pay",
             ],
             "tiền",
         ),
         (
             &[
-                "đi chơi", "du lịch", "quẩy", "cuối tuần", "chill", "xả hơi",
+                "di choi", "du lich", "quay", "cuoi tuan", "chill", "xa hoi", "di bien", "picnic",
             ],
             "đi chơi",
         ),
         (
-            &["nghe máy", "gọi lại", "alo alo", "call nhé", "gọi đi"],
+            &["nghe may", "goi lai", "call nhe", "goi di", "goi dien", "nhac may"],
             "gọi điện",
         ),
+        (&["mua", "mua to", "nang", "nang qua", "lanh qua", "nong qua", "bao"], "thời tiết"),
         (
-            &["mưa", "nắng", "lạnh quá", "nóng quá", "bão"],
-            "thời tiết",
-        ),
-        (
-            &["gì vậy", "sao thế", "tại sao", "không hiểu", "chấm hỏi", "???"],
+            &[
+                "gi vay", "sao the", "tai sao", "khong hieu", "cham hoi", "la sao", "cai gi",
+                "dau roi", "o dau", "ai vay",
+            ],
             "hỏi",
         ),
+        (
+            &["deadline", "ot", "tang ca", "lam viec", "hop", "sep", "bao cao", "kpi"],
+            "làm việc",
+        ),
+        (&["bo tay", "chiu", "chiu thua", "po tay", "het noi", "cang qua"], "bó tay"),
+        (&["ngau", "chat", "chat qua", "cool", "vip pro", "ba dao"], "ngầu"),
+        (&["om", "benh", "sot", "dau dau", "cam cum", "ho qua"], "ốm"),
+        (&["khong sao", "ko sao", "k sao", "khong co gi", "ko co gi", "khong co chi"], "không sao"),
+        (&["nhanh len", "gap", "gap qua", "tre roi", "muon roi"], "nhanh lên"),
+        (&["bi mat", "suyt", "im lang", "dung noi"], "bí mật"),
     ];
-    for (triggers, kw) in RULES {
-        for pat in *triggers {
-            let p = pat.trim();
-            if t == p
-                || t.starts_with(&format!("{p} "))
-                || t.ends_with(&format!(" {p}"))
-                || (p.len() >= 4 && t.contains(p))
-            {
-                return Some(kw);
+
+    // Khớp từ cụm dài nhất sát cuối câu: 3 từ cuối → 2 từ cuối → 1 từ cuối.
+    let max_span = n.min(3);
+    for span in (1..=max_span).rev() {
+        let tail_ascii = ascii_words[n - span..n].join(" ");
+        for &(triggers, kw) in PHRASE_RULES {
+            if triggers.iter().any(|&pat| pat == tail_ascii) {
+                return Some(kw.to_string());
             }
         }
     }
+
+    // 3) Fallback động: nếu người dùng đang gõ 1 cụm ngắn độc lập (1–2 từ ở vế hiện tại, 2..=16 ký tự)
+    // không phải từ dừng → gửi thẳng sang kho diễn giải `/api/message/sticker/search` của Zalo!
+    if n <= 2 && raw_words.iter().all(|w| !w.starts_with('@') && !w.starts_with('#')) {
+        let tail_raw = raw_words.join(" ").to_lowercase();
+        let tail_ascii = ascii_words.join(" ");
+        let char_len = tail_raw.chars().count();
+        let has_letter = tail_raw.chars().any(|c| c.is_alphabetic());
+        if has_letter
+            && (2..=16).contains(&char_len)
+            && !is_suggest_stopword(&tail_ascii)
+            && !(n == 2
+                && is_suggest_stopword(&ascii_words[0])
+                && is_suggest_stopword(&ascii_words[1]))
+        {
+            return Some(tail_raw);
+        }
+    }
+
     None
 }
 
@@ -505,8 +622,8 @@ pub struct ComposerView {
     emoji_suggest_start: Option<usize>,
     emoji_suggestions: Vec<ShortcodeSuggestItem>,
     suggested_stickers: Vec<api::StickerHit>,
-    suggest_kw_last: Option<&'static str>,
-    suggest_dismissed_kw: Option<&'static str>,
+    suggest_kw_last: Option<String>,
+    suggest_dismissed_kw: Option<String>,
     suggest_gen: u64,
     last_typing_ping: Option<Instant>,
     last_send_on_enter: bool,
@@ -574,7 +691,7 @@ impl ComposerView {
                     }
 
                     // Đồng bộ `store.draft` & `rich_styles_json` (giữ nguyên định dạng từng vùng chữ cũ).
-                    let (entries, picker_open) = store_in.update(cx, |s, cx| {
+                    let (entries, picker_open, pick_tab) = store_in.update(cx, |s, cx| {
                         let prev = std::mem::replace(&mut s.draft, val.clone());
                         s.composer_fmt.sync_text_edit(&prev, &s.draft);
                         if s.composer_fmt_open || s.composer_fmt.has_any() {
@@ -583,7 +700,7 @@ impl ComposerView {
                             s.rich_styles_json = None;
                         }
                         cx.notify();
-                        (s.emoji_entries.clone(), s.sticker_open)
+                        (s.emoji_entries.clone(), s.sticker_open, s.pick_tab)
                     });
                     sync_editor_decorations(&store_in, &input, cx);
 
@@ -604,8 +721,8 @@ impl ComposerView {
                     this.emoji_suggest_start = start;
                     this.emoji_suggestions = items;
 
-                    // Gợi ý sticker tự động theo từ khoá / emoji (debounce 180ms).
-                    this.refresh_sticker_suggestions(&val, picker_open, cx);
+                    // Gợi ý sticker tự động theo cụm từ mới / emoji (vẫn bật khi đang mở tab Emoji!).
+                    this.refresh_sticker_suggestions(&val, picker_open && pick_tab != 1, cx);
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
@@ -724,20 +841,44 @@ impl ComposerView {
             None
         };
         if next_kw != self.suggest_kw_last {
-            self.suggest_kw_last = next_kw;
+            self.suggest_kw_last = next_kw.clone();
             self.suggest_dismissed_kw = None;
             self.suggest_gen = self.suggest_gen.wrapping_add(1);
             let gen = self.suggest_gen;
             if let Some(kw) = next_kw {
+                // Xoá ngay dải cũ khi chuyển sang từ/cụm từ mới để không hiện nhầm sticker của từ cũ.
+                self.suggested_stickers.clear();
                 cx.spawn(async move |weak, cx| {
                     cx.background_executor()
-                        .timer(Duration::from_millis(160))
+                        .timer(Duration::from_millis(210))
                         .await;
-                    let hits = spawn_bg(async move { api::suggest_stickers(kw).await })
+                    let mut hits = spawn_bg(async move { api::suggest_stickers(&kw).await })
                         .await
                         .unwrap_or_default();
                     let _ = weak.update(cx, |this, cx| {
                         if this.suggest_gen == gen {
+                            // Ưu tiên đẩy sticker thuộc bộ user đã tải & sticker dùng gần đây lên đầu dải gợi ý.
+                            let (owned_packs, recent_ids): (Vec<i64>, Vec<i64>) = {
+                                let s = this.store.read(cx);
+                                let packs = s
+                                    .saved_packs
+                                    .iter()
+                                    .map(|p| p.id)
+                                    .chain(s.owned_packs.iter().copied())
+                                    .collect();
+                                let rec = s.sticker_recent.iter().map(|r| r.id).collect();
+                                (packs, rec)
+                            };
+                            hits.sort_by_key(|h| {
+                                if recent_ids.contains(&h.id) {
+                                    0u8
+                                } else if owned_packs.contains(&h.cat_id) {
+                                    1u8
+                                } else {
+                                    2u8
+                                }
+                            });
+                            hits.truncate(8);
                             this.suggested_stickers = hits;
                             cx.notify();
                         }
@@ -1322,13 +1463,16 @@ impl ComposerView {
 
     fn render_sticker_suggest_bar(
         &self,
+        beside_emoji_picker: bool,
         lang: Lang,
         pal: Palette,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let vw = f32::from(window.viewport_size().width);
-        let max_stickers = if vw > 100.0 && vw < 580.0 {
+        let max_stickers = if beside_emoji_picker {
+            if vw > 100.0 && vw < 760.0 { 4 } else { 5 }
+        } else if vw > 100.0 && vw < 580.0 {
             4
         } else if vw > 100.0 && vw < 820.0 {
             5
@@ -1371,9 +1515,10 @@ impl ComposerView {
             let kind = st.kind;
             let url = st.thumb_src(130);
             let store_send = self.store.clone();
+            let inst_key = format!("ss-{}-{idx}-{sid}", self.suggest_gen);
             card = card.child(
                 div()
-                    .id(SharedString::from(format!("ss-{idx}-{sid}")))
+                    .id(SharedString::from(inst_key.clone()))
                     .size(px(46.0))
                     .rounded(px(10.0))
                     .flex()
@@ -1382,19 +1527,20 @@ impl ComposerView {
                     .flex_shrink_0()
                     .cursor_pointer()
                     .hover(move |s| s.bg(pal.surface3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.set_draft_and_focus(String::new(), window, cx);
+                        this.suggested_stickers.clear();
+                        this.suggest_kw_last = None;
                         media_actions::send_sticker_now(store_send.clone(), sid, cid, kind, cx);
                     }))
-                    .child(render_async_img(
+                    .child(crate::ui::common::render_picker_sticker_img(
                         &self.store,
+                        &inst_key,
+                        sid,
                         &url,
-                        96,
-                        0,
-                        40.0,
-                        40.0,
-                        6.0,
+                        42.0,
                         pal,
                         cx,
                     )),
@@ -1417,9 +1563,10 @@ impl ComposerView {
                 .tooltip(move |window, cx| {
                     Tooltip::new(t(lang, "Ẩn gợi ý", "Dismiss")).build(window, cx)
                 })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
-                    this.suggest_dismissed_kw = this.suggest_kw_last;
+                    this.suggest_dismissed_kw = this.suggest_kw_last.clone();
                     cx.notify();
                 }))
                 .child(icon(IconKind::Close, 11.5, pal.muted)),
@@ -1432,19 +1579,24 @@ impl ComposerView {
             |el, delta| el.opacity(0.15 + 0.85 * delta).mb(px(-(1.0 - delta) * 8.0)),
         );
 
-        // Neo nổi tuyệt đối ngay trên vỏ composer — KHÔNG làm thay đổi chiều cao composer
-        // nên không bao giờ đẩy luồng tin nhắn phía trên lên.
-        div()
+        // Neo nổi tuyệt đối ngay trên vỏ composer — KHÔNG làm thay đổi chiều cao composer.
+        // Khi Emoji Picker đang mở bên trái (`beside_emoji_picker`): neo gọn sát mép phải với priority 22
+        // để hiện bổ sung ngay khi chọn emoji mà KHÔNG che lưới Emoji.
+        let mut overlay = div()
             .id("composer-sticker-suggest-overlay")
             .absolute()
             .bottom_full()
-            .left(px(16.0))
             .pb(px(6.0))
             .occlude()
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(animated_card)
-            .into_any_element()
+            .child(animated_card);
+        if beside_emoji_picker {
+            overlay = overlay.right(px(16.0));
+        } else {
+            overlay = overlay.left(px(16.0));
+        }
+        gpui::deferred(overlay).with_priority(22).into_any_element()
     }
 
     fn render_fmt_toolbar(
@@ -2121,13 +2273,20 @@ impl Render for ComposerView {
             }
         }
 
-        // Gợi ý sticker dạng thẻ nổi overlay (khung dài vừa đủ 4–6 sticker, không đẩy nội dung chat).
-        if !picker_open
+        // Gợi ý sticker dạng thẻ nổi overlay (hiện cả khi đang mở Emoji Picker để bổ sung ngay khi chọn emoji!).
+        let beside_emoji_picker = picker_open && pick_tab == 1;
+        if (!picker_open || beside_emoji_picker)
             && !self.suggested_stickers.is_empty()
             && self.suggest_kw_last.is_some()
             && self.suggest_dismissed_kw != self.suggest_kw_last
         {
-            root = root.child(self.render_sticker_suggest_bar(lang, pal, window, cx));
+            root = root.child(self.render_sticker_suggest_bar(
+                beside_emoji_picker,
+                lang,
+                pal,
+                window,
+                cx,
+            ));
         }
 
         // Thanh trả lời tin nhắn (`reply_to`).
@@ -2362,11 +2521,31 @@ mod tests {
 
     #[test]
     fn sticker_suggest_keyword_matches_common_phrases() {
-        assert_eq!(sticker_suggest_keyword("ok"), Some("ok"));
-        assert_eq!(sticker_suggest_keyword("Cảm ơn nhiều nha"), Some("cảm ơn"));
-        assert_eq!(sticker_suggest_keyword("haha buồn cười quá"), Some("cười"));
+        assert_eq!(sticker_suggest_keyword("ok").as_deref(), Some("ok"));
+        assert_eq!(sticker_suggest_keyword("Cảm ơn anh").as_deref(), Some("cảm ơn"));
+        assert_eq!(sticker_suggest_keyword("cam on nhieu").as_deref(), Some("cảm ơn"));
+        assert_eq!(sticker_suggest_keyword("haha buồn cười").as_deref(), Some("cười"));
+        // Chuyển sang cụm từ mới ở cuối câu -> gợi ý đổi sang cụm mới (không kẹt "xin chào").
+        assert_eq!(
+            sticker_suggest_keyword("Chào anh, cảm ơn anh").as_deref(),
+            Some("cảm ơn")
+        );
+        // Gõ qua từ cũ sang cụm trung tính dài -> tự ẩn gợi ý cũ.
+        assert_eq!(
+            sticker_suggest_keyword("Chào anh hôm nay mình gửi file báo cáo cho anh xem"),
+            None
+        );
+        // Câu dài >36 ký tự nhưng kết thúc bằng cụm có cảm xúc -> vẫn gợi ý đúng cụm cuối!
+        assert_eq!(
+            sticker_suggest_keyword("Hôm nay làm xong hết báo cáo rồi mệt quá đi ngủ thôi").as_deref(),
+            Some("ngủ")
+        );
+        // Emoji cuối câu kích hoạt ngay; gõ chữ sau emoji thì chuyển sang cụm chữ mới.
+        assert_eq!(sticker_suggest_keyword("chào 😂").as_deref(), Some("cười"));
+        assert_eq!(sticker_suggest_keyword("😂 cảm ơn").as_deref(), Some("cảm ơn"));
+        // Chặn URL / @mention / :shortcode:
         assert_eq!(sticker_suggest_keyword("https://zalo.me/ok"), None);
-        assert_eq!(sticker_suggest_keyword("@An ok"), None);
+        assert_eq!(sticker_suggest_keyword("Chào @An"), None);
         assert_eq!(sticker_suggest_keyword(":ok"), None);
     }
 

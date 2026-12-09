@@ -128,6 +128,65 @@ fn open_main_window(
     .detach();
 }
 
+/// Trên Linux, nếu máy có GPU phần cứng (`/dev/dri/renderD128`) và có sẵn Vulkan ICD tương ứng,
+/// chỉ định `VK_DRIVER_FILES` bỏ qua `lvp_icd` (driver CPU `llvmpipe`) để tránh `wgpu` nạp thừa
+/// `libLLVM.so` + `libgallium` (~35 MB RAM chết). Nếu không tìm thấy ICD phần cứng phù hợp sẽ giữ nguyên mặc định.
+#[cfg(target_os = "linux")]
+fn configure_hardware_vulkan_icd() {
+    if std::env::var_os("VK_DRIVER_FILES").is_some()
+        || std::env::var_os("VK_ICD_FILENAMES").is_some()
+        || selftest::is_headless_self_test()
+    {
+        return;
+    }
+    if !std::path::Path::new("/dev/dri/renderD128").exists() {
+        return;
+    }
+    let vendor = std::fs::read_to_string("/sys/class/drm/renderD128/device/vendor")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let preferred_prefixes: &[&str] = match vendor.as_str() {
+        "0x8086" => &["intel_icd", "intel_hasvk_icd"],
+        "0x1002" => &["radeon_icd", "amd_icd"],
+        "0x10de" => &["nvidia_icd", "nouveau_icd"],
+        _ => &[],
+    };
+    let mut matched = Vec::new();
+    let mut non_lvp = Vec::new();
+    for dir in ["/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d"] {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            let low = fname.to_ascii_lowercase();
+            if low.starts_with("lvp_icd") {
+                continue;
+            }
+            let s = p.to_string_lossy().to_string();
+            if preferred_prefixes.iter().any(|pref| low.starts_with(pref)) {
+                matched.push(s.clone());
+            }
+            non_lvp.push(s);
+        }
+    }
+    let chosen = if !matched.is_empty() { matched } else { non_lvp };
+    if !chosen.is_empty() {
+        let joined = chosen.join(":");
+        // Chạy đơn luồng ngay đầu `main()` trước khi khởi tạo Tokio/GPUI/Vulkan.
+        unsafe {
+            std::env::set_var("VK_DRIVER_FILES", joined);
+        }
+    }
+}
+
 fn main() {
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
@@ -135,6 +194,9 @@ fn main() {
         let code = selftest::run_headless_api_check(watch_secs);
         std::process::exit(code);
     }
+
+    #[cfg(target_os = "linux")]
+    configure_hardware_vulkan_icd();
 
     // Khống chế glibc C arenas cho các thư viện C (`libsqlite3`, `Mesa`, `Vulkan`)
     // vốn không đi qua `#[global_allocator]` của Rust. Phải gọi sớm trước khi spawn thread.
@@ -351,6 +413,25 @@ fn main() {
                     && (system::is_quitting() || !system::SystemManager::tray_available())
                 {
                     cx.quit();
+                } else if cx.windows().is_empty() {
+                    // Đang thu gọn xuống khay hệ thống: đợi 45s nếu người dùng chưa mở lại thì mới
+                    // thu gọn RAM có chọn lọc (giữ avatar + emoji + ảnh màn hình gần nhất để mở lại 0ms).
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_secs(45))
+                            .await;
+                        let _ = cx.update(|cx| {
+                            if cx.windows().is_empty() && !system::is_quitting() {
+                                app::media_cache::trim_for_tray();
+                                let dropped = app::media_cache::flush_dropped_images(cx);
+                                app::media_cache::purge_allocator_memory();
+                                tracing::info!(
+                                    "[ram] đã thu gọn RAM ở chế độ khay hệ thống (drop_image={dropped})"
+                                );
+                            }
+                        });
+                    })
+                    .detach();
                 }
             })
             .detach();

@@ -856,7 +856,7 @@ pub fn load_friend_requests_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
-    let (my_name, threads, incoming_reqs) = {
+    let (my_name, threads, incoming_reqs, need_state) = {
         let s = store.read(cx);
         if s.notifs_loading {
             return;
@@ -865,6 +865,7 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
             s.me.name.clone(),
             s.threads.clone(),
             s.incoming_reqs.clone(),
+            !s.notifs_state_loaded,
         )
     };
     store.update(cx, |s, cx| {
@@ -873,11 +874,26 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
     });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
-            api::load_notifications(&my_name, &threads, &incoming_reqs).await
+            let persisted = if need_state {
+                Some(
+                    tokio::task::spawn_blocking(api::load_notif_read_state)
+                        .await
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            let items = api::load_notifications(&my_name, &threads, &incoming_reqs).await;
+            (items, persisted)
         })
         .await;
         store.update(cx, |s, cx| {
-            if let Ok(items) = res {
+            if let Ok((items, persisted)) = res {
+                if let Some((seen_ts, read_ids)) = persisted {
+                    s.notifs_seen_ts = s.notifs_seen_ts.max(seen_ts);
+                    s.notifs_read_ids.extend(read_ids);
+                    s.notifs_state_loaded = true;
+                }
                 s.notifications = items;
             }
             s.notifs_loading = false;

@@ -362,6 +362,8 @@ pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {
         s.notifications.clear();
         s.notifs_loading = false;
         s.notifs_seen_ts = 0;
+        s.notifs_read_ids.clear();
+        s.notifs_state_loaded = false;
         s.hidden_msgs_cache.clear();
         s.poll_cache.clear();
         s.poll_detail_modal = None;
@@ -1248,11 +1250,16 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
     };
 
     if should_refresh {
-        let active = store.read(cx).active.clone();
+        api::invalidate_all_msg_caches();
+        let (active, active_empty) = {
+            let s = store.read(cx);
+            (s.active.clone(), s.messages.is_empty())
+        };
+        let should_reload_active = is_final || active_empty;
         let store_s = store.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             load_threads_async(store_s.clone(), cx).await;
-            if is_final {
+            if should_reload_active {
                 if let Some(tid) = active {
                     reload_chat_async(store_s, tid, cx).await;
                 }

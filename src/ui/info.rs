@@ -225,19 +225,19 @@ fn card_icon_btn(
         .into_any_element()
 }
 
-/// Lớp phủ gradient mịn GPU (smooth linear_gradient) cho nền ảnh bìa thẻ Cá nhân.
+/// Lớp phủ gradient mịn GPU (smooth linear_gradient) tập trung ở ~50% phần đáy ảnh bìa
+/// để phần ảnh phía trên & giữa luôn sắc nét, còn chân ảnh hoà êm vào nền thẻ sau avatar.
 fn render_cover_scrim(pal: Palette) -> AnyElement {
-    let top_tint = hexa(0x000000, if pal.is_dark { 0.14 } else { 0.05 });
+    let mid_clear = hexa(0x000000, 0.0);
     div()
         .absolute()
-        .top_0()
+        .top(gpui::relative(0.48))
         .left_0()
         .right_0()
         .bottom_0()
-        .rounded_t(px(13.0))
         .bg(linear_gradient(
             180.0,
-            linear_color_stop(top_tint, 0.0),
+            linear_color_stop(mid_clear, 0.0),
             linear_color_stop(pal.glass, 1.0),
         ))
         .into_any_element()
@@ -3492,16 +3492,25 @@ pub fn render_person_card(
     let st_bg = store.clone();
     let st_close = store.clone();
 
-    // Cover full-bleed (142px) bo góc trên 14px + smooth linear_gradient (không dùng dải sọc,
-    // không lấy avatar phóng mờ làm nền nếu người dùng không có ảnh bìa).
+    // Cover full-bleed bo góc trên 13px — mặc định 192px, tự nới rộng xuống tới 240px khi ảnh bìa cao.
     let cover_box = if !cover.is_empty() {
         let st_clb = store.clone();
         let cov_u = cover.clone();
+        let cover_h = if let Some(hit) =
+            crate::ui::common::request_image_for_store(store, &cover, 960, 0, cx)
+        {
+            let sz = hit.size(0);
+            let nw = (sz.width.0 as f32).max(1.0);
+            let nh = (sz.height.0 as f32).max(1.0);
+            ((380.0 * nh) / nw).clamp(192.0, 240.0)
+        } else {
+            192.0
+        };
         div()
             .id("pc-cover-box")
             .relative()
             .w_full()
-            .h(px(142.0))
+            .h(px(cover_h))
             .flex_shrink_0()
             .rounded_t(px(13.0))
             .overflow_hidden()
@@ -3516,11 +3525,11 @@ pub fn render_person_card(
                 );
             })
             .child(crate::ui::common::render_async_cover_img(
-                store, &cover, 960, 142.0, 13.0, pal, cx,
+                store, &cover, 960, cover_h, 13.0, pal, cx,
             ))
             .child(render_cover_scrim(pal))
     } else {
-        render_clean_header_gradient(pal, 112.0).id("pc-cover-box")
+        render_clean_header_gradient(pal, 128.0).id("pc-cover-box")
     };
     let close_btn = div()
         .id("pc-close-btn")

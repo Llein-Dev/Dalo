@@ -2333,7 +2333,8 @@ fn compute_media_box(
         std::mem::swap(&mut w, &mut h);
     }
     let max_w = 380.0f32.min(max_bubble_w).max(180.0);
-    let max_h = 420.0f32;
+    // Ảnh dọc/cao (ảnh chụp màn hình, infographic, chân dung) cho hiển thị cao tự nhiên tối đa 560px thay vì bị nén lùn.
+    let max_h = if h > w * 1.25 { 560.0f32 } else { 440.0f32 };
     let min_w = (if has_caption { 240.0f32 } else { 140.0f32 }).min(max_w);
     let scale = (max_w / w).min(max_h / h);
     let mut sw = (w * scale).min(max_w);
@@ -2408,16 +2409,29 @@ fn render_media_bubble(
     let st = store.clone();
     let click_item = LightboxItem::media(full_url.clone(), thumb_url.clone(), is_video);
 
+    // Áp bo góc trực tiếp lên texture `img` (GPUI `overflow_hidden` chỉ cắt khung chữ nhật):
+    // ảnh lẻ không caption bo đủ 4 góc 13px; ảnh có caption bên dưới bo 2 góc trên 13px ăn khớp viền bong bóng 14px.
+    let r_top = px(13.0);
+    let r_bot = if has_caption { px(0.0) } else { px(13.0) };
+
     let img_body: AnyElement = if let Some(arc_img) = loaded_img {
         img(ImageSource::Render(arc_img))
             .w(px(w))
             .h(px(h))
+            .rounded_tl(r_top)
+            .rounded_tr(r_top)
+            .rounded_bl(r_bot)
+            .rounded_br(r_bot)
             .object_fit(ObjectFit::Cover)
             .into_any_element()
     } else {
         div()
             .w(px(w))
             .h(px(h))
+            .rounded_tl(r_top)
+            .rounded_tr(r_top)
+            .rounded_bl(r_bot)
+            .rounded_br(r_bot)
             .bg(pal.surface2)
             .flex()
             .items_center()
@@ -2431,6 +2445,10 @@ fn render_media_bubble(
         .relative()
         .w(px(w))
         .h(px(h))
+        .rounded_tl(r_top)
+        .rounded_tr(r_top)
+        .rounded_bl(r_bot)
+        .rounded_br(r_bot)
         .overflow_hidden()
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -2449,6 +2467,10 @@ fn render_media_bubble(
                     .left_0()
                     .right_0()
                     .bottom_0()
+                    .rounded_tl(r_top)
+                    .rounded_tr(r_top)
+                    .rounded_bl(r_bot)
+                    .rounded_br(r_bot)
                     .bg(hexa(0x000000, 0.24))
                     .hover(|s| s.bg(hexa(0x000000, 0.38)))
                     .flex()
@@ -2490,6 +2512,10 @@ fn render_media_bubble(
                 .left_0()
                 .right_0()
                 .bottom_0()
+                .rounded_tl(r_top)
+                .rounded_tr(r_top)
+                .rounded_bl(r_bot)
+                .rounded_br(r_bot)
                 .bg(gpui::transparent_black())
                 .hover(|s| s.bg(hexa(0x000000, 0.12))),
         );
@@ -2602,7 +2628,7 @@ fn render_photo_album(
 
     let mut album_caption = String::new();
     let mut cursor = 0usize;
-    for (row_cols, row_h) in row_plan {
+    for (row_idx, (row_cols, row_h)) in row_plan.into_iter().enumerate() {
         if cursor >= count || row_cols == 0 {
             break;
         }
@@ -2660,11 +2686,49 @@ fn render_photo_album(
             let st = store.clone();
             let seed = hash_u64(&format!("{}-{}-{}", pm.id, pi, full));
 
+            // Bo 2 góc trên ngoài cùng của hàng đầu trực tiếp trên texture `img` để khớp đường bo 14px của cụm hình
+            // (không bị lộ góc vuông 90° chồm ra ngoài bong bóng như GPUI scissor clip).
+            let r_tl = if row_idx == 0 && ci == 0 {
+                px(13.0)
+            } else {
+                px(0.0)
+            };
+            let r_tr = if row_idx == 0 && ci + 1 == actual_cols {
+                px(13.0)
+            } else {
+                px(0.0)
+            };
+            let tile_img: AnyElement = if let Some(arc_img) =
+                crate::ui::common::request_image_for_store(store, &thumb, 480, rot, cx)
+            {
+                img(ImageSource::Render(arc_img))
+                    .w(px(tile_w))
+                    .h(px(row_h))
+                    .rounded_tl(r_tl)
+                    .rounded_tr(r_tr)
+                    .object_fit(ObjectFit::Cover)
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(tile_w))
+                    .h(px(row_h))
+                    .rounded_tl(r_tl)
+                    .rounded_tr(r_tr)
+                    .bg(pal.surface2)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon(IconKind::Image, 20.0, pal.faint))
+                    .into_any_element()
+            };
+
             let mut tile = div()
                 .id(ElementId::Name(SharedString::from(format!("alb-{seed:x}"))))
                 .relative()
                 .w(px(tile_w))
                 .h(px(row_h))
+                .rounded_tl(r_tl)
+                .rounded_tr(r_tr)
                 .flex_shrink_0()
                 .overflow_hidden()
                 .cursor_pointer()
@@ -2673,17 +2737,7 @@ fn render_photo_album(
                     cx.stop_propagation();
                     chat_actions::open_media_lightbox(st.clone(), item.clone(), cx);
                 })
-                .child(render_async_img(
-                    store,
-                    &thumb,
-                    480,
-                    rot,
-                    tile_w,
-                    row_h,
-                    0.0,
-                    pal,
-                    cx,
-                ));
+                .child(tile_img);
 
             if is_video {
                 tile = tile.child(
@@ -2693,6 +2747,8 @@ fn render_photo_album(
                         .left_0()
                         .right_0()
                         .bottom_0()
+                        .rounded_tl(r_tl)
+                        .rounded_tr(r_tr)
                         .bg(hexa(0x000000, 0.25))
                         .hover(|s| s.bg(hexa(0x000000, 0.38)))
                         .flex()
@@ -2719,6 +2775,8 @@ fn render_photo_album(
                         .left_0()
                         .right_0()
                         .bottom_0()
+                        .rounded_tl(r_tl)
+                        .rounded_tr(r_tr)
                         .bg(gpui::transparent_black())
                         .hover(|s| s.bg(hexa(0x000000, 0.12))),
                 );

@@ -4129,16 +4129,20 @@ fn merge_call_content(old: &str, new: &str) -> String {
             return (Vec::new(), 0);
         };
         let lim = (limit.max(1)) as i64;
+        // Chỉ đếm & trả về các tin thu hồi THỰC SỰ đã capture được nội dung gốc
+        // (khớp 100% bộ lọc `parse_hidden_msg_item`, bỏ qua các bản ghi `{"recalled":true}` rỗng từ sync cũ).
+        const CAPTURED_RECALL_WHERE: &str = "m.msg_type IN ('chat.undo', 'recall')
+                   AND COALESCE(m.trashed,0) = 0
+                   AND COALESCE(m.hidden,0) = 0
+                   AND (
+                       COALESCE(m.content,'') LIKE '%\"orig_text\"%'
+                       OR COALESCE(m.content,'') LIKE '%\"orig_content\"%'
+                       OR COALESCE(m.content,'') LIKE '%\"orig_type\"%'
+                       OR (TRIM(COALESCE(m.text,'')) != '' AND TRIM(m.text) != 'Tin nhắn đã được thu hồi')
+                   )";
+        let count_sql = format!("SELECT COUNT(*) FROM messages m WHERE {CAPTURED_RECALL_WHERE}");
         let total: usize = conn
-            .query_row(
-                "SELECT COUNT(*) FROM messages
-                 WHERE msg_type IN ('chat.undo', 'recall')
-                   AND COALESCE(trashed,0) = 0
-                   AND COALESCE(hidden,0) = 0
-                   AND COALESCE(content,'') != ''",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
+            .query_row(&count_sql, [], |r| r.get::<_, i64>(0))
             .unwrap_or(0)
             .max(0) as usize;
 
@@ -4162,20 +4166,18 @@ fn merge_call_content(old: &str, new: &str) -> String {
         };
 
         let items = if let Some(bts) = before_ts {
-            let Ok(mut stmt) = conn.prepare(
+            let sql = format!(
                 "SELECT m.thread_id, COALESCE(c.name, m.thread_id), m.direction, COALESCE(m.sender,''),
                         m.text, m.ts, COALESCE(m.msg_id,''), COALESCE(m.cli_msg_id,''),
                         COALESCE(m.hidden,0), COALESCE(m.trashed,0),
                         COALESCE(m.msg_type,'chat.undo'), COALESCE(m.content,'')
                  FROM messages m
                  LEFT JOIN conversations c ON c.id = m.thread_id
-                 WHERE m.msg_type IN ('chat.undo', 'recall')
-                   AND COALESCE(m.trashed,0) = 0
-                   AND COALESCE(m.hidden,0) = 0
-                   AND COALESCE(m.content,'') != ''
+                 WHERE {CAPTURED_RECALL_WHERE}
                    AND m.ts < ?1
-                 ORDER BY m.ts DESC LIMIT ?2",
-            ) else {
+                 ORDER BY m.ts DESC LIMIT ?2"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
                 return (Vec::new(), total);
             };
             let Ok(rows) = stmt.query_map(rusqlite::params![bts, lim], map_row) else {
@@ -4183,19 +4185,17 @@ fn merge_call_content(old: &str, new: &str) -> String {
             };
             rows.flatten().collect()
         } else {
-            let Ok(mut stmt) = conn.prepare(
+            let sql = format!(
                 "SELECT m.thread_id, COALESCE(c.name, m.thread_id), m.direction, COALESCE(m.sender,''),
                         m.text, m.ts, COALESCE(m.msg_id,''), COALESCE(m.cli_msg_id,''),
                         COALESCE(m.hidden,0), COALESCE(m.trashed,0),
                         COALESCE(m.msg_type,'chat.undo'), COALESCE(m.content,'')
                  FROM messages m
                  LEFT JOIN conversations c ON c.id = m.thread_id
-                 WHERE m.msg_type IN ('chat.undo', 'recall')
-                   AND COALESCE(m.trashed,0) = 0
-                   AND COALESCE(m.hidden,0) = 0
-                   AND COALESCE(m.content,'') != ''
-                 ORDER BY m.ts DESC LIMIT ?1",
-            ) else {
+                 WHERE {CAPTURED_RECALL_WHERE}
+                 ORDER BY m.ts DESC LIMIT ?1"
+            );
+            let Ok(mut stmt) = conn.prepare(&sql) else {
                 return (Vec::new(), total);
             };
             let Ok(rows) = stmt.query_map(rusqlite::params![lim], map_row) else {

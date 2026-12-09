@@ -714,9 +714,9 @@ impl SidebarView {
             .id("sidebar-search-box")
             .flex_1()
             .min_w_0()
-            .h(px(34.0))
-            .px(px(9.0))
-            .rounded(px(9.0))
+            .h(px(32.0))
+            .px(px(8.0))
+            .rounded(px(7.0))
             .bg(pal.surface2)
             .border_1()
             .border_color(if in_search_mode {
@@ -2511,9 +2511,13 @@ impl SidebarView {
         lang: Lang,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (loading, all, seen_ts) = {
+        let (loading, all, unread_cnt) = {
             let s = self.store.read(cx);
-            (s.notifs_loading, s.notifications.clone(), s.notifs_seen_ts)
+            (
+                s.notifs_loading,
+                s.notifications.clone(),
+                s.unread_notifications_count(),
+            )
         };
         let active_f = self.notif_filter;
 
@@ -2578,12 +2582,27 @@ impl SidebarView {
                                     .child(
                                         div()
                                             .text_size(px(11.5))
-                                            .text_color(pal.muted)
-                                            .child(format!(
-                                                "{} {}",
-                                                all.len(),
-                                                t(lang, "sự kiện gần đây", "recent events")
-                                            )),
+                                            .text_color(if unread_cnt > 0 {
+                                                pal.accent_fg
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .child(if unread_cnt > 0 {
+                                                format!(
+                                                    "{} {} · {} {}",
+                                                    unread_cnt,
+                                                    t(lang, "chưa xem", "unread"),
+                                                    all.len(),
+                                                    t(lang, "sự kiện", "events")
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{} · {} {}",
+                                                    t(lang, "Đã xem tất cả", "All caught up"),
+                                                    all.len(),
+                                                    t(lang, "sự kiện", "events")
+                                                )
+                                            }),
                                     ),
                             ),
                     )
@@ -2606,16 +2625,17 @@ impl SidebarView {
                                         cx.stop_propagation();
                                         st_mark.update(cx, |s, cx| {
                                             let l = s.lang();
-                                            s.notifs_seen_ts = now_ms();
+                                            s.mark_all_notifs_read();
                                             s.show_toast(
                                                 t(
                                                     l,
-                                                    "Đã đánh dấu đã xem thông báo",
+                                                    "Đã đánh dấu tất cả thông báo là đã xem",
                                                     "Marked all notifications as read",
                                                 ),
                                                 false,
                                                 cx,
                                             );
+                                            cx.notify();
                                         });
                                     })
                                     .child(icon(IconKind::CheckDouble, 15.0, pal.text2)),
@@ -2741,7 +2761,8 @@ impl SidebarView {
             ));
         } else {
             for item in rows {
-                list = list.child(self.render_notif_card(item, seen_ts, pal, lang, cx));
+                let is_unread = self.store.read(cx).is_notif_unread(item);
+                list = list.child(self.render_notif_card(item, is_unread, pal, lang, cx));
             }
         }
 
@@ -2759,7 +2780,7 @@ impl SidebarView {
     fn render_notif_card(
         &self,
         item: &api::NotificationItem,
-        seen_ts: i64,
+        is_unread: bool,
         pal: Palette,
         lang: Lang,
         cx: &mut Context<Self>,
@@ -2771,11 +2792,15 @@ impl SidebarView {
             "unread" => IconKind::Chat,
             _ => IconKind::Info,
         };
-        let (tag_bg, tag_fg) = match item.kind.as_str() {
-            "call" if item.missed => (hexa(0xf05d67, 0.18), pal.danger),
-            "friend_req" | "unread" => (pal.accent_soft, pal.accent_fg),
-            "reminder" => (hexa(0xf59e0b, 0.18), pal.amber),
-            _ => (pal.surface3, pal.text2),
+        let (tag_bg, tag_fg) = if !is_unread {
+            (pal.surface2, pal.muted)
+        } else {
+            match item.kind.as_str() {
+                "call" if item.missed => (hexa(0xf05d67, 0.18), pal.danger),
+                "friend_req" | "unread" => (pal.accent_soft, pal.accent_fg),
+                "reminder" => (hexa(0xf59e0b, 0.18), pal.amber),
+                _ => (pal.surface3, pal.text2),
+            }
         };
         let badge_lbl = match item.kind.as_str() {
             "friend_req" => t(lang, "Lời mời", "Request"),
@@ -2786,9 +2811,7 @@ impl SidebarView {
             "unread" => t(lang, "Chưa đọc", "Unread"),
             _ => t(lang, "Hoạt động", "Activity"),
         };
-        let is_fresh = item.kind == "friend_req"
-            || item.missed
-            || (seen_ts > 0 && item.ts > seen_ts);
+        let is_fresh = is_unread;
         let when = fmt_rel_time(
             if item.due_ts > 0 {
                 item.due_ts
@@ -2867,8 +2890,17 @@ impl SidebarView {
                 div()
                     .flex_shrink_0()
                     .text_size(px(10.5))
-                    .text_color(pal.faint)
+                    .text_color(if is_fresh { pal.accent_fg } else { pal.faint })
                     .child(when),
+            );
+        }
+        if is_fresh {
+            top_row = top_row.child(
+                div()
+                    .size(px(7.5))
+                    .rounded(px(3.75))
+                    .flex_shrink_0()
+                    .bg(pal.accent),
             );
         }
 
@@ -2882,8 +2914,12 @@ impl SidebarView {
             .child(
                 div()
                     .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.text)
+                    .font_weight(if is_fresh {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if is_fresh { pal.text } else { pal.muted })
                     .truncate()
                     .child(item.title.clone()),
             );
@@ -2892,7 +2928,7 @@ impl SidebarView {
             main_col = main_col.child(
                 div()
                     .text_size(px(12.0))
-                    .text_color(pal.muted)
+                    .text_color(if is_fresh { pal.text2 } else { pal.faint })
                     .truncate()
                     .child(item.body.clone()),
             );
@@ -2979,19 +3015,24 @@ impl SidebarView {
             .rounded(px(10.0))
             .bg(if is_fresh {
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.08)
+                    hexa(0x0b7cff, 0.13)
                 } else {
-                    hexa(0x0068ff, 0.05)
+                    hexa(0x0068ff, 0.08)
                 }
             } else {
                 pal.surface
             })
             .border_1()
             .border_color(if is_fresh {
-                hexa(0x0b7cff, 0.25)
+                if pal.is_dark {
+                    hexa(0x3b9eff, 0.40)
+                } else {
+                    hexa(0x0068ff, 0.28)
+                }
             } else {
-                pal.border
+                pal.line_soft
             })
+            .when(!is_fresh, |el| el.opacity(0.76))
             .flex()
             .items_start()
             .gap(px(10.0))
@@ -3000,7 +3041,10 @@ impl SidebarView {
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 st_click.update(cx, |s, cx| {
-                    s.notifs_seen_ts = now_ms();
+                    s.mark_notif_read(&item_click.id);
+                    if !item_click.thread_id.is_empty() {
+                        s.mark_thread_notifs_read(&item_click.thread_id);
+                    }
                     cx.notify();
                 });
                 if item_click.kind == "friend_req" {

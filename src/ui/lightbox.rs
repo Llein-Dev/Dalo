@@ -127,6 +127,7 @@ impl LightboxView {
         let sub = cx.observe(&store, |this, store, cx| {
             let open = store.read(cx).lightbox.is_some();
             if !open {
+                let was = this.was_open;
                 this.was_open = false;
                 this.zoom = 1.0;
                 this.pan_x = 0.0;
@@ -135,6 +136,11 @@ impl LightboxView {
                 this.last_slide_key.clear();
                 this.video_fullscreen = false;
                 this.stop_video();
+                if was {
+                    media_cache::clear_lightbox_hd();
+                    let _ = media_cache::flush_dropped_images(cx);
+                    media_cache::purge_allocator_memory();
+                }
             }
             cx.notify();
         });
@@ -245,6 +251,9 @@ impl LightboxView {
             s.lightbox = None;
             cx.notify();
         });
+        media_cache::clear_lightbox_hd();
+        let _ = media_cache::flush_dropped_images(cx);
+        media_cache::purge_allocator_memory();
     }
 
     fn step(&mut self, delta: i64, cx: &mut Context<Self>) {
@@ -805,16 +814,17 @@ impl Render for LightboxView {
             let total_dur = snap.duration;
 
             let display_frame = snap.frame.or(poster_img);
+            let vid_radius = if vid_fs { 0.0 } else { 12.0 };
             let mut canvas = div()
                 .id("lb-video-canvas")
                 .relative()
                 .w(px(vid_w))
                 .h(px(vid_h))
-                .rounded(px(14.0))
+                .rounded(px(vid_radius))
                 .overflow_hidden()
                 .bg(hex(0x06090f))
                 .border_1()
-                .border_color(hexa(0xffffff, 0.14))
+                .border_color(hexa(0xffffff, if vid_fs { 0.0 } else { 0.14 }))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -832,6 +842,7 @@ impl Render for LightboxView {
                 canvas = canvas.child(
                     img(ImageSource::Render(arc_img))
                         .size_full()
+                        .rounded(px(vid_radius))
                         .object_fit(ObjectFit::Contain),
                 );
             } else {
@@ -1223,10 +1234,14 @@ impl Render for LightboxView {
                     });
                 (preview, true)
             };
-            let disp_w = (stage_w as f64 * zoom_val) as f32;
-            let disp_h = (stage_h as f64 * zoom_val) as f32;
-
             if let Some(arc_img) = display_img {
+                let sz = arc_img.size(0);
+                let nat_w = (sz.width.0 as f32).max(1.0);
+                let nat_h = (sz.height.0 as f32).max(1.0);
+                let fit_scale = (stage_w / nat_w).min(stage_h / nat_h);
+                let fit_w = (nat_w * fit_scale * zoom_val as f32).max(1.0);
+                let fit_h = (nat_h * fit_scale * zoom_val as f32).max(1.0);
+                let img_radius = if zoom_val <= 1.01 { 10.0 } else { 0.0 };
                 div()
                     .relative()
                     .w(px(stage_w))
@@ -1240,15 +1255,16 @@ impl Render for LightboxView {
                             .relative()
                             .left(px(pan_x as f32))
                             .top(px(pan_y as f32))
-                            .w(px(disp_w))
-                            .h(px(disp_h))
+                            .w(px(fit_w))
+                            .h(px(fit_h))
                             .flex()
                             .items_center()
                             .justify_center()
                             .child(
                                 img(ImageSource::Render(arc_img))
-                                    .w(px(disp_w))
-                                    .h(px(disp_h))
+                                    .w(px(fit_w))
+                                    .h(px(fit_h))
+                                    .rounded(px(img_radius))
                                     .object_fit(ObjectFit::Contain),
                             ),
                     )

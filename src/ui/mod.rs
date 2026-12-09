@@ -404,6 +404,9 @@ impl Focusable for RootShell {
 
 impl Render for RootShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Giải phóng ngay GPU Texture Atlas của các ảnh đã bị đuổi khỏi LRU hoặc sau khi đóng Lightbox.
+        let _ = crate::app::media_cache::flush_dropped_images(cx);
+
         // Đồng bộ viewport + tiêu đề unread + theme gpui-component.
         let vp = window.viewport_size();
         let vw = f32::from(vp.width) as f64;

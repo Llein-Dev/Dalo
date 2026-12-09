@@ -19,10 +19,16 @@ use smallvec::SmallVec;
 
 use crate::api;
 
-const MAX_AVATAR_ENTRIES: usize = 640;
-const MAX_MEDIA_ENTRIES: usize = 160;
-const MAX_EMOJI_ENTRIES: usize = 2200;
-const MAX_STICKER_ENTRIES: usize = 96;
+const MAX_AVATAR_ENTRIES: usize = 380;
+const MAX_AVATAR_BYTES: usize = 24 * 1024 * 1024; // 24 MB (~380 avatar/thumb ≤160px nóng 0ms)
+const MAX_MEDIA_ENTRIES: usize = 128;
+const MAX_MEDIA_BYTES: usize = 48 * 1024 * 1024; // 48 MB (ảnh chat + lưới GIF thumb không tự đuổi)
+const MAX_LIGHTBOX_ENTRIES: usize = 3;
+const MAX_LIGHTBOX_BYTES: usize = 48 * 1024 * 1024; // 48 MB (đúng 3 ảnh: hiện tại ± 1)
+const MAX_EMOJI_ENTRIES: usize = 1600;
+const MAX_EMOJI_BYTES: usize = 20 * 1024 * 1024; // 20 MB (đủ trọn 1.440 ô emoji Zalo 48px = ~12.7 MB)
+const MAX_STICKER_ENTRIES: usize = 40;
+const MAX_STICKER_BYTES: usize = 24 * 1024 * 1024; // 24 MB sticker động/tĩnh
 const FAIL_BACKOFF_SECS: u64 = 10;
 
 /// Dữ liệu khung hình giải mã sẵn cho sticker (tĩnh = 1 khung, động sprite/GIF = N khung)
@@ -38,56 +44,109 @@ type ReadyCb = Box<dyn FnOnce(String) + Send + 'static>;
 enum Pool {
     Avatar,
     Media,
+    LightboxHd,
+}
+
+fn render_image_bytes(img: &RenderImage) -> usize {
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while let Some(b) = img.as_bytes(i) {
+        total = total.saturating_add(b.len());
+        i += 1;
+    }
+    total.max(4096)
+}
+
+fn sticker_frames_bytes(sf: &StickerFrames) -> usize {
+    sf.frames.iter().map(|f| render_image_bytes(f)).sum::<usize>().max(4096)
 }
 
 struct LruPool {
     cap: usize,
-    entries: HashMap<String, (Arc<RenderImage>, u64)>,
+    max_bytes: usize,
+    cur_bytes: usize,
+    entries: HashMap<String, (Arc<RenderImage>, usize, u64)>,
 }
 
 impl LruPool {
-    fn new(cap: usize) -> Self {
+    fn new(cap: usize, max_bytes: usize) -> Self {
         Self {
             cap,
+            max_bytes,
+            cur_bytes: 0,
             entries: HashMap::new(),
         }
     }
 
     fn get(&mut self, key: &str, tick: u64) -> Option<Arc<RenderImage>> {
-        if let Some((img, last)) = self.entries.get_mut(key) {
+        if let Some((img, _, last)) = self.entries.get_mut(key) {
             *last = tick;
             return Some(img.clone());
         }
         None
     }
 
-    fn insert(&mut self, key: String, img: Arc<RenderImage>, tick: u64) {
-        self.entries.insert(key, (img, tick));
-        if self.entries.len() > self.cap {
-            // Đuổi ~10% mục ít dùng nhất để tránh quét O(N) mỗi lần insert.
-            let drop_n = (self.cap / 10).max(1);
-            let mut ages: Vec<(u64, String)> = self
-                .entries
-                .iter()
-                .map(|(k, (_, t))| (*t, k.clone()))
-                .collect();
-            ages.sort_unstable_by_key(|(t, _)| *t);
-            for (_, old_k) in ages.into_iter().take(drop_n) {
-                self.entries.remove(&old_k);
+    fn insert(
+        &mut self,
+        key: String,
+        img: Arc<RenderImage>,
+        tick: u64,
+        dropped: &mut Vec<Arc<RenderImage>>,
+    ) {
+        let bytes = render_image_bytes(&img);
+        if let Some((old_img, old_b, _)) = self.entries.insert(key, (img, bytes, tick)) {
+            self.cur_bytes = self.cur_bytes.saturating_sub(old_b);
+            dropped.push(old_img);
+        }
+        self.cur_bytes = self.cur_bytes.saturating_add(bytes);
+        self.evict_over_limit(self.cap, self.max_bytes, dropped);
+    }
+
+    fn evict_over_limit(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        dropped: &mut Vec<Arc<RenderImage>>,
+    ) {
+        if self.entries.len() <= max_entries && self.cur_bytes <= max_bytes {
+            return;
+        }
+        let mut ages: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|(k, (_, _, t))| (*t, k.clone()))
+            .collect();
+        ages.sort_unstable_by_key(|(t, _)| *t);
+        for (_, old_k) in ages {
+            if (self.entries.len() <= max_entries && self.cur_bytes <= max_bytes)
+                || self.entries.len() <= 1
+            {
+                break;
+            }
+            if let Some((old_img, old_b, _)) = self.entries.remove(&old_k) {
+                self.cur_bytes = self.cur_bytes.saturating_sub(old_b);
+                dropped.push(old_img);
             }
         }
     }
 
-    fn clear(&mut self) {
-        self.entries.clear();
+    fn clear(&mut self, dropped: &mut Vec<Arc<RenderImage>>) {
+        for (_, (img, _, _)) in self.entries.drain() {
+            dropped.push(img);
+        }
+        self.cur_bytes = 0;
     }
 }
 
 struct CacheInner {
     avatars: LruPool,
     media: LruPool,
+    lightbox_hd: LruPool,
     emojis: LruPool,
-    stickers: HashMap<String, (Arc<StickerFrames>, u64)>,
+    stickers: HashMap<String, (Arc<StickerFrames>, usize, u64)>,
+    stickers_bytes: usize,
+    /// Đúng 1 GIF động đang hover trong Picker (không bao giờ nạp 30 GIF động cùng lúc làm tràn Polychrome GPU atlas).
+    hover_gif: Option<(String, Arc<StickerFrames>)>,
     inflight: HashMap<String, Vec<ReadyCb>>,
     failed: HashMap<String, (std::time::Instant, u8)>,
 }
@@ -95,27 +154,56 @@ struct CacheInner {
 impl CacheInner {
     fn new() -> Self {
         Self {
-            avatars: LruPool::new(MAX_AVATAR_ENTRIES),
-            media: LruPool::new(MAX_MEDIA_ENTRIES),
-            emojis: LruPool::new(MAX_EMOJI_ENTRIES),
+            avatars: LruPool::new(MAX_AVATAR_ENTRIES, MAX_AVATAR_BYTES),
+            media: LruPool::new(MAX_MEDIA_ENTRIES, MAX_MEDIA_BYTES),
+            lightbox_hd: LruPool::new(MAX_LIGHTBOX_ENTRIES, MAX_LIGHTBOX_BYTES),
+            emojis: LruPool::new(MAX_EMOJI_ENTRIES, MAX_EMOJI_BYTES),
             stickers: HashMap::new(),
+            stickers_bytes: 0,
+            hover_gif: None,
             inflight: HashMap::new(),
             failed: HashMap::new(),
         }
     }
 
-    fn insert_sticker(&mut self, key: String, val: Arc<StickerFrames>, tick: u64) {
-        self.stickers.insert(key, (val, tick));
-        if self.stickers.len() > MAX_STICKER_ENTRIES {
-            let drop_n = (MAX_STICKER_ENTRIES / 10).max(1);
-            let mut ages: Vec<(u64, String)> = self
-                .stickers
-                .iter()
-                .map(|(k, (_, t))| (*t, k.clone()))
-                .collect();
-            ages.sort_unstable_by_key(|(t, _)| *t);
-            for (_, old_k) in ages.into_iter().take(drop_n) {
-                self.stickers.remove(&old_k);
+    fn insert_sticker(
+        &mut self,
+        key: String,
+        val: Arc<StickerFrames>,
+        tick: u64,
+        dropped: &mut Vec<Arc<RenderImage>>,
+    ) {
+        let bytes = sticker_frames_bytes(&val);
+        if let Some((old_sf, old_b, _)) = self.stickers.insert(key, (val, bytes, tick)) {
+            self.stickers_bytes = self.stickers_bytes.saturating_sub(old_b);
+            dropped.extend(old_sf.frames.iter().cloned());
+        }
+        self.stickers_bytes = self.stickers_bytes.saturating_add(bytes);
+        self.evict_stickers(MAX_STICKER_ENTRIES, MAX_STICKER_BYTES, dropped);
+    }
+
+    fn evict_stickers(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        dropped: &mut Vec<Arc<RenderImage>>,
+    ) {
+        if self.stickers.len() <= max_entries && self.stickers_bytes <= max_bytes {
+            return;
+        }
+        let mut ages: Vec<(u64, String)> = self
+            .stickers
+            .iter()
+            .map(|(k, (_, _, t))| (*t, k.clone()))
+            .collect();
+        ages.sort_unstable_by_key(|(t, _)| *t);
+        for (_, old_k) in ages {
+            if self.stickers.len() <= max_entries && self.stickers_bytes <= max_bytes {
+                break;
+            }
+            if let Some((old_sf, old_b, _)) = self.stickers.remove(&old_k) {
+                self.stickers_bytes = self.stickers_bytes.saturating_sub(old_b);
+                dropped.extend(old_sf.frames.iter().cloned());
             }
         }
     }
@@ -124,11 +212,13 @@ impl CacheInner {
         match pool {
             Pool::Avatar => &mut self.avatars,
             Pool::Media => &mut self.media,
+            Pool::LightboxHd => &mut self.lightbox_hd,
         }
     }
 }
 
 static CACHE: OnceLock<Mutex<CacheInner>> = OnceLock::new();
+static PENDING_DROPS: OnceLock<Mutex<Vec<Arc<RenderImage>>>> = OnceLock::new();
 static LOGO_IMG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
 static TICK: AtomicU64 = AtomicU64::new(1);
 
@@ -141,15 +231,111 @@ fn cache() -> &'static Mutex<CacheInner> {
     CACHE.get_or_init(|| Mutex::new(CacheInner::new()))
 }
 
-pub fn clear_cache() {
+fn enqueue_drops(imgs: Vec<Arc<RenderImage>>) {
+    if imgs.is_empty() {
+        return;
+    }
+    let q = PENDING_DROPS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut g) = q.lock() {
+        g.extend(imgs);
+    }
+}
+
+/// Giải phóng toàn bộ GPU Texture Atlas (`cx.drop_image`) cho các ảnh đã bị đuổi khỏi LRU / đóng Lightbox.
+pub fn flush_dropped_images(cx: &mut gpui::App) -> usize {
+    let Some(q) = PENDING_DROPS.get() else {
+        return 0;
+    };
+    let batch: Vec<Arc<RenderImage>> = match q.lock() {
+        Ok(mut g) if !g.is_empty() => std::mem::take(&mut *g),
+        _ => return 0,
+    };
+    let n = batch.len();
+    for img in batch {
+        cx.drop_image(img, None);
+    }
+    if n >= 4 {
+        static LAST_PURGE: OnceLock<Mutex<std::time::Instant>> = OnceLock::new();
+        let lp = LAST_PURGE.get_or_init(|| {
+            Mutex::new(
+                std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(30))
+                    .unwrap_or_else(std::time::Instant::now),
+            )
+        });
+        if let Ok(mut g) = lp.lock() {
+            if g.elapsed().as_secs() >= 10 {
+                *g = std::time::Instant::now();
+                drop(g);
+                purge_allocator_memory();
+            }
+        }
+    }
+    n
+}
+
+/// Yêu cầu bộ cấp phát `mimalloc` (Rust) & `glibc` (SQLite/Mesa) trả ngay các trang RAM rảnh về OS.
+pub fn purge_allocator_memory() {
+    unsafe {
+        extern "C" {
+            fn mi_collect(force: bool);
+        }
+        mi_collect(true);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
+/// Xả ngay toàn bộ ảnh HD Lightbox khỏi RAM & xếp hàng giải phóng GPU Texture Atlas khi đóng Lightbox.
+pub fn clear_lightbox_hd() {
+    let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
-        g.avatars.clear();
-        g.media.clear();
-        g.stickers.clear();
+        g.lightbox_hd.clear(&mut dropped);
+    }
+    enqueue_drops(dropped);
+}
+
+/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống lâu (> 45s):
+/// - Xả sạch ảnh HD Lightbox, cắt gọn sticker xuống 6 MB và ảnh chat xuống 12 MB
+/// - GIỮ NGUYÊN avatar (10 MB) + emoji + ~8–12 ảnh đang xem gần nhất để mở lại từ tray 0ms không chớp!
+pub fn trim_for_tray() {
+    let mut dropped = Vec::new();
+    if let Ok(mut g) = cache().lock() {
+        g.lightbox_hd.clear(&mut dropped);
+        g.media.evict_over_limit(18, 12 * 1024 * 1024, &mut dropped);
+        g.evict_stickers(12, 6 * 1024 * 1024, &mut dropped);
+        g.avatars.evict_over_limit(180, 10 * 1024 * 1024, &mut dropped);
+        g.emojis.evict_over_limit(320, 4 * 1024 * 1024, &mut dropped);
+        if let Some((_, sf)) = g.hover_gif.take() {
+            dropped.extend(sf.frames.iter().cloned());
+        }
+    }
+    enqueue_drops(dropped);
+}
+
+pub fn clear_cache() {
+    let mut dropped = Vec::new();
+    if let Ok(mut g) = cache().lock() {
+        g.avatars.clear(&mut dropped);
+        g.media.clear(&mut dropped);
+        g.lightbox_hd.clear(&mut dropped);
+        for (_, (sf, _, _)) in g.stickers.drain() {
+            dropped.extend(sf.frames.iter().cloned());
+        }
+        g.stickers_bytes = 0;
+        if let Some((_, sf)) = g.hover_gif.take() {
+            dropped.extend(sf.frames.iter().cloned());
+        }
         // Giữ lại `g.emojis` vì bộ emoji Zalo dùng chung mọi tài khoản.
         g.inflight.clear();
         g.failed.clear();
     }
+    enqueue_drops(dropped);
 }
 
 /// Chuyển RGBA8 thành BGRA8 (định dạng nội bộ của `gpui::RenderImage`).
@@ -195,9 +381,11 @@ pub fn render_image_from_rgb24(width: u32, height: u32, rgb: &[u8]) -> Option<Ar
     Some(Arc::new(RenderImage::new(frames)))
 }
 
-/// Ngưỡng an toàn kết cấu GPU (Vulkan maxImageDimension2D tối thiểu 4096) khi giải mã ảnh gốc
-/// siêu lớn (ảnh 12K/Panorama); ảnh chụp màn hình HD/2K/4K (≤ 4096px) giữ nguyên 100% pixel gốc.
+/// Ngưỡng an toàn kết cấu GPU (Vulkan maxImageDimension2D tối thiểu 4096) và trần tổng số pixel
+/// (~12 triệu pixel ≈ tối đa 48 MB BGRA, giữ 100% nguyên nét cho ảnh chụp màn hình/tài liệu dài
+/// và ảnh 2K/4K, chỉ scale nhẹ ảnh camera siêu nặng 16–48MP).
 const MAX_ORIG_GPU_DIM: u32 = 4096;
+const MAX_ORIG_PIXELS: u64 = 12_000_000;
 
 /// Giải mã PNG/JPEG/WebP/GIF bytes thành `Arc<RenderImage>` (không downscale, giữ nguyên pixel).
 pub fn decode_bytes_to_render_image(bytes: &[u8], rotate_deg: u32) -> Option<Arc<RenderImage>> {
@@ -218,14 +406,52 @@ pub fn decode_bytes_to_render_image_sized(
     if rotate_deg % 360 == 0 && bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a") {
         use image::AnimationDecoder as _;
         if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) {
-            let mut frames = SmallVec::<[Frame; 1]>::new();
-            for mut f in dec.into_frames().flatten().take(48) {
-                let buf = f.buffer_mut();
-                rgba_to_bgra_in_place(buf.as_mut());
-                frames.push(f);
-            }
-            if !frames.is_empty() {
-                return Some(Arc::new(RenderImage::new(frames)));
+            let is_thumb = target_w > 0 && target_w <= 256;
+            if is_thumb {
+                // Ảnh thu nhỏ GIF trong lưới chọn (Picker): chỉ giải mã ĐÚNG 1 khung tĩnh (frame 0)
+                // để tránh nạp ~480 texture cùng lúc làm tràn GPU Polychrome atlas gây giật toàn giao diện!
+                // Animation động chỉ chạy riêng cho ĐÚNG 1 ô đang rê chuột qua `request_gif_hover_frames`.
+                if let Some(first) = dec.into_frames().flatten().next() {
+                    let mut rgba = first.into_buffer();
+                    if rgba.width() > target_w {
+                        let nw = target_w;
+                        let nh = ((rgba.height() as u64 * nw as u64) / (rgba.width().max(1) as u64))
+                            .max(1) as u32;
+                        rgba = image::imageops::resize(
+                            &rgba,
+                            nw,
+                            nh,
+                            image::imageops::FilterType::Triangle,
+                        );
+                    }
+                    rgba_to_bgra_in_place(rgba.as_mut());
+                    let mut frames = SmallVec::<[Frame; 1]>::new();
+                    frames.push(Frame::new(rgba));
+                    return Some(Arc::new(RenderImage::new(frames)));
+                }
+            } else {
+                let raw_frames: Vec<Frame> = dec.into_frames().flatten().take(36).collect();
+                let mut frames = SmallVec::<[Frame; 1]>::new();
+                for f in raw_frames {
+                    let delay = f.delay();
+                    let mut rgba = f.into_buffer();
+                    if target_w > 0 && rgba.width() > target_w {
+                        let nw = target_w;
+                        let nh = ((rgba.height() as u64 * nw as u64) / (rgba.width().max(1) as u64))
+                            .max(1) as u32;
+                        rgba = image::imageops::resize(
+                            &rgba,
+                            nw,
+                            nh,
+                            image::imageops::FilterType::Triangle,
+                        );
+                    }
+                    rgba_to_bgra_in_place(rgba.as_mut());
+                    frames.push(Frame::from_parts(rgba, 0, 0, delay));
+                }
+                if !frames.is_empty() {
+                    return Some(Arc::new(RenderImage::new(frames)));
+                }
             }
         }
     }
@@ -238,12 +464,18 @@ pub fn decode_bytes_to_render_image_sized(
     };
     let (iw, ih) = (dyn_img.width(), dyn_img.height());
     let dyn_img = if target_w == 0 {
-        if iw > MAX_ORIG_GPU_DIM || ih > MAX_ORIG_GPU_DIM {
-            dyn_img.resize(
-                MAX_ORIG_GPU_DIM,
-                MAX_ORIG_GPU_DIM,
-                image::imageops::FilterType::CatmullRom,
-            )
+        let pixels = (iw as u64).saturating_mul(ih as u64);
+        if pixels > MAX_ORIG_PIXELS || iw > MAX_ORIG_GPU_DIM || ih > MAX_ORIG_GPU_DIM {
+            let scale_px = if pixels > MAX_ORIG_PIXELS {
+                (MAX_ORIG_PIXELS as f64 / pixels as f64).sqrt()
+            } else {
+                1.0
+            };
+            let scale_dim = (MAX_ORIG_GPU_DIM as f64 / (iw.max(ih).max(1) as f64)).min(1.0);
+            let scale = scale_px.min(scale_dim);
+            let nw = ((iw as f64) * scale).round().max(1.0) as u32;
+            let nh = ((ih as f64) * scale).round().max(1.0) as u32;
+            dyn_img.resize(nw, nh, image::imageops::FilterType::CatmullRom)
         } else {
             dyn_img
         }
@@ -330,7 +562,9 @@ pub fn zalux_logo() -> Option<Arc<RenderImage>> {
 }
 
 fn pool_for_width(width: u32) -> Pool {
-    if width > 0 && width <= 256 {
+    if width == 0 {
+        Pool::LightboxHd
+    } else if width <= 160 {
         Pool::Avatar
     } else {
         Pool::Media
@@ -355,9 +589,11 @@ pub fn get_cached(src: &str, width: u32, rotate_deg: u32) -> Option<Arc<RenderIm
         if let Some((_, b64)) = rest.split_once(";base64,") {
             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
                 if let Some(img) = decode_bytes_to_render_image(&bytes, rotate_deg) {
+                    let mut dropped = Vec::new();
                     if let Ok(mut g) = cache().lock() {
-                        g.pool_mut(pool).insert(key, img.clone(), t);
+                        g.pool_mut(pool).insert(key, img.clone(), t, &mut dropped);
                     }
+                    enqueue_drops(dropped);
                     return Some(img);
                 }
             }
@@ -416,11 +652,13 @@ pub fn request_image(
             .flatten(),
             None => None,
         };
+        let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
             let ws = g.inflight.remove(&key_bg).unwrap_or_default();
             if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
-                g.pool_mut(pool).insert(key_bg.clone(), img, next_tick());
+                g.pool_mut(pool)
+                    .insert(key_bg.clone(), img, next_tick(), &mut dropped);
             } else {
                 let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
                 g.failed
@@ -430,6 +668,7 @@ pub fn request_image(
         } else {
             Vec::new()
         };
+        enqueue_drops(dropped);
         for cb in waiters {
             cb(key_bg.clone());
         }
@@ -481,16 +720,18 @@ pub fn request_emoji_cell(
     super::spawn_bg(async move {
         let decoded = tokio::task::spawn_blocking(move || {
             let png = api::emoji_cell_png_for_pos(&pos)?;
-            decode_bytes_to_render_image(&png, 48)
+            decode_bytes_to_render_image_sized(&png, 48, 0)
         })
         .await
         .ok()
         .flatten();
+        let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
             let ws = g.inflight.remove(&key_bg).unwrap_or_default();
             if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
-                g.emojis.insert(key_bg.clone(), img, next_tick());
+                g.emojis
+                    .insert(key_bg.clone(), img, next_tick(), &mut dropped);
             } else {
                 let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
                 g.failed
@@ -500,6 +741,7 @@ pub fn request_emoji_cell(
         } else {
             Vec::new()
         };
+        enqueue_drops(dropped);
         for cb in waiters {
             cb(key_bg.clone());
         }
@@ -521,11 +763,142 @@ pub fn emoji_cell_image(pos: &str) -> Option<Arc<RenderImage>> {
         }
     }
     let png = api::emoji_cell_png_for_pos(pos)?;
-    let img = decode_bytes_to_render_image(&png, 48)?;
+    let img = decode_bytes_to_render_image_sized(&png, 48, 0)?;
+    let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
-        g.emojis.insert(key, img.clone(), t);
+        g.emojis.insert(key, img.clone(), t, &mut dropped);
     }
+    enqueue_drops(dropped);
     Some(img)
+}
+
+/// Giải mã các khung hình riêng lẻ của ĐÚNG 1 GIF đang rê chuột (single-frame-at-a-time)
+/// để phát mượt khi hover mà không bao giờ làm tràn GPUI Polychrome GPU texture atlas.
+pub fn request_gif_hover_frames(
+    src: String,
+    target_w: u32,
+    on_ready: impl FnOnce(String) + Send + 'static,
+) -> Option<Arc<StickerFrames>> {
+    if src.trim().is_empty() {
+        return None;
+    }
+    let key = format!("gifhover:{target_w}:{src}");
+    {
+        let mut g = cache().lock().ok()?;
+        if let Some((ref k, ref sf)) = g.hover_gif {
+            if k == &key {
+                return Some(sf.clone());
+            }
+        }
+        if let Some((ts, _)) = g.failed.get(&key) {
+            if ts.elapsed().as_secs() < FAIL_BACKOFF_SECS {
+                return None;
+            }
+        }
+        if let Some(waiters) = g.inflight.get_mut(&key) {
+            if waiters.len() < 2 {
+                waiters.push(Box::new(on_ready));
+            }
+            return None;
+        }
+        g.inflight.insert(key.clone(), vec![Box::new(on_ready)]);
+    }
+    let key_bg = key.clone();
+    super::spawn_bg(async move {
+        let bytes = fetch_raw_bytes(&src, target_w).await;
+        let decoded = match bytes {
+            Some(b) => tokio::task::spawn_blocking(move || {
+                if b.len() < 6 || (&b[..6] != b"GIF89a" && &b[..6] != b"GIF87a") {
+                    return None;
+                }
+                use image::AnimationDecoder as _;
+                let dec = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&b)).ok()?;
+                let raw_frames: Vec<Frame> = dec.into_frames().flatten().take(36).collect();
+                if raw_frames.len() <= 1 {
+                    return None;
+                }
+                let step = if raw_frames.len() > 16 {
+                    (raw_frames.len() / 16).max(2)
+                } else {
+                    1
+                };
+                let mut delay_ms = 80u32;
+                let mut out_frames = Vec::with_capacity(16);
+                for (idx, f) in raw_frames.into_iter().enumerate() {
+                    if step > 1 && idx % step != 0 {
+                        continue;
+                    }
+                    if out_frames.is_empty() {
+                        let (num, den) = f.delay().numer_denom_ms();
+                        let d = if den > 0 { num / den } else { num };
+                        delay_ms = (d.max(40).saturating_mul(step as u32)).clamp(50, 220);
+                    }
+                    let mut rgba = f.into_buffer();
+                    if target_w > 0 && rgba.width() > target_w {
+                        let nw = target_w;
+                        let nh = ((rgba.height() as u64 * nw as u64) / (rgba.width().max(1) as u64))
+                            .max(1) as u32;
+                        rgba = image::imageops::resize(
+                            &rgba,
+                            nw,
+                            nh,
+                            image::imageops::FilterType::Triangle,
+                        );
+                    }
+                    rgba_to_bgra_in_place(rgba.as_mut());
+                    let mut sv = SmallVec::<[Frame; 1]>::new();
+                    sv.push(Frame::new(rgba));
+                    out_frames.push(Arc::new(RenderImage::new(sv)));
+                    if out_frames.len() >= 18 {
+                        break;
+                    }
+                }
+                if out_frames.len() > 1 {
+                    Some(Arc::new(StickerFrames {
+                        frames: out_frames,
+                        delay_ms,
+                    }))
+                } else {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
+        let mut dropped = Vec::new();
+        let waiters = if let Ok(mut g) = cache().lock() {
+            let ws = g.inflight.remove(&key_bg).unwrap_or_default();
+            if let Some(sf) = decoded {
+                g.failed.remove(&key_bg);
+                if let Some((_, old_sf)) = g.hover_gif.replace((key_bg.clone(), sf)) {
+                    dropped.extend(old_sf.frames.iter().cloned());
+                }
+            } else {
+                g.failed.insert(key_bg.clone(), (std::time::Instant::now(), 1));
+            }
+            ws
+        } else {
+            Vec::new()
+        };
+        enqueue_drops(dropped);
+        for cb in waiters {
+            cb(key_bg.clone());
+        }
+    });
+    None
+}
+
+/// Xoá GIF hover khỏi slot khi rời chuột hoặc đóng Picker để trả VRAM ngay.
+pub fn clear_gif_hover_frames() {
+    let mut dropped = Vec::new();
+    if let Ok(mut g) = cache().lock() {
+        if let Some((_, sf)) = g.hover_gif.take() {
+            dropped.extend(sf.frames.iter().cloned());
+        }
+    }
+    enqueue_drops(dropped);
 }
 
 /// Giải mã sprite sheet ngang hoặc ảnh GIF/WebP/PNG thành danh sách từng khung hình độc lập `StickerFrames`.
@@ -605,7 +978,7 @@ pub fn get_cached_sticker_frames(sticker_id: i64, size: u32) -> Option<Arc<Stick
     let key = format!("sticker-frames:{sticker_id}:{size}");
     let t = next_tick();
     let mut g = cache().lock().ok()?;
-    if let Some((sf, last)) = g.stickers.get_mut(&key) {
+    if let Some((sf, _, last)) = g.stickers.get_mut(&key) {
         *last = t;
         return Some(sf.clone());
     }
@@ -628,7 +1001,7 @@ pub fn request_sticker_frames(
     let t = next_tick();
     {
         let mut g = cache().lock().ok()?;
-        if let Some((hit, last)) = g.stickers.get_mut(&key) {
+        if let Some((hit, _, last)) = g.stickers.get_mut(&key) {
             *last = t;
             return Some(hit.clone());
         }
@@ -669,11 +1042,12 @@ pub fn request_sticker_frames(
                     .flatten();
             }
         }
+        let mut dropped = Vec::new();
         let (waiters, retry_needed) = if let Ok(mut g) = cache().lock() {
             let ws = g.inflight.remove(&key_bg).unwrap_or_default();
             if let Some(sf) = decoded {
                 g.failed.remove(&key_bg);
-                g.insert_sticker(key_bg.clone(), sf, next_tick());
+                g.insert_sticker(key_bg.clone(), sf, next_tick(), &mut dropped);
                 (ws, false)
             } else {
                 let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
@@ -685,6 +1059,7 @@ pub fn request_sticker_frames(
         } else {
             (Vec::new(), false)
         };
+        enqueue_drops(dropped);
         if retry_needed {
             // Đợi 2.2s rồi đánh thức UI tự retry tải lại sticker mà không cần người dùng rê chuột!
             tokio::time::sleep(std::time::Duration::from_millis(2200)).await;
@@ -754,11 +1129,13 @@ pub fn request_sticker(
                         .flatten();
             }
         }
+        let mut dropped = Vec::new();
         let waiters = if let Ok(mut g) = cache().lock() {
             let ws = g.inflight.remove(&key_bg).unwrap_or_default();
             if let Some(img) = decoded {
                 g.failed.remove(&key_bg);
-                g.media.insert(key_bg.clone(), img, next_tick());
+                g.media
+                    .insert(key_bg.clone(), img, next_tick(), &mut dropped);
             } else {
                 let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
                 g.failed
@@ -768,6 +1145,7 @@ pub fn request_sticker(
         } else {
             Vec::new()
         };
+        enqueue_drops(dropped);
         for cb in waiters {
             cb(key_bg.clone());
         }

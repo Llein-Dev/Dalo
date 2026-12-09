@@ -1877,6 +1877,15 @@ pub fn update_thread_msg_cache(tid: &str, msgs: &[Message]) {
     if tid.is_empty() {
         return;
     }
+    if msgs.is_empty() {
+        // Không bao giờ ghim mảng rỗng `[]` vào cache: lúc mới đăng nhập/đang đồng bộ,
+        // `prewarm_top_threads` hoặc `history_instant` đọc SQLite trước khi sync đổ xong tin
+        // sẽ làm kẹt trắng hội thoại vĩnh viễn nếu lưu `[]`.
+        if let Ok(mut map) = thread_msg_cache().lock() {
+            map.remove(tid);
+        }
+        return;
+    }
     let start = msgs.len().saturating_sub(THREAD_MSG_CACHE_MAX_LEN);
     let tail = &msgs[start..];
     if let Ok(mut map) = thread_msg_cache().lock() {
@@ -1896,6 +1905,20 @@ pub fn invalidate_thread_msg_cache(tid: &str) {
     }
     if let Ok(mut map) = thread_media_cache().lock() {
         map.remove(tid);
+    }
+}
+
+/// Xoá toàn bộ cache tin nhắn & media theo hội thoại (dùng sau khi đồng bộ từ điện thoại
+/// đổ dữ liệu mới vào SQLite), vẫn giữ nguyên cache avatar/emoji/sticker để UI mượt.
+pub fn invalidate_all_msg_caches() {
+    if let Ok(mut map) = thread_msg_cache().lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = older_page_cache().lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = thread_media_cache().lock() {
+        map.clear();
     }
 }
 
@@ -4032,6 +4055,38 @@ pub struct NotificationItem {
 
 /// Tổng hợp sự kiện thật cho màn Thông báo: lời mời kết bạn đang chờ, nhắc hẹn từ API & lịch sử,
 /// cuộc gọi nhỡ/gần đây, bình chọn nhóm, bạn mới, @mention và hội thoại chưa đọc.
+/// Đọc trạng thái đã xem thông báo bền vững của tài khoản hiện tại từ SQLite `settings`.
+pub fn load_notif_read_state() -> (i64, std::collections::HashSet<String>) {
+    let seen_ts = core()
+        .db
+        .setting("notifs_seen_ts")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    let read_ids: std::collections::HashSet<String> = core()
+        .db
+        .setting("notifs_read_ids")
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    (seen_ts, read_ids)
+}
+
+/// Lưu bền vững mốc `notifs_seen_ts` & danh sách ID thông báo đã xem vào SQLite `settings` theo tài khoản.
+pub fn save_notif_read_state(seen_ts: i64, read_ids: &std::collections::HashSet<String>) {
+    core()
+        .db
+        .set_setting("notifs_seen_ts", &seen_ts.to_string());
+    let mut vec: Vec<&String> = read_ids.iter().collect();
+    vec.sort();
+    if vec.len() > 240 {
+        vec.drain(0..vec.len() - 240);
+    }
+    if let Ok(json) = serde_json::to_string(&vec) {
+        core().db.set_setting("notifs_read_ids", &json);
+    }
+}
+
 pub async fn load_notifications(
     my_name: &str,
     threads: &[Thread],
@@ -6323,7 +6378,8 @@ fn suggest_stickers_cache() -> &'static Mutex<HashMap<String, Vec<StickerHit>>> 
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Gợi ý sticker theo từ khoá (cache trong RAM để gõ mượt không spam API).
+/// Gợi ý sticker theo từ khoá (cache tối đa 120 từ khoá trong RAM — kể cả kết quả rỗng `[]`
+/// để tránh spam API khi gõ từ động; trả tối đa 16 ứng viên cho composer ưu tiên bộ đã tải).
 pub async fn suggest_stickers(keyword: &str) -> Vec<StickerHit> {
     let key = keyword.trim().to_lowercase();
     if key.is_empty() {
@@ -6335,17 +6391,19 @@ pub async fn suggest_stickers(keyword: &str) -> Vec<StickerHit> {
             return hit.clone();
         }
     }
-    let mut found = search_stickers(&key).await.unwrap_or_default();
-    found.truncate(8);
-    if !found.is_empty() {
-        if let Ok(mut g) = map.lock() {
-            if g.len() > 64 {
-                g.clear();
+    match search_stickers(&key).await {
+        Ok(mut found) => {
+            found.truncate(16);
+            if let Ok(mut g) = map.lock() {
+                if g.len() >= 120 {
+                    g.clear();
+                }
+                g.insert(key, found.clone());
             }
-            g.insert(key, found.clone());
+            found
         }
+        Err(_) => Vec::new(),
     }
-    found
 }
 
 /// Đọc ảnh cục bộ ra Data URI JPEG nhỏ gọn để xem trước trong trình Crop Avatar.
@@ -8043,5 +8101,44 @@ mod tests {
 
         let small = r#"{"title":"short"}"#.to_string();
         assert_eq!(compact_raw_for_ram(small.clone(), true), small);
+    }
+
+    #[test]
+    fn update_thread_msg_cache_evicts_empty_and_invalidate_all_clears_msg_caches() {
+        let _guard = global_cache_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        clear_all_caches();
+
+        // Không được lưu mảng rỗng vào cache (tránh đầu độc cache khi sync chưa đổ xong SQLite).
+        update_thread_msg_cache("t_empty", &[]);
+        assert!(!thread_msg_cache().lock().unwrap().contains_key("t_empty"));
+
+        // Cập nhật rỗng lên hội thoại đã từng cache -> xoá khỏi cache để buộc đọc lại SQLite.
+        update_thread_msg_cache("t1", &[Message::default()]);
+        assert!(thread_msg_cache().lock().unwrap().contains_key("t1"));
+        update_thread_msg_cache("t1", &[]);
+        assert!(!thread_msg_cache().lock().unwrap().contains_key("t1"));
+
+        // `invalidate_all_msg_caches` xả sạch 3 cache tin nhắn/media nhưng giữ user_mini_cache.
+        update_thread_msg_cache("t2", &[Message::default()]);
+        older_page_cache()
+            .lock()
+            .unwrap()
+            .insert(("t2".into(), 100), vec![Message::default()]);
+        thread_media_cache()
+            .lock()
+            .unwrap()
+            .insert("t2".into(), Media::default());
+        user_mini_cache()
+            .lock()
+            .unwrap()
+            .insert("u_keep".into(), UserMini { name: "Keep".into(), avatar: String::new() });
+
+        invalidate_all_msg_caches();
+
+        assert!(thread_msg_cache().lock().unwrap().is_empty());
+        assert!(older_page_cache().lock().unwrap().is_empty());
+        assert!(thread_media_cache().lock().unwrap().is_empty());
+        assert!(user_mini_cache().lock().unwrap().contains_key("u_keep"));
+        clear_all_caches();
     }
 }

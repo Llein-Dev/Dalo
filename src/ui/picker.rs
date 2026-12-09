@@ -24,21 +24,26 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, FontWeight, ImageSource, MouseButton, ObjectFit,
-    Render, RenderImage, ScrollHandle, SharedString, Subscription, Window, div, img, point, px,
+    AnyElement, App, AsyncApp, Context, Entity, Focusable as _, FontWeight, ImageSource,
+    MouseButton, ObjectFit, Render, RenderImage, ScrollHandle, SharedString, Subscription, Window,
+    div, img, point, px,
 };
+use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
 use crate::app::{AppEvent, AppStore, media_actions, media_cache};
 use crate::i18n::{Lang, t};
-use crate::ui::common::{render_async_img, render_picker_sticker_img, request_emoji_for_store};
+use crate::ui::common::{render_picker_sticker_img, request_emoji_for_store};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hexa, palette};
 
-/// Debounce tìm sticker / GIF (chuẩn Zalo: 350ms).
-const SEARCH_DEBOUNCE_MS: u64 = 350;
+/// Debounce tìm sticker / GIF (180ms: gõ xong hiện kết quả tức thì không cần Enter).
+const SEARCH_DEBOUNCE_MS: u64 = 180;
+
+/// Số bộ sticker tải mỗi trang trong Sticker Store (tránh nạp đồng loạt 399 ảnh bìa gây giật/đuổi cache).
+const STORE_PAGE_STEP: usize = 48;
 
 /// Cỡ ảnh thumbnail gốc CDN Zalo (`STICKER_NATIVE_SIZE`).
 const THUMB_W: u32 = 130;
@@ -202,6 +207,10 @@ pub struct PickerView {
     bar_scroll: ScrollHandle,
     /// Nhóm emoji đang lọc (`None` = hiển thị tất cả theo từng nhóm).
     emoji_group_filter: Option<&'static str>,
+    /// Số bộ tối đa đang hiển thị trong Sticker Store (tăng dần +48 khi bấm "Xem thêm").
+    store_limit: usize,
+    /// Ô GIF duy nhất đang rê chuột để phát động mượt từng khung (tránh tràn GPU atlas gây giật giao diện).
+    hovered_gif: Option<(String, Instant, u64)>,
     /// Bộ nhớ đệm đồng bộ placeholder `(pick_tab, store_view, is_en)`.
     last_placeholder_key: (usize, bool, bool),
     /// Giá trị `sticker_kw` gần nhất đã đồng bộ để tránh vòng lặp `InputEvent::Change`.
@@ -237,6 +246,7 @@ impl PickerView {
                     let tab = store_ev.read(cx).pick_tab;
 
                     if tab == 0 {
+                        this.store_limit = STORE_PAGE_STEP;
                         let gen = store_ev.update(cx, |s, cx| {
                             s.sticker_kw = kw.clone();
                             s.sticker_search_gen = s.sticker_search_gen.wrapping_add(1);
@@ -248,7 +258,8 @@ impl PickerView {
                             cx.notify();
                             s.sticker_search_gen
                         });
-                        if !kw.trim().is_empty() {
+                        let in_store = store_ev.read(cx).pick_store_view;
+                        if !kw.trim().is_empty() && !in_store {
                             let st = store_ev.clone();
                             cx.spawn(async move |_this, cx| {
                                 cx.background_executor()
@@ -318,6 +329,8 @@ impl PickerView {
             body_scroll: ScrollHandle::new(),
             bar_scroll: ScrollHandle::new(),
             emoji_group_filter: None,
+            store_limit: STORE_PAGE_STEP,
+            hovered_gif: None,
             last_placeholder_key: (init_tab, init_store_view, init_lang.is_en()),
             last_synced_kw: init_kw,
             last_outside_dismiss: None,
@@ -534,28 +547,44 @@ impl PickerView {
             .into_any_element()
     }
 
-    fn render_search_bar(&self, pal: Palette) -> AnyElement {
+    fn render_search_bar(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        // Ô tìm kiếm gọn nhẹ chuẩn Zalo PC (cao 30px, bo góc nhẹ 6px đồng bộ phong cách tìm kiếm chung).
         div()
             .px(px(10.0))
-            .py(px(7.0))
+            .pt(px(6.0))
+            .pb(px(5.0))
             .flex_shrink_0()
             .child(
                 div()
+                    .id("picker-search-box")
+                    .h(px(30.0))
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(9.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
                     .bg(pal.surface2)
                     .border_1()
                     .border_color(pal.border)
-                    .child(icon(IconKind::Search, 14.0, pal.muted))
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            let fh = this.search_input.focus_handle(cx);
+                            window.focus(&fh, cx);
+                        }),
+                    )
+                    .child(icon(IconKind::Search, 13.5, pal.muted))
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.search_input)
                                 .appearance(false)
                                 .bordered(false)
+                                .focus_bordered(false)
+                                .bg(gpui::transparent_black())
+                                .px(px(0.0))
+                                .small()
                                 .cleanable(true),
                         ),
                     ),
@@ -1013,6 +1042,24 @@ impl PickerView {
         cx: &mut App,
     ) -> AnyElement {
         let groups = api::group_hits_by_pack(hits);
+        let q_low = query.trim().to_lowercase();
+        let matching_packs: Vec<&api::StickerPack> = if q_low.chars().count() >= 2 {
+            let mut out = Vec::new();
+            for p in mine.iter().chain(store_packs.iter()) {
+                if p.id > 0
+                    && p.name.to_lowercase().contains(&q_low)
+                    && !out.iter().any(|x: &&api::StickerPack| x.id == p.id)
+                {
+                    out.push(p);
+                    if out.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
         let heading = format!("{} \"{query}\"", t(lang, "Kết quả cho", "Results for"));
         let mut col = div().flex().flex_col().gap(px(10.0)).w_full().child(
             div()
@@ -1021,6 +1068,36 @@ impl PickerView {
                 .text_color(pal.muted)
                 .child(heading),
         );
+
+        if !matching_packs.is_empty() {
+            let mut pack_chips = div().flex().items_center().flex_wrap().gap(px(5.0));
+            for p in matching_packs {
+                let pid = p.id;
+                let st_open = self.store.clone();
+                let is_mine = mine.iter().any(|m| m.id == pid);
+                pack_chips = pack_chips.child(
+                    div()
+                        .id(SharedString::from(format!("sr-pack-{pid}")))
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(if is_mine { pal.accent_soft } else { pal.surface2 })
+                        .border_1()
+                        .border_color(if is_mine { pal.accent2 } else { pal.border })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_mine { pal.accent_fg } else { pal.text2 })
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            media_actions::picker_open_pack(st_open.clone(), pid, false, cx);
+                        })
+                        .child(p.name.clone()),
+                );
+            }
+            col = col.child(pack_chips);
+        }
 
         if searching && groups.is_empty() {
             col = col.child(Self::stub_text(t(lang, "Đang tìm…", "Searching…"), pal));
@@ -1099,7 +1176,7 @@ impl PickerView {
         store_loading: bool,
         lang: Lang,
         pal: Palette,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         if store_tab == 1 {
             return self.render_manage_tab(mine, saved, store_packs, pack_hits, lang, pal, cx);
@@ -1156,10 +1233,17 @@ impl PickerView {
         }
 
         let mut sections_col = div().flex().flex_col().gap(px(12.0)).w_full();
+        let total_packs: usize = sections.iter().map(|(_, list)| list.len()).sum();
+        let mut remaining_budget = self.store_limit.max(STORE_PAGE_STEP);
         for (title, items) in sections {
+            if remaining_budget == 0 {
+                break;
+            }
             let count = items.len();
+            let take_n = count.min(remaining_budget);
+            remaining_budget = remaining_budget.saturating_sub(take_n);
             let mut grid = div().flex().flex_wrap().gap(px(8.0)).w_full();
-            for p in items {
+            for p in items.into_iter().take(take_n) {
                 let pid = p.id;
                 let downloaded = is_dl(pid);
                 let src = {
@@ -1275,6 +1359,39 @@ impl PickerView {
                             .child(format!("{title} ({count})")),
                     )
                     .child(grid),
+            );
+        }
+
+        if total_packs > self.store_limit {
+            let left = total_packs.saturating_sub(self.store_limit);
+            let label = if lang.is_en() {
+                format!("Load more ({left} remaining)")
+            } else {
+                format!("Xem thêm bộ sticker (còn {left} bộ)")
+            };
+            sections_col = sections_col.child(
+                div()
+                    .id("store-load-more")
+                    .w_full()
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent_fg)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.store_limit = this.store_limit.saturating_add(STORE_PAGE_STEP);
+                        cx.notify();
+                    }))
+                    .child(label),
             );
         }
 
@@ -1902,7 +2019,7 @@ impl PickerView {
         big: bool,
         lang: Lang,
         pal: Palette,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         if loading && items.is_empty() {
             return Self::stub_text(t(lang, "Đang tải kho GIF…", "Loading GIFs…"), pal);
@@ -1957,58 +2074,178 @@ impl PickerView {
             );
         }
 
-        // Lưới 2 cột chuẩn (3 cột khi phóng to).
+        // Bố cục Pinterest Masonry chuẩn theo đúng tỉ lệ thật từng GIF (2 cột thường, 3 cột phóng to):
+        // Mặc định hiển thị khung tĩnh 0 cực nhẹ (0% giật giao diện), rê chuột vào ô nào chỉ phát động đúng ô đó!
         let cols: usize = if big { 3 } else { 2 };
-        let tile_w = if big { 164.0 } else { 172.0 };
-        let tile_h = if big { 112.0 } else { 108.0 };
+        let col_w: f32 = if big { 166.0 } else { 174.0 };
+        let mut columns: Vec<Vec<(usize, &api::GifItem, f32)>> = vec![Vec::new(); cols];
+        let mut col_heights: Vec<f32> = vec![0.0; cols];
 
-        let mut col = div().flex().flex_col().gap(px(6.0)).w_full();
-        for (row_idx, chunk) in items.chunks(cols).enumerate() {
-            let mut row = div().flex().items_center().gap(px(6.0)).w_full();
-            for (c_idx, g) in chunk.iter().enumerate() {
+        for (idx, g) in items.iter().enumerate() {
+            let src = if !g.preview.is_empty() {
+                g.preview.as_str()
+            } else {
+                g.url.as_str()
+            };
+            let (nw, nh) = if let Some(cached) = media_cache::get_cached(src, 240, 0) {
+                let sz = cached.size(0);
+                ((sz.width.0 as f32).max(1.0), (sz.height.0 as f32).max(1.0))
+            } else if g.width > 0 && g.height > 0 {
+                (g.width as f32, g.height as f32)
+            } else {
+                (174.0, 128.0)
+            };
+            let tile_h = ((col_w * nh) / nw).clamp(72.0, 260.0).round();
+            let best_col = col_heights
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            columns[best_col].push((idx, g, tile_h));
+            col_heights[best_col] += tile_h + 6.0;
+        }
+
+        let mut masonry = div()
+            .flex()
+            .items_start()
+            .gap(px(6.0))
+            .w_full();
+
+        for (col_idx, col_items) in columns.into_iter().enumerate() {
+            let mut col_div = div()
+                .id(SharedString::from(format!("gif-col-{col_idx}")))
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(6.0));
+
+            for (idx, g, tile_h) in col_items {
                 let gif = g.clone();
                 let src = if !g.preview.is_empty() {
                     g.preview.clone()
                 } else {
                     g.url.clone()
                 };
-                let st_send = self.store.clone();
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("gif-{row_idx}-{c_idx}-{}", g.id)))
-                        .flex_1()
+                let tile_key = format!("gif-{idx}-{}", g.id);
+                let is_hovered = self
+                    .hovered_gif
+                    .as_ref()
+                    .is_some_and(|(k, _, _)| k == &tile_key);
+
+                // Nếu đang hover ô này: phát từng khung mượt (single-frame-at-a-time) qua `hover_gif`;
+                // còn lại dùng khung tĩnh 0 cực nhẹ đã cache.
+                let display_img: Option<Arc<RenderImage>> = if is_hovered {
+                    let src_h = src.clone();
+                    let weak_h = cx.entity().downgrade();
+                    let hover_sf = media_cache::request_gif_hover_frames(src_h, 240, move |_| {
+                        let _ = weak_h;
+                    });
+                    if let Some(sf) = hover_sf {
+                        let elapsed = self
+                            .hovered_gif
+                            .as_ref()
+                            .map(|(_, t0, _)| t0.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        let step = (sf.delay_ms as u64).max(50);
+                        let fi = ((elapsed / step) as usize) % sf.frames.len().max(1);
+                        sf.frames.get(fi).cloned()
+                    } else {
+                        request_contain_image(&self.store, &src, 240, cx)
+                    }
+                } else {
+                    request_contain_image(&self.store, &src, 240, cx)
+                };
+
+                let inner: AnyElement = if let Some(arc_img) = display_img {
+                    img(ImageSource::Render(arc_img))
+                        .w_full()
                         .h(px(tile_h))
-                        .rounded(px(9.0))
+                        .rounded(px(8.0))
+                        .object_fit(ObjectFit::Cover)
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .h(px(tile_h))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(IconKind::Image, 20.0, pal.faint))
+                        .into_any_element()
+                };
+
+                let st_send = self.store.clone();
+                let hover_key = tile_key.clone();
+                col_div = col_div.child(
+                    div()
+                        .id(SharedString::from(tile_key))
+                        .w_full()
+                        .h(px(tile_h))
+                        .rounded(px(8.0))
                         .overflow_hidden()
                         .bg(pal.surface2)
                         .border_1()
-                        .border_color(pal.border)
+                        .border_color(if is_hovered { pal.accent } else { pal.border })
                         .cursor_pointer()
-                        .hover(move |s| s.border_color(pal.accent))
+                        .on_hover(cx.listener(move |this, hovering: &bool, _window, cx| {
+                            if *hovering {
+                                let gen = this
+                                    .hovered_gif
+                                    .as_ref()
+                                    .map(|(_, _, g)| g.wrapping_add(1))
+                                    .unwrap_or(1);
+                                this.hovered_gif = Some((hover_key.clone(), Instant::now(), gen));
+                                cx.notify();
+                                cx.spawn(async move |weak, cx| {
+                                    for _ in 0..80 {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(85))
+                                            .await;
+                                        let keep = weak
+                                            .update(cx, |v, cx| {
+                                                let active = v
+                                                    .hovered_gif
+                                                    .as_ref()
+                                                    .is_some_and(|(_, _, g)| *g == gen);
+                                                if active {
+                                                    cx.notify();
+                                                }
+                                                active
+                                            })
+                                            .unwrap_or(false);
+                                        if !keep {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .detach();
+                            } else if this
+                                .hovered_gif
+                                .as_ref()
+                                .is_some_and(|(k, _, _)| k == &hover_key)
+                            {
+                                this.hovered_gif = None;
+                                media_cache::clear_gif_hover_frames();
+                                cx.notify();
+                            }
+                        }))
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
+                            media_cache::clear_gif_hover_frames();
                             media_actions::send_gif_now(st_send.clone(), gif.clone(), cx);
                         })
-                        .child(render_async_img(
-                            &self.store,
-                            &src,
-                            240,
-                            0,
-                            tile_w,
-                            tile_h,
-                            8.0,
-                            pal,
-                            cx,
-                        )),
+                        .child(inner),
                 );
             }
-            for _ in chunk.len()..cols {
-                row = row.child(div().flex_1().h(px(tile_h)));
-            }
-            col = col.child(row);
+
+            masonry = masonry.child(col_div);
         }
 
-        col.into_any_element()
+        masonry.into_any_element()
     }
 
     fn stub_text(msg: impl Into<SharedString>, pal: Palette) -> AnyElement {
@@ -2031,6 +2268,9 @@ impl Render for PickerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.store.read(cx).sticker_open;
         if !open {
+            if self.hovered_gif.take().is_some() {
+                media_cache::clear_gif_hover_frames();
+            }
             return div().into_any_element();
         }
 
@@ -2096,7 +2336,7 @@ impl Render for PickerView {
         };
 
         let pal = palette(&theme_name);
-        let query = if tab == 2 {
+        let query = if tab == 0 || tab == 2 {
             kw.trim().to_string()
         } else {
             String::new()
@@ -2107,7 +2347,7 @@ impl Render for PickerView {
             .cloned()
             .collect();
         let show_bar = tab == 0 && (!store_view || store_tab == 1 || pack_view.is_some());
-        let search_active = false;
+        let search_active = tab == 0 && !store_view && pack_view.is_none() && !query.is_empty();
 
         // Tự động khoá/kẹp kích thước khung chọn Sticker/Emoji/GIF theo vùng khả dụng của khung chat
         // để khi cửa sổ hẹp (kiểu điện thoại / chia đôi màn hình) không bao giờ bị tràn ra ngoài.
@@ -2234,9 +2474,9 @@ impl Render for PickerView {
             }))
             .child(self.render_header(tab, effective_big, can_expand, lang, pal));
 
-        // Chỉ hiển thị thanh tìm kiếm ở màn GIF để tối đa diện tích cho lưới Sticker & Emoji.
-        if tab == 2 {
-            panel = panel.child(self.render_search_bar(pal));
+        // Hiển thị ô tìm kiếm gọn cho tab Sticker (khi không ở chi tiết bộ) và tab GIF; tab Emoji giữ sạch không có ô tìm kiếm.
+        if (tab == 0 && pack_view.is_none()) || tab == 2 {
+            panel = panel.child(self.render_search_bar(pal, cx));
         }
 
         if tab == 0 {

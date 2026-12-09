@@ -208,6 +208,8 @@ pub struct AppStore {
     pub notifications: Vec<api::NotificationItem>,
     pub notifs_loading: bool,
     pub notifs_seen_ts: i64,
+    pub notifs_read_ids: HashSet<String>,
+    pub notifs_state_loaded: bool,
     pub saved_files: HashMap<String, String>,
     pub downloading_files: HashSet<String>,
     pub select_mode: bool,
@@ -409,6 +411,8 @@ impl AppStore {
             notifications: Vec::new(),
             notifs_loading: false,
             notifs_seen_ts: 0,
+            notifs_read_ids: HashSet::new(),
+            notifs_state_loaded: false,
             saved_files: HashMap::new(),
             downloading_files: HashSet::new(),
             select_mode: false,
@@ -451,19 +455,83 @@ impl AppStore {
             .count()
     }
 
+    /// Nguồn chân lý duy nhất xác định 1 thông báo có đang ở trạng thái **chưa xem** hay không
+    /// (dùng chung cho cả số đếm badge chuông lẫn màu nền/chữ thẻ thông báo).
+    pub fn is_notif_unread(&self, n: &api::NotificationItem) -> bool {
+        if self.notifs_read_ids.contains(&n.id) {
+            return false;
+        }
+        if n.kind == "unread" {
+            let still_unread = self
+                .threads
+                .iter()
+                .find(|t| t.id == n.thread_id)
+                .is_some_and(|t| t.unread > 0);
+            if !still_unread {
+                return false;
+            }
+            return self.notifs_seen_ts == 0 || n.ts > self.notifs_seen_ts;
+        }
+        if self.notifs_seen_ts > 0 {
+            n.ts > self.notifs_seen_ts
+        } else {
+            n.kind == "friend_req" || n.missed || n.kind == "missed_call"
+        }
+    }
+
     pub fn unread_notifications_count(&self) -> usize {
-        let seen_ts = self.notifs_seen_ts;
-        let incoming_friend_cnt = self.incoming_reqs.iter().filter(|r| r.incoming).count();
         self.notifications
             .iter()
-            .filter(|n| {
-                n.kind == "friend_req"
-                    || (seen_ts > 0 && n.ts > seen_ts)
-                    || (seen_ts == 0
-                        && (n.missed || n.kind == "missed_call" || n.kind == "unread"))
-            })
+            .filter(|n| self.is_notif_unread(n))
             .count()
-            .max(incoming_friend_cnt)
+    }
+
+    /// Đánh dấu toàn bộ thông báo hiện tại đã xem và lưu bền vững xuống SQLite theo tài khoản.
+    pub fn mark_all_notifs_read(&mut self) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let max_ts = self.notifications.iter().map(|n| n.ts).max().unwrap_or(0);
+        self.notifs_seen_ts = now_ms.max(max_ts);
+        for n in &self.notifications {
+            if n.kind != "unread" {
+                self.notifs_read_ids.insert(n.id.clone());
+            }
+        }
+        self.notifs_state_loaded = true;
+        api::save_notif_read_state(self.notifs_seen_ts, &self.notifs_read_ids);
+    }
+
+    /// Đánh dấu 1 thông báo cụ thể đã xem (lưu bền vững xuống SQLite).
+    pub fn mark_notif_read(&mut self, notif_id: &str) {
+        if notif_id.is_empty() {
+            return;
+        }
+        if self.notifs_read_ids.insert(notif_id.to_string()) {
+            api::save_notif_read_state(self.notifs_seen_ts, &self.notifs_read_ids);
+        }
+    }
+
+    /// Đồng bộ trạng thái đã xem khi người dùng mở/đọc hội thoại `tid` ở tab Tin nhắn:
+    /// tự động đánh dấu đã xem mọi thông báo gắn với `tid` (tin chưa đọc, nhắc tên, cuộc gọi nhỡ…).
+    pub fn mark_thread_notifs_read(&mut self, tid: &str) -> bool {
+        if tid.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for n in &self.notifications {
+            if n.thread_id == tid
+                && n.kind != "unread"
+                && self.notifs_read_ids.insert(n.id.clone())
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            api::save_notif_read_state(self.notifs_seen_ts, &self.notifs_read_ids);
+        }
+        changed
     }
 
     pub fn sync_unread_badge(&self) {

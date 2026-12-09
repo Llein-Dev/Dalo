@@ -382,20 +382,36 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
             s.me.name.clone(),
             s.threads.clone(),
             s.incoming_reqs.clone(),
+            !s.notifs_state_loaded,
         ))
     });
-    let Some((my_name, threads, incoming_reqs)) = params else {
+    let Some((my_name, threads, incoming_reqs, need_state)) = params else {
         return;
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let items =
-            spawn_bg(
-                async move { api::load_notifications(&my_name, &threads, &incoming_reqs).await },
-            )
-            .await
-            .unwrap_or_default();
+        let res = spawn_bg(async move {
+            let persisted = if need_state {
+                Some(
+                    tokio::task::spawn_blocking(api::load_notif_read_state)
+                        .await
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            };
+            let items = api::load_notifications(&my_name, &threads, &incoming_reqs).await;
+            (items, persisted)
+        })
+        .await;
         store.update(cx, |s, cx| {
-            s.notifications = items;
+            if let Ok((items, persisted)) = res {
+                if let Some((seen_ts, read_ids)) = persisted {
+                    s.notifs_seen_ts = s.notifs_seen_ts.max(seen_ts);
+                    s.notifs_read_ids.extend(read_ids);
+                    s.notifs_state_loaded = true;
+                }
+                s.notifications = items;
+            }
             s.notifs_loading = false;
             cx.notify();
         });
@@ -1080,6 +1096,9 @@ pub(crate) fn clear_unread_in_store(store: &mut AppStore, tid: &str) -> bool {
                 changed = true;
             }
         }
+    }
+    if store.mark_thread_notifs_read(tid) {
+        changed = true;
     }
     if changed {
         store.sync_unread_badge();
