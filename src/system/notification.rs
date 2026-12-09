@@ -2,7 +2,7 @@
 //!
 //! notify-rust dùng zbus thuần Rust — **không cần libnotify/notify-send** lúc
 //! chạy; desktop không có notification server thì `show()` trả Err và bị
-//! swallow (graceful). Hành vi theo `maybeNotify()` (main.cjs:121-146):
+//! tự bỏ qua an toàn khi môi trường thiếu notification daemon. Quy tắc hiển thị:
 //!
 //! - chỉ bắn cho **tin nhắn đến** (`type == message`, không phải tin mình
 //!   gửi), khi **cửa sổ không focus**, honour setting `notifications`;
@@ -378,7 +378,7 @@ fn now_ms() -> i64 {
 /// chạy tại chỗ (mutex ngắn), DBus round-trip đẩy sang thread phụ để không
 /// nghẽn event pump.
 ///
-/// Âm báo tin nhắn đến tách khỏi trạng thái focus cửa sổ (giống Zalo PC/Web):
+/// Âm báo tin nhắn đến tách khỏi trạng thái focus cửa sổ:
 /// khi bật âm thanh và hội thoại không tắt thông báo, tin nhắn mới luôn phát tiếng
 /// (debounce 1.5s chống dội), còn popup desktop vẫn tuân thủ `notifications` &
 /// `notify_when_focused`.

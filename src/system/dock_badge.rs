@@ -1,17 +1,14 @@
-//! Badge unread trên **icon dock/taskbar/app** qua DBus
-//! `com.canonical.Unity.LauncherEntry` — đúng cơ chế `app.setBadgeCount` mà
-//! Zalo Linux dùng (port `applyUnreadBadge` → `app.setBadgeCount` trong
-//! plugins/zalux/main-enhancements.js:376-419, và Electron 44
-//! `shell/browser/linux/launcher_entry.cc`).
+//! Huy hiệu số tin chưa đọc trên **icon dock / taskbar** Linux thông qua giao thức DBus
+//! chuẩn `com.canonical.Unity.LauncherEntry`.
 //!
 //! Dù tên có "Unity", signal này là **de facto protocol** cho badge count /
 //! progress trên Linux: GNOME (Dash-to-Dock, Ubuntu Dock, Dash-to-Panel),
 //! KDE Plasma (libtaskmanager `SmartLauncherBackend`), Plank, Latte, COSMIC
-//! taskbar đều nghe — Telegram/KDE (SmartLauncherBackend) và Electron 44 dùng
+//! taskbar đều lắng nghe đặc tả D-Bus này trên Linux desktop.
 //! đúng payload này. Chạy được trên cả X11 lẫn **Wayland** (thuần DBus session,
 //! không đụng X properties).
 //!
-//! Wire format (khớp Electron/Telegram):
+//! Định dạng tín hiệu D-Bus:
 //!
 //! ```text
 //! signal com.canonical.Unity.LauncherEntry.Update(s app_uri, a{sv} props)
@@ -39,7 +36,7 @@
 //!   tray bake + icon cửa sổ + title vẫn chạy (xem tray.rs).
 //!
 //! Không cài method `Query` (protocol gốc khuyến nghị nhưng Dash-to-Dock lẫn
-//! Electron/Telegram đều không gọi; giữ parity với Electron).
+//! hầu hết trình quản lý dock hiện đại đều chỉ lắng nghe tín hiệu `Update`).
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -67,7 +64,7 @@ pub fn object_path() -> String {
 }
 
 /// State đếm cho properties: clamp ≥ 0, `count-visible` chỉ khi > 0
-/// (count 0 = ẩn badge — đúng `SetBadgeCount(0)` của Electron).
+/// (`count == 0` → `count-visible = false` để ẩn huy hiệu trên dock).
 pub fn badge_state(count: i64) -> (i64, bool) {
     let c = count.max(0);
     (c, c > 0)
@@ -195,7 +192,7 @@ fn spawn_resync_watcher() {
 fn spawn_resync_watcher() {}
 
 /// Phát `Update` với properties `{count, count-visible}` — payload giống hệt
-/// Telegram (KDE `SmartLauncherBackend`) và Electron 44 `launcher_entry.cc`.
+/// đặc tả `com.canonical.Unity.LauncherEntry` mà KDE Plasma và GNOME Dock hỗ trợ.
 #[cfg(target_os = "linux")]
 async fn emit_update(conn: &zbus::Connection, count: i64) -> zbus::Result<()> {
     use zbus::Variant;

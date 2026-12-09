@@ -4,7 +4,7 @@
 //! một lần ở `restore()`, mọi lệnh sau đó đều thấy nó. Sự kiện (`qr-*`,
 //! `chat-event`, `session-expired`) đi qua `take_events()` để UI cập nhật realtime.
 //!
-//! Lớp này cố tình giữ **shape phẳng, dễ render** cho Dioxus: thread/message
+//! Lớp này giữ **cấu trúc phẳng, dễ render** cho giao diện GPUI: thread/message
 //! đã tách sẵn ảnh, sticker, file, reaction... để component không phải parse
 //! JSON của Zalo.
 
@@ -59,7 +59,7 @@ pub fn events_tx() -> zalo_app::EventTx {
     shared().tx.clone()
 }
 
-/// Lấy chuỗi Cookie phiên đăng nhập Zalo hiện tại (chỉ dùng nội bộ để mở WebView popup
+/// Lấy chuỗi Cookie phiên đăng nhập hiện tại (chỉ dùng nội bộ khi cần xác thực
 /// xác thực sẵn cho các liên kết tin cậy của Zalo, tuyệt đối không log ra ngoài).
 pub fn session_cookie_header() -> String {
     core()
@@ -84,7 +84,7 @@ pub struct Thread {
     pub cloud: bool,
     /// `true` nếu thuộc danh bạ bạn bè (`getfriends`), dùng để phân biệt Tin nhắn từ người lạ.
     pub is_friend: bool,
-    /// Tối đa 4 URL ảnh đại diện thành viên nhóm (cho stack avatar kiểu Zalo Web khi nhóm chưa có avatar riêng).
+    /// Tối đa 4 URL ảnh đại diện thành viên nhóm (cho stack avatar khi nhóm chưa có avatar riêng).
     pub member_avatars: Vec<String>,
     pub derived: bool,
     pub unread: i64,
@@ -285,7 +285,7 @@ pub struct Reaction {
     pub count: usize,
     pub users: String,
     /// uid đã thả icon này (đã khử trùng). Realtime reducer cần mức uid để
-    /// thay thế/gỡ đúng một người (Zalo Linux giữ `Record<code, uid[]>`).
+    /// thay thế/gỡ đúng một người theo bảng ánh xạ `mã cảm xúc -> danh sách uid`.
     pub uids: Vec<String>,
 }
 
@@ -881,7 +881,7 @@ pub async fn threads_local_instant_async() -> Vec<Thread> {
 
 pub async fn threads() -> Result<Vec<Thread>, String> {
     // Đẩy toàn bộ nạp danh sách hội thoại + SQLite sang worker pool Tokio để KHÔNG BAO GIỜ
-    // chặn luồng GTK/WebKit UI chính của Dioxus (tránh treo cửa sổ / KWin SIGABRT).
+    // chặn luồng giao diện chính (tránh đơ khung hình khi nạp danh sách lớn).
     tokio::spawn(threads_inner())
         .await
         .map_err(|e| e.to_string())?
@@ -1118,7 +1118,7 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
     Ok(out)
 }
 
-/// Sắp xếp hội thoại chuẩn Zalo PC:
+/// Sắp xếp danh sách hội thoại:
 /// 1) Hội thoại ghim lên đầu (giữ đúng thứ tự ghim server `pin_order`).
 /// 2) Không ẩn trước ẩn.
 /// 3) Tin nhắn cuối mới nhất (`last_ts`) giảm dần.
@@ -1590,7 +1590,7 @@ pub fn message_from_row(v: &Value) -> Message {
             } else {
                 href.clone()
             };
-            // GIF: thumb của Zalo là file `.p` (WebKitGTK không giải mã được) →
+            // GIF: thumbnail `.p` trên CDN không phải ảnh động chuẩn →
             // preview dùng chính file .gif: `Img` render URL gốc giữ animation
             // (đường thumbnail gdk-pixbuf chỉ lấy khung đầu).
             let thumb = if is_gif && url.to_ascii_lowercase().ends_with(".gif") {
@@ -2993,7 +2993,7 @@ pub async fn pin(
         .map(|_| ())
 }
 
-/// Chuẩn hoá mốc `lastOnline` (ms hoặc s) sang chuỗi trạng thái hoạt động chuẩn Zalo PC.
+/// Chuẩn hoá mốc `lastOnline` (ms hoặc s) sang chuỗi trạng thái hoạt động.
 pub fn format_last_online(last_raw: i64) -> Option<String> {
     if last_raw <= 0 {
         return None;
@@ -3254,7 +3254,7 @@ pub async fn save_media_to_cloud(cloud_id: &str, url: &str, filename: &str) -> R
 }
 
 // ---------------------------------------------------------------------------
-// Bình chọn nhóm (Group Poll — Zalo PC `group_poll` 12080..12089)
+// Bình chọn nhóm (Group Poll — opcode 12080..12089)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -3296,7 +3296,7 @@ pub fn poll_apply_vote(poll: &mut PollInfo, ids: &[i64]) {
     poll.total_votes = poll.options.iter().map(|o| o.votes).sum();
 }
 
-/// State mở modal "Bình chọn" (đối chiếu Zalo Web): poll + tin nhắn gốc
+/// Trạng thái mở modal "Bình chọn": dữ liệu poll + tin nhắn gốc
 /// (để ghim/gửi vào nhóm) + tên người tạo.
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct PollModalState {
@@ -4087,7 +4087,7 @@ pub async fn toggle_thread_label(tid: &str, is_group: bool, label_id: i64) -> Re
     }
     let prefix = if is_group { "g" } else { "u" };
     let key = format!("{prefix}{tid}");
-    // Chuẩn Zalo Web (`zdb.label`): nhóm dùng tiền tố `"g{tid}"`, 1-1 dùng `"{tid}"`.
+    // Định dạng khoá nhãn phân loại: nhóm dùng tiền tố `"g{tid}"`, 1-1 dùng `"{tid}"`.
     let push_key = if is_group {
         format!("g{tid}")
     } else {
@@ -5648,7 +5648,7 @@ fn write_packs_file(f: &PacksFile) -> Result<(), String> {
     std::fs::write(path, txt).map_err(|e| e.to_string())
 }
 
-/// Các bộ sticker người dùng đã "lưu" (bookkeeping cục bộ, giống Zalo PC).
+/// Các bộ sticker người dùng đã lưu cục bộ trên thiết bị.
 pub fn saved_packs() -> Vec<StickerPack> {
     read_packs_file().packs
 }
@@ -6221,8 +6221,8 @@ fn write_ecell_atomic(path: &std::path::Path, bytes: &[u8]) {
     }
 }
 
-/// Kích hoạt giao thức asset nội bộ (`/zasset/...`) khi chạy trong Dioxus Desktop
-/// để tránh nhồi hàng chục MB chuỗi `data:image/png;base64,...` vào VirtualDom/CSS.
+/// Kích hoạt cơ chế phục vụ tài nguyên ảnh nội bộ (`/zasset/...`)
+/// để tránh tạo chuỗi `data:image/png;base64,...` cỡ lớn trong bộ nhớ.
 pub fn enable_zasset_protocol() {
     ZASSET_ENABLED.store(true, std::sync::atomic::Ordering::Release);
 }
@@ -6231,7 +6231,7 @@ pub fn zasset_enabled() -> bool {
     ZASSET_ENABLED.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Đọc trực tiếp sprite emoji từ đĩa khi WebView yêu cầu `/zasset/emoji` (không ghim 1.6 MB vĩnh viễn trong RAM).
+/// Đọc trực tiếp sprite emoji từ đĩa theo yêu cầu (không ghim 1.6 MB cố định trong RAM).
 pub fn emoji_sprite_bytes() -> Option<(&'static str, Vec<u8>)> {
     let meta = EMOJI_SPRITE_META.get()?;
     let bytes = std::fs::read(&meta.path).ok()?;
@@ -6256,7 +6256,7 @@ pub fn emoji_cell_png_for_pos(pos: &str) -> Option<Vec<u8>> {
 }
 
 /// URL ảnh PNG 64×64 của từng ô emoji đơn lẻ (`/zasset/ecell/<col>_<row>.png`),
-/// giúp tránh hoàn toàn lỗi WebKitGTK/Cairo thrash bộ nhớ đệm khi scale cả tấm
+/// giúp cắt sẵn ô ảnh nhỏ thay vì giải mã và co giãn lại toàn bộ tấm
 /// sprite 3264×2624 ở nhiều kích thước khác nhau (15px reaction vs 18-20px text).
 pub fn emoji_cell_url(pos: &str) -> Option<String> {
     if !zasset_enabled() {
@@ -6411,7 +6411,7 @@ fn data_uri(bytes: &[u8], mime: &str) -> String {
 }
 
 /// Kích thước ảnh đọc từ header (PNG IHDR / WebP VP8X-VP8-VP8L) — không cần
-/// decoder. Dùng để chọn sprite ĐÚNG bản gốc: repo có cả `emoji-sprite.png`
+/// decoder. Dùng để chọn sprite độ phân giải đầy đủ: kho tài nguyên có cả `emoji-sprite.png`
 /// (3264×2624, nét ở mọi density) và `emoji-sprite.webp` (683×549 — bản thu
 /// nhỏ; kéo lên 1428px CSS bị mờ). Trả `None` khi không đọc được header.
 pub fn image_dims(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -6523,7 +6523,7 @@ pub fn sprite_grid(entries: &[EmojiEntry]) -> (usize, usize) {
 
 /// `background-size` cho sprite theo số cột của map: với lưới `cols` cột,
 /// `100·cols%` (auto height) đặt đúng 1 ô emoji mỗi bước `%`
-/// (51 cột → "5100% auto" như bản Zalo PC/ZaloEmoji).
+/// (51 cột → `"5100% auto"`).
 pub fn sprite_bg_size(cols: usize) -> String {
     if cols <= 1 {
         return "5100% auto".to_string();
@@ -6660,7 +6660,7 @@ pub async fn emoji_pack() -> EmojiPack {
 }
 
 /// Ưu tiên bộ sprite emoticon bản địa của Zalo (hàng 82%–84%) cho các biểu cảm quen thuộc
-/// để hiển thị đồng nhất với Zalo PC/Mobile thay vì icon Unicode nhỏ lạc bộ.
+/// để hiển thị đồng nhất theo bộ biểu cảm Zalo thay vì ký tự Unicode hệ thống.
 const ZALO_NATIVE_SPRITES: &[(&str, &str)] = &[
     ("😂", ":))"),
     ("😄", ":D"),
@@ -6937,7 +6937,7 @@ pub fn emoji_lookup(map: &HashMap<String, String>, code: &str) -> Option<String>
 }
 
 /// Kiểm tra xem một tin nhắn có chỉ chứa 1..=3 emoji/emoticon (bỏ khoảng trắng) hay không
-/// để bong bóng chat tự phóng to sắc nét (38px) đúng chuẩn Zalo PC.
+/// để bong bóng chat tự phóng to sắc nét (38px).
 pub fn emoji_only_count(text: &str) -> Option<usize> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -6999,7 +6999,7 @@ fn is_emoji_sep_right(text: &str, end: usize, map: &HashMap<String, String>) -> 
             return true;
         }
     }
-    // Khớp liền kề 1 emoticon khác ngay phía sau (quy tắc `xp5P` của Zalo PC, vd `":):D"`).
+    // Khớp liền kề 1 emoticon khác ngay phía sau (vd `":):D"`).
     let max_len = 16.min(rest.len());
     for len in (1..=max_len).rev() {
         if rest.is_char_boundary(len) && map.contains_key(&rest[..len]) {
@@ -7010,7 +7010,7 @@ fn is_emoji_sep_right(text: &str, end: usize, map: &HashMap<String, String>) -> 
 }
 
 /// Tách text thành đoạn thường và emoji theo map Zalo (khớp dài nhất trước,
-/// có ranh giới `xp5P` cho mã ASCII để `"12:30"`, `"http://..."`, `"foo:bar"` không bị biến thành `:3`/`:b`).
+/// kiểm tra ranh giới từ cho mã ASCII để `"12:30"`, `"http://..."`, `"foo:bar"` không bị biến thành `:3`/`:b`).
 pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
     if EMOJI_PACK
         .get()
@@ -7135,7 +7135,7 @@ pub async fn upload_profile_avatar(
 }
 
 // ---------------------------------------------------------------------------
-// Ảnh: tải thumbnail về data URI để WebKit hiển thị trực tiếp
+// Ảnh: tải thumbnail về bộ nhớ đệm cục bộ để hiển thị trực tiếp
 // ---------------------------------------------------------------------------
 
 /// Thời sống negative-cache của ảnh tải lỗi: 10 phút, backoff nhân đôi mỗi
@@ -7339,7 +7339,7 @@ pub(crate) fn img_cache_key(url: &str, width: u32) -> String {
 }
 
 /// Tải URL ảnh Zalo (chỉ host CDN hợp lệ) → `/zasset/thumb/<file>` (trên Desktop)
-/// hoặc `data:image/png;base64,...` (khi chạy unit test ngoài webview).
+/// hoặc `data:image/png;base64,...` (khi chạy unit test độc lập).
 /// Kết quả được cache theo URL; LỖI cũng được ghi negative-cache với TTL
 /// backoff (10' → 60') để 404 không bị fetch lại mỗi lần re-render; request
 /// đồng thời cùng URL gộp lại qua lock per-URL.
@@ -7858,7 +7858,7 @@ mod tests {
 
     #[test]
     fn gif_preview_dung_file_gif_thay_thumb_p() {
-        // Zalo trả thumb `.p` (WebKitGTK không decode) + href `.gif`: bubble
+        // Server trả thumb `.p` + href `.gif`: bubble
         // phải render chính file .gif để giữ animation.
         let row = json!({
             "from": "them", "text": "[GIF]", "sender": "An", "ts": 1,
@@ -8350,7 +8350,7 @@ mod tests {
         assert_eq!(a.url, "https://z/g.jxl");
         assert_eq!(a.href, "https://z/g.mp4");
 
-        // GIF file .gif: url dùng chính file gif (thumb `.p` WebKit không đọc).
+        // GIF file .gif: url dùng chính file gif thay vì thumb `.p`.
         let m = message_from_row(&json!({
             "msg_type": "chat.gif",
             "content": r#"{"thumb":"https://z/g.p","href":"https://z/g.gif"}"#,

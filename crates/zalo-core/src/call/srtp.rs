@@ -1,4 +1,4 @@
-//! SRTP cho Zalo ZRTC — đã verify với capture thật (docs/zrtc-media.md).
+//! Mã hoá và xác thực gói thoại/video SRTP cho giao thức ZRTC.
 //!
 //! - Master key + salt: 30 byte ASCII (16 + 14), lấy từ 30 ký tự đầu `session`/`sessId`.
 //! - Cipher: AES-CM (AES-128-CTR).
@@ -274,7 +274,7 @@ impl SrtpKey {
 
     /// IV của Zavi nhóm khi `srtpNoSeq = 1`: **bỏ `seq`** trong index
     /// (index = roc << 16). Keystream cố định trên cả ROC window — đã xác
-    /// thực bằng capture thật: ciphertext đầu mỗi packet ổn định
+    /// nên khối mã hoá đầu mỗi gói giữ cố định theo cửa sổ ROC
     /// (`...`) và decrypt → Annex-B `00 00 00 01` khớp frame engine decode.
     fn packet_iv_noseq(&self, ssrc: u32, roc: u32) -> [u8; 16] {
         let mut salt16 = [0u8; 16];
@@ -329,7 +329,7 @@ impl SrtpKey {
 mod tests {
     use super::*;
 
-    // Vector sinh bằng implementation Python đã verify với capture thật.
+    // Vector kiểm thử đối chiếu chuẩn cho thuật toán dẫn xuất khoá & mã hoá SRTP.
     const KEY: &[u8] = b"0123456789abcdefghijklmnopqrst";
     const RTP_HEX: &str = "907000010000000011223344bede00015100010068656c6c6f2d6f7075732d7061796c6f6164";
     const PROTECTED_HEX: &str = "907000010000000011223344bede0001510001003ccabb7dfd448f10d504202fac33c6375092953ecefc13ccac39ec13";

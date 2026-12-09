@@ -1,5 +1,5 @@
 //! Cửa sổ nổi GPUI độc lập cho Cuộc gọi đến (1-1 & Nhóm) — 100% pure GPUI,
-//! KHÔNG dùng GTK3, KHÔNG dùng WebKitGTK, đồng bộ 1:1 bố cục & tương tác bản `main`:
+//! kết xuất trực tiếp bằng GPU với nền cửa sổ trong suốt:
 //! - Cửa sổ trong suốt (`WindowBackgroundAppearance::Transparent`, không bọc `Root` nền đục)
 //!   để 4 góc bo tròn `20px` hoàn toàn trong suốt, không còn nền vuông đen phía sau.
 //! - Thẻ đứng `328×312` (`328×460` khi mở trả lời nhanh):
@@ -363,7 +363,7 @@ impl Render for IncomingCallWindowView {
                     .child(t(lang, "Đang đổ chuông…", "Ringing…")),
             );
 
-        // Hàng nút điều khiển — chuẩn 1:1 `main:src/ui/call.rs`:
+        // Hàng nút điều khiển cuộc gọi đến:
         // - 1-1 Video: Không mở camera (50px soft) | Trả lời video (54px xanh lá) | Từ chối (54px đỏ, hover mở nhắn nhanh)
         // - 1-1 Thoại: Trả lời (54px xanh lá) | Từ chối (54px đỏ, hover mở nhắn nhanh)
         // - Nhóm: Tham gia (54px xanh lá) | Từ chối (54px đỏ)

@@ -1,4 +1,4 @@
-//! Threads / history / send text (port từ `src-tauri/src/commands.rs`).
+//! Quản lý danh sách hội thoại, lịch sử tin nhắn và gửi/nhận tin nhắn văn bản.
 //!
 //! Giữ nguyên shape JSON:
 //! - `threads()` → `[{id,name,last,avatar,group?,unread?,lastTs?,...}]`
@@ -38,7 +38,7 @@ impl AppCore {
             .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
 
         // Bạn bè & OA đã theo dõi (1-1): dùng cache singleflight dùng chung `fetch_friends_raw`
-        // (khớp chuẩn Zalo Web `count: 20000, incInvalid: 1, actiontime: 0`), chia sẻ với Danh bạ/Sync.
+        // (`count: 20000, incInvalid: 1, actiontime: 0`), dùng chung giữa Danh bạ và Đồng bộ.
         let raw_friends = self.fetch_friends_raw(false).await?;
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
@@ -162,7 +162,7 @@ impl AppCore {
             .await;
         }
 
-        // Nhóm: gọi `getlg/v4` dạng plain GET (chuẩn Zalo PC `getGroupListV4`) trước để lấy
+        // Nhóm: gọi `getlg/v4` dạng plain GET trước để lấy
         // TOÀN BỘ `gridVerMap` (đầy đủ hơn v3 vốn incremental), sau đó vẫn giữ `getlg/v3`.
         let mut seen_groups = std::collections::HashSet::<String>::new();
         if let Ok(g4) = zalo_core::api::pc_get_plain(
@@ -1122,7 +1122,7 @@ impl AppCore {
         self.send_text_with(thread_id, text, None, None).await
     }
 
-    /// Gửi text kèm quote/mention chuẩn Zalo PC (`compact-app-pc`):
+    /// Gửi tin nhắn văn bản kèm trích dẫn (quote) hoặc nhắc tên (mention):
     /// - 1-1 text: `POST {chat}/api/message/sms` (11151)
     /// - Nhóm text: `POST {group}/api/group/sendmsg` (11163)
     /// - 1-1 quote: `POST {chat}/api/message/quote` (11771)
@@ -1139,7 +1139,7 @@ impl AppCore {
             .await
     }
 
-    /// Gửi text kèm quote/mention và tùy chọn định dạng RTF (`textProperties.styles` chuẩn Zalo PC).
+    /// Gửi tin nhắn văn bản kèm quote/mention và tuỳ chọn định dạng Rich Text (`textProperties.styles`).
     pub async fn send_text_with_styles(
         &self,
         thread_id: &str,
@@ -1263,7 +1263,7 @@ impl AppCore {
         Ok(json!({"ok": true, "msg": inner, "clientId": client_id, "msgId": sent_msg_id}))
     }
 
-    /// Báo "đang nhập" chuẩn Zalo PC:
+    /// Gửi tín hiệu "đang soạn tin" (typing indicator):
     /// - Nhóm: `POST {group}/api/group/typing` (11196) `{grid, imei}`
     /// - 1-1:  `POST {chat}/api/message/typing` (11144) `{toid, destType: 3, imei}`
     pub async fn typing_start(&self, thread_id: &str) -> Result<Value, String> {
@@ -1299,9 +1299,9 @@ impl AppCore {
         Ok(json!({"ok": true}))
     }
 
-    /// Dừng "đang nhập" (A4). Chỉ xoá debounce local + trả ok: trong capture
-    /// không thấy endpoint stop riêng (server tự hết hạn sau vài giây).
-    /// TODO capture: nếu Zalo PC có API stop riêng thì nối thêm.
+    /// Dừng trạng thái "đang soạn tin": xoá bộ đếm debounce cục bộ (máy chủ tự hết hạn
+    /// trạng thái typing sau vài giây khi không nhận thêm tín hiệu mới).
+    /// Trả về `{ok: true}` ngay lập tức.
     pub async fn typing_stop(&self, thread_id: &str) -> Result<Value, String> {
         let _ = self.session_parts()?;
         self.clear_typing(thread_id);
@@ -1350,7 +1350,7 @@ impl AppCore {
             .map_err(|e| e.to_string())
     }
 
-    /// Báo đã xem (`seenv2` 1-1 + group) theo đúng payload `msgInfos` chuẩn Zalo PC (`zca-js`),
+    /// Báo đã xem (`seenv2` cho hội thoại 1-1 và nhóm) với cấu trúc `msgInfos`,
     /// đồng thời gỡ đánh dấu chưa đọc thủ công (`removeUnreadMark`) nếu có và cập nhật mốc đọc local.
     pub async fn mark_seen(&self, thread_id: &str, msg_ids: &[String]) -> Result<Value, String> {
         let parts = self.session_parts()?;
@@ -1394,10 +1394,10 @@ impl AppCore {
             )
             .await
             .map_err(|e| e.to_string())?;
-            // Chuẩn Zalo PC (`ack_seen.v1_retry`): nếu `seenv2` báo lỗi (error_code != 0)
+            // Cơ chế dự phòng xác nhận đã xem: nếu `seenv2` trả mã lỗi (`error_code != 0`)
             // hoặc nhóm thiếu `si` (uid người gửi số), gọi thêm endpoint v1 (`/api/group/seen`
             // hoặc `/api/message/seen`) chỉ cần `msg_ids` + `grid`/`senderId` để đồng bộ sang
-            // điện thoại và Zalo Web ngay lập tức.
+            // các thiết bị khác trong tài khoản ngay lập tức.
             let v2_ec = last_resp
                 .get("error_code")
                 .and_then(Value::as_i64)
@@ -1803,13 +1803,13 @@ impl AppCore {
         Ok(v.get("data").cloned().unwrap_or(v))
     }
 
-    // ── A5 thật (shape port từ zca-js 2.2.0, đã đối chiếu static) ─────────────
-    // Endpoint + payload lấy từ `zca-js/dist/apis/*.js` (public lib, không phải
+    // ── Nhóm thao tác tương tác trên tin nhắn & hội thoại ────────────────────
+    // Bao gồm: thả cảm xúc `/api/message|group/reaction`, thu hồi `/api/message/undo` +
     // đoán): reaction `/api/message|group/reaction`, undo `/api/message/undo` +
     // `/api/group/undomsg`, delete `/api/message/delete` + `/api/group/deletemsg`,
     // forward `/api/message|group/mforward`, reminder `board/oneone|topic/*`.
-    // Kết quả live ghi ở `docs/probe-results.md`. Còn UNKNOWN: ghim tin,
-    // đánh dấu tin, lưu My Documents, xem chi tiết (không có trong zca).
+    // Các thao tác ghim tin, đánh dấu sao cục bộ và lưu Cloud được cài đặt ở nhóm hàm bên dưới.
+    // Mọi phản hồi đều kiểm tra `error_code` chặt chẽ.
 
     /// Thả cảm xúc (A5 thật). `msg_id` = globalMsgId số, `cli_msg_id` = client id
     /// lúc gửi (tin mình vừa gửi: clientId đã dùng). `emoji` map sang
@@ -2005,7 +2005,7 @@ impl AppCore {
             .filter_messages_global(mode, own_uid, own_name, limit)
     }
 
-    /// Chuyển tiếp tin & Lưu vào My Documents chuẩn Zalo PC:
+    /// Chuyển tiếp tin nhắn & Lưu vào Cloud của tôi:
     /// - Text / Sticker / Link đa đích: `POST /api/message/mforward` (12440) / `/api/group/mforward` (12442)
     /// - Ảnh / Video / Tệp / GIF / Voice (hoặc chuyển tiếp đơn): `POST /api/message/forward` (11199) /
     ///   `/api/group/forward` (11818) với `MSGTYPE_FORWARD_*` đúng chuẩn (`1=FILE, 2=PHOTO, 3=VOICE, 4=GIF, 5=VIDEO, 8=TEXT, 9=STICKER, 10=LINK`).
@@ -2207,7 +2207,7 @@ impl AppCore {
     /// Ghim tin nhắn (A5 thật). Web/PC dùng họ board:
     /// - nhóm: `POST {groupboard}/api/board/topic/createv2`;
     /// - 1-1 (đã verify live trên web): `GET {friendboard}/api/friendboard/create`
-    ///   (unpin: `multi_unpin`) — shape port từ `getTopicDataFromMessage` của PC.
+    ///   (gỡ ghim: `multi_unpin`) với cấu trúc tham số bảng tin tương ứng.
     /// `topic_type`/`msg_type`/`src` truyền vào để probe không cần rebuild.
     #[allow(clippy::too_many_arguments)]
     pub async fn pin_message(
@@ -2529,7 +2529,7 @@ impl AppCore {
         Ok(resp)
     }
 
-    /// Xoá công việc (`GET /api/board/personal/delete`, `{id}` chuẩn Zalo PC — không gửi thừa `imei`).
+    /// Xoá công việc cá nhân (`GET /api/board/personal/delete` với `{id}`, không đính kèm `imei`).
     pub async fn todo_delete(&self, id: &str) -> Result<Value, String> {
         if id.starts_with("local-") {
             self.db.todo_delete_local(id)?;
@@ -2559,7 +2559,7 @@ impl AppCore {
     }
 
     // -----------------------------------------------------------------------
-    // Bình chọn nhóm (Group Poll — Zalo PC `group_poll` 12080..12089)
+    // Bình chọn nhóm (Group Poll — opcode 12080..12089)
     // -----------------------------------------------------------------------
 
     /// Tạo bình chọn mới trong nhóm (`POST {group_poll}/api/poll/create`, 12080).
@@ -2966,8 +2966,8 @@ impl AppCore {
 
     /// Đặt mã ẩn trò chuyện CẤP TÀI KHOẢN trên server
     /// (`GET {conversation}/api/hiddenconvers/update-pin`, opcode 10050,
-    /// chuẩn web `updatePINCodeHiddenChat`): `{new_pin: md5(pin), imei}` —
-    /// bundle web gọi `updatePINCodeHiddenChat(md5(e))`, KHÔNG gửi PIN thô.
+    /// mã hoá MD5): gửi `{new_pin: md5(pin), imei}` —
+    /// tuyệt đối KHÔNG gửi mã PIN dạng thô lên máy chủ.
     /// PIN này áp dụng cho hội thoại đã ẩn trên MỌI thiết bị.
     pub async fn set_hidden_chat_pin(&self, new_pin: &str) -> Result<Value, String> {
         let pin = new_pin.trim();
@@ -3321,7 +3321,7 @@ impl AppCore {
     }
 
     /// Đánh dấu chưa đọc / đã đọc hội thoại (`conv/addUnreadMark` | `conv/removeUnreadMark`)
-    /// đúng cấu trúc bọc `{"param": JSON.stringify(...)}` chuẩn Zalo (`zca-js`).
+    /// theo cấu trúc bọc `{"param": JSON.stringify(...)}`.
     pub async fn set_unread_mark(&self, thread_id: &str, unread: bool) -> Result<Value, String> {
         let parts = self.session_parts()?;
         let mut ctx: Context = parts.ctx;
@@ -3561,7 +3561,7 @@ impl AppCore {
     }
 
     /// Trạng thái hoạt động / lần truy cập cuối của 1 người (`GET {profile}/api/social/profile/lastOnline`, 12090).
-    /// Chuẩn Zalo PC: `conv_type = 1` cho 1-1 user (`0` = nhóm, `2` = OA).
+    /// Quy ước `conv_type`: `1` cho hội thoại 1-1 (`0` = nhóm, `2` = OA).
     pub async fn get_last_online(&self, uid: &str) -> Result<Value, String> {
         if uid.trim().is_empty() {
             return Err("thiếu uid".to_string());
@@ -4540,7 +4540,7 @@ impl AppCore {
         let mut all = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
         for page in 1..=5u32 {
-            // Khớp chính xác payload Zalo Web (`count: 20000, incInvalid: 1, actiontime: 0`):
+            // Tham số truy vấn danh bạ đầy đủ (`count: 20000, incInvalid: 1, actiontime: 0`):
             // lấy trọn danh bạ trong đúng 1 HTTP round-trip thay vì phân trang dày đặc.
             let payload = json!({
                 "incInvalid": 1,
@@ -4850,7 +4850,7 @@ impl AppCore {
         out
     }
 
-    /// Tải hồ sơ thành viên nhóm ngoài danh bạ theo đúng 2 endpoint chuẩn Zalo PC:
+    /// Tải hồ sơ thành viên nhóm ngoài danh bạ qua chuỗi 2 endpoint:
     /// 1) `POST {profile}/api/social/group/members` (cmd `12030`, `friend_pversion_map: ["<uid>_0"]`)
     /// 2) Fallback `POST {profile}/api/social/friend/getminiprofiles` (cmd `12134`, `friend_ids: [...]`).
     pub async fn group_member_profiles_bulk(
@@ -5510,7 +5510,7 @@ impl AppCore {
     }
 
     /// Lời mời kết bạn ĐÃ NHẬN (và gợi ý kết bạn) từ `GET /api/friend/recommendsv2/list`.
-    /// Zalo PC trả `data.recommItems[]` với `dataInfo.recommType == 2` là lời mời người khác gửi tới.
+    /// Máy chủ trả `data.recommItems[]`, trong đó `dataInfo.recommType == 2` là lời mời kết bạn nhận được.
     pub async fn friend_requests_incoming(&self) -> Result<Vec<Value>, String> {
         let parts = self.session_parts()?;
         let mut ctx: Context = parts.ctx;
@@ -5809,7 +5809,7 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["friend"])
             .unwrap_or_else(|| "https://tt-friend-wpa.chat.zalo.me".to_string());
-        // Chuẩn Zalo Web (`11439 getRelatedGroup`): `friend_ids` phải là chuỗi JSON mảng (`JSON.stringify([fid])`).
+        // Endpoint `11439 getRelatedGroup`: trường `friend_ids` là chuỗi JSON mảng (`JSON.stringify([fid])`).
         let friend_ids_str = serde_json::to_string(&[fid]).unwrap_or_else(|_| "[]".into());
         let resp = zalo_core::api::pc_post(
             &ctx,
@@ -6385,7 +6385,7 @@ fn clean_sdob(raw: &str, dob: Option<i64>) -> String {
     }
 }
 
-/// Nhận diện hội thoại Cloud / Truyền File hệ thống của Zalo PC (`send2me_id`,
+/// Nhận diện hội thoại Cloud của tôi / Truyền File hệ thống (`send2me_id`,
 /// `displayName == "My Documents"`, `zaloName == "Truyền File"`, `username == "t_m7e0gb8n8z"`).
 pub(crate) fn is_my_documents_profile(v: &Value, name: &str, avatar: &str) -> bool {
     let zname = v
@@ -6566,7 +6566,7 @@ fn setting_flag(obj: &Value, key: &str) -> bool {
     }
 }
 
-/// Dựng payload chuẩn Zalo PC / zca-js cho `GET /api/group/setting/update`:
+/// Dựng payload cập nhật cấu hình nhóm cho `GET /api/group/setting/update`:
 /// gộp `patch` đè lên `current`, quy đổi mọi cờ boolean/int về 0/1.
 fn build_group_setting_params(group_id: &str, current: &Value, patch: &Value) -> Value {
     let pick_flag = |key: &str, default_val: bool| -> i64 {
@@ -7314,7 +7314,7 @@ pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: 
     found.unwrap_or_else(|| media_label(msg_type).to_string())
 }
 
-/// Kiểm tra `error_code` của Zalo PC API (khác 0 → trả lỗi rõ ràng kèm message).
+/// Kiểm tra `error_code` từ phản hồi API (khác 0 → trả lỗi rõ ràng kèm thông điệp).
 fn check_zalo_ec(resp: &Value, op: &str) -> Result<(), String> {
     let ec = resp
         .get("error_code")
@@ -7335,7 +7335,7 @@ fn check_zalo_ec(resp: &Value, op: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Xây dựng `(mforward_type, single_forward_type, msgInfo)` chuẩn Zalo PC (`MSGTYPE_FORWARD_*`).
+/// Xây dựng bộ tham số `(mforward_type, single_forward_type, msgInfo)` theo loại nội dung chuyển tiếp.
 fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64, Value) {
     let kind = msg_type.trim().to_ascii_lowercase();
     let clean_url = |u: &str| -> String {
@@ -7472,7 +7472,7 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
     }
 }
 
-/// Bảng `CLI_MSG_TYPE_*` chuẩn Zalo PC (`compact-app-pc`) dùng cho `qmsgType` / `topic.params`.
+/// Bảng ánh xạ mã số `CLI_MSG_TYPE_*` dùng cho `qmsgType` và `topic.params`.
 fn msg_type_num(msg_type: &str) -> i64 {
     let t = msg_type.trim().to_ascii_lowercase();
     if let Ok(n) = t.parse::<i64>() {
@@ -7498,7 +7498,7 @@ fn msg_type_num(msg_type: &str) -> i64 {
 }
 
 /// Map emoji UI sang (rIcon, rType) kiểu Zalo (source luôn 6).
-/// Bảng đầy đủ khớp `zca-js/src/models/Reaction.ts` + `src/apis/addReaction.ts`.
+/// Bảng ánh xạ đầy đủ các biểu tượng cảm xúc hỗ trợ trên tin nhắn.
 fn reaction_code(emoji: &str) -> (&str, i64) {
     match emoji {
         // rỗng = gỡ tất cả cảm xúc của mình trên tin (web gửi rIcon ""); rType 0.
@@ -7613,7 +7613,7 @@ pub(crate) fn content_hints_oa(msg_type: &str, content: &str) -> bool {
         || content.contains("l.a.header.only")
 }
 
-/// Định dạng dòng tin cuối ở sidebar nhất quán với Zalo PC:
+/// Định dạng dòng xem trước tin nhắn cuối ở danh sách hội thoại:
 /// - Tin của chính mình → `Bạn: <nội dung>`
 /// - Tin nhóm của người khác (có tên thật, không phải globalId/uid thô) → `<Tên>: <nội dung>`
 pub(crate) fn format_sidebar_preview(
@@ -8947,7 +8947,7 @@ pub(crate) fn normalize_group_id(thread_id: &str) -> String {
         .to_string()
 }
 
-/// Định tuyến endpoint + dựng payload chuẩn Zalo PC cho `send_text_with`:
+/// Định tuyến endpoint và dựng payload gửi tin nhắn văn bản cho `send_text_with`:
 /// - 1-1 plain text → `/api/message/sms` (11151)
 /// - Nhóm plain text → `/api/group/sendmsg` (11163)
 /// - 1-1 quote → `/api/message/quote` (11771)
@@ -9474,7 +9474,7 @@ mod tests {
         assert_eq!(reaction_code(":-("), (":-(( ", 2));
         // Picker gửi mã không space cuối.
         assert_eq!(reaction_code(concat!(":-", "(", "(")), (":-(( ", 2));
-        // Server canonical (capture `rIcon`) có space cuối.
+        // Mã biểu tượng chuẩn từ máy chủ có khoảng trắng ở cuối.
         assert_eq!(reaction_code(":-(( "), (":-(( ", 2));
         assert_eq!(reaction_code(":-((("), (":-(( ", 2));
     }

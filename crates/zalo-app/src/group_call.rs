@@ -1,6 +1,6 @@
 //! Cuộc gọi nhóm **đến** (giai đoạn 1: chỉ đổ chuông / huỷ / bỏ lỡ, chưa join media).
 //!
-//! Schema `group_request` thu được từ capture thụ động (xem `docs/group-call-re.md` §7–8):
+//! Cấu trúc dữ liệu sự kiện `group_request` trên kênh VoIP:
 //! `{act_type:"voip", act:"group_request", data:{ id, groupId, groupName, groupAvatar, hostCall,
 //!   fromId, receiverId, callType, partnerInfo:[{userId,name,avatar,audioState,videoState,callState,
 //!   timeJoinCall,lastActivate}], callSetting:{servers:[{rtpaddr,rtcpaddr,…}], session, zrtcConfig},
@@ -381,7 +381,7 @@ impl GroupCall {
         changed
     }
 
-    /// Gộp toàn bộ roster từ `group_add_user` (schema thật đọc từ capture):
+    /// Gộp toàn bộ danh sách thành viên từ sự kiện `group_add_user`:
     /// `{id, fromId, hostCall, groupId, toId, addType, mapNoiseId, partnerInfo:[{userId,name,
     /// avatar,callState,audioState,videoState,timeJoinCall,lastActivate}]}`.
     ///
@@ -978,7 +978,7 @@ impl GroupRing {
 
     /// `sendSignal 12435` (`group/adduser`) — mời **thêm** người vào cuộc gọi nhóm đang diễn ra.
     ///
-    /// Payload thật (capture `dev-traffic` 2026-11-02):
+    /// Cấu trúc payload yêu cầu:
     /// `{calleeId:<uid dài 19 số dạng chuỗi>, callId, callType, hostCall:<uid ngắn chủ phòng>,
     ///   data:"", session, partners:[<uid dài của mọi người>]}`.
     /// Dùng `12434` cho bước này là sai opcode (đó là `group/request` lúc tạo cuộc gọi) và
@@ -1243,7 +1243,7 @@ pub(crate) fn json_cpp(v: &serde_json::Value) -> String {
     }
 
     /// `sendSignal 12044` (`group/sharescreen`) — báo bật/tắt chia sẻ màn hình trong phòng nhóm.
-    /// Shape từ bundle (`sendRequestShareScreen`): như join nhưng có `status` 1/0.
+    /// Cấu trúc tương tự bản tin tham gia phòng kèm cờ `status` (`1` = bật, `0` = tắt).
     pub fn sharescreen_payload(&self, sharing: bool) -> Value {
         json!({
             "userId": id_value(&self.receiver),

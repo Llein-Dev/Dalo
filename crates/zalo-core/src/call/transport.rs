@@ -601,7 +601,7 @@ impl MediaTransport {
             .unwrap_or(self.relay_addr)
     }
 
-    /// Gọi nhóm qua Zavi SFU: RTP đi/đến **không mã hoá** (capture thực tế cho thấy
+    /// Gọi nhóm qua Zavi SFU: nhánh RTP thoại mặc định chạy ở chế độ không mã hoá (`plain_media`:
     /// payload Opus/NAL đọc được nguyên bản).
     pub fn enable_plain_media(&self) {
         self.plain_media.store(true, Ordering::Relaxed);
@@ -863,7 +863,7 @@ impl MediaTransport {
         self.send_both(ty, rtp, roc, "video-stats", false)
     }
 
-    /// Giữ `send_video_frame` tương thích ngược với `src-tauri` / `zalo-media`.
+    /// Gửi khung hình video H.264 tương thích với bộ mã hoá `zalo-media`.
     pub fn send_video_frame(&self, nals: &[Vec<u8>]) -> Result<()> {
         let mut annexb = Vec::new();
         let mut key = false;
@@ -1148,7 +1148,7 @@ impl MediaTransport {
         // gửi audio plaintext, video là SRTP `srtpNoSeq`).
         let rtp = if video_noseq {
             // Zavi nhóm: video SRTP `srtpNoSeq` — IV bỏ `seq`, không tag HMAC
-            // (đã xác thực bằng capture thật: decrypt → Annex-B khớp engine).
+            // giải mã trực tiếp ra luồng NAL Annex-B cho bộ giải mã video.
             match key.unprotect_noseq(srtp, roc) {
                 Ok(r) => r,
                 Err(e) => {

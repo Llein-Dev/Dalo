@@ -1073,7 +1073,7 @@ impl ChatPaneView {
                     }),
             );
 
-        // Hàng nút thao tác bên phải header — đúng thứ tự & icon chuẩn 1:1 `main:src/ui/chat.rs`:
+        // Hàng nút thao tác bên phải thanh tiêu đề hội thoại:
         // Tìm kiếm -> Gọi thoại (1-1) -> Gọi video -> Menu (`•••`) -> Thông tin (`i`)
         let mut actions = div()
             .flex()
@@ -1214,7 +1214,7 @@ impl ChatPaneView {
             ));
         }
 
-        // 3. Menu hội thoại (`•••` ngang chuẩn `main:src/ui/chat.rs:297`)
+        // 3. Menu hội thoại (`•••` ngang)
         let st_menu = self.store.clone();
         actions = actions.child(header_action_btn(
             "chat-hdr-menu",
@@ -1771,7 +1771,7 @@ impl ChatPaneView {
             .child(right)
             .into_any_element();
 
-        // Dropdown nổi (`.pinned-drop` trong `main:assets/app.css:782`) đặt trên `stream_stage` để KHÔNG đẩy tin nhắn xuống.
+        // Danh sách tin ghim xổ nổi đặt đè trên `stream_stage` để KHÔNG đẩy luồng tin nhắn xuống.
         let dropdown = if self.pinned_expanded && count > 1 {
             let drop_bg = if pal.is_dark { hex(0x0d131f) } else { pal.surface };
             let drop_border = if pal.is_dark {

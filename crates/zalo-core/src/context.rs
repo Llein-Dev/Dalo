@@ -1,4 +1,4 @@
-//! Context defaults — port of `zca-js/src/context.ts:createContext(apiType=30, apiVersion=685)`.
+//! Cấu hình ngữ cảnh phiên kết nối (`apiType`, `apiVersion`, User-Agent và định danh thiết bị).
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -9,10 +9,10 @@ pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
 pub const DEFAULT_LANGUAGE: &str = "vi";
 pub const COMPUTER_NAME: &str = "Web";
-/// Zalo PC (verified live 2026-10-28 qua AppImage): ver 690, type 23.
+/// Phiên bản giao thức desktop (`ver = 690`, `type = 23`).
 pub const PC_API_TYPE: i32 = 23;
 pub const PC_API_VERSION: i32 = 690;
-/// UA thật của client PC (thấy trong capture): imei phải gen từ chính chuỗi này.
+/// Chuỗi User-Agent chuẩn cho phiên desktop (dùng đồng nhất khi sinh định danh `imei`).
 pub const PC_USER_AGENT: &str = "ZaloPC-linux-23v690";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,7 +58,7 @@ pub fn create_context(api_type: Option<i32>, api_version: Option<i32>) -> Contex
     }
 }
 
-/// Context cho Zalo PC (type 23 / ver 690). `computer_name` PC là hostname máy.
+/// Ngữ cảnh kết nối desktop (`type = 23`, `ver = 690`); `computer_name` lấy theo hostname máy.
 pub fn create_pc_context(computer_name: Option<&str>) -> Context {
     let _ = computer_name;
     Context {

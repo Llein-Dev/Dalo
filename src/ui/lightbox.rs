@@ -1,4 +1,4 @@
-//! Lightbox toàn màn hình thuần GPUI xem ảnh/video (100% feature parity với bản Dioxus).
+//! Lightbox toàn màn hình thuần GPUI để xem ảnh và phát video trực tiếp.
 //!
 //! Tính năng:
 //! - Thanh công cụ trên: bộ đếm `index+1 / total`, Thu nhỏ / Đặt lại 100% / Phóng to (`0.5x..3.0x`),

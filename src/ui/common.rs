@@ -921,7 +921,7 @@ pub fn render_avatar(
     wrap.into_any_element()
 }
 
-/// Avatar nhóm xếp chồng chuẩn 1:1 `main:src/ui/common.rs::GroupAvatar` & `.group-stack-av`
+/// Avatar nhóm xếp chồng tự động theo số thành viên
 /// (`stack-2` chéo 62%, `stack-3` tam giác 56%, `stack-4` 4 ô 55% có viền cắt & huy hiệu sĩ số).
 #[allow(clippy::too_many_arguments)]
 pub fn render_group_avatar(
@@ -1675,9 +1675,9 @@ pub fn pill_badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
         .child(label.into())
 }
 
-/// Huy hiệu đếm số tròn chuẩn 1:1 `main` (`17×17px` tròn đều cho 1 chữ số, chỉ mở rộng
+/// Huy hiệu đếm số tròn (`17×17px` tròn đều cho 1 chữ số, chỉ mở rộng
 /// ngang khi 2+ chữ số như `12`, `5+`, `99+`, không bao giờ kéo cao nút cha).
-/// Khi `glow = true`, thêm bóng phát sáng đỏ tinh tế chuẩn `.unread-badge` bản Dioxus.
+/// Khi `glow = true`, thêm bóng phát sáng đỏ tinh tế cho huy hiệu tin chưa đọc.
 pub fn count_badge(label: impl Into<SharedString>, bg: Hsla, fg: Hsla, glow: bool) -> Div {
     let text: SharedString = label.into();
     let is_single = text.chars().count() <= 1;
@@ -1866,7 +1866,7 @@ pub fn action_btn(
         .into_any_element()
 }
 
-/// Nút biểu tượng vuông bo tròn với trạng thái active & hover (khớp `.icon-btn` trong `main:assets/app.css`).
+/// Nút biểu tượng vuông bo tròn với trạng thái active & hover đồng nhất.
 pub fn icon_btn(
     id: impl Into<ElementId>,
     kind: IconKind,

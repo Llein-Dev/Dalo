@@ -1,8 +1,8 @@
-//! `AppCore` — state dùng chung cho sidecar Electron và vỏ Tauri.
+//! `AppCore` — trạng thái trung tâm của phiên làm việc Zalux.
 //!
-//! Layout dữ liệu:
-//! - `$XDG_DATA_HOME/me.zalo.lite.unofficial` (fallback `$HOME/.local/share/...`)
-//! - `zalo-lite.db` (schema như Tauri), `session.json` (uid/cookies/service map)
+//! Bố cục thư mục dữ liệu:
+//! - `$XDG_DATA_HOME/me.zalo.lite.unofficial` (hoặc thư mục dữ liệu ứng dụng theo hệ điều hành)
+//! - `zalo-lite.db` (SQLCipher cục bộ), `session.json` (siêu dữ liệu phiên đã mã hoá Envelope)
 //! - Secret Service: service `me.zalo.lite.unofficial`, user `session`
 
 use std::path::PathBuf;
@@ -44,7 +44,7 @@ struct LiveState {
 pub struct AppCore {
     pub data_dir: PathBuf,
     pub db: Db,
-    /// `Arc<Mutex<_>>` để poll loop QR và UI dùng chung mà không cần Tauri.
+    /// `Arc<Mutex<_>>` để vòng lặp kiểm tra QR và tầng giao diện dùng chung an toàn.
     pub ctx: Arc<Mutex<Context>>,
     pub cookies: Arc<Mutex<String>>,
     pub service_map: Arc<Mutex<Value>>,
@@ -102,7 +102,7 @@ impl AppCore {
         std::fs::create_dir_all(&data_dir).map_err(|e| {
             format!("tạo thư mục dữ liệu {}: {e}", data_dir.display())
         })?;
-        // Siết quyền 0700/0600 cho thư mục dữ liệu, tệp log & dọn tệp WebKit di sản cũ.
+        // Siết quyền 0700/0600 cho thư mục dữ liệu, tệp log & xoá tệp cookie dạng rõ tồn đọng từ bản cũ.
         crate::vault::harden_data_dir(&data_dir);
         // Nếu đã có `session.json` kèm `uid`, mở thẳng DB riêng `<data_dir>/accounts/<uid>/zalo-lite.db`
         // ngay khi khởi động để tuyệt đối không lẫn dữ liệu tài khoản cũ.
@@ -414,8 +414,8 @@ impl AppCore {
         }
     }
 
-    /// Yêu cầu server đẩy lại reaction cũ của hội thoại (zca-js
-    /// `requestOldReactions`): cmd 610 (1-1) / 611 (nhóm), subCmd 1.
+    /// Yêu cầu máy chủ đồng bộ lại lịch sử cảm xúc của hội thoại:
+    /// sử dụng `cmd 610` (1-1) hoặc `cmd 611` (nhóm), `subCmd 1`.
     /// Best-effort: chưa có WS/không gửi được thì trả `{sent:false}`. Có debounce 20s theo cmd.
     pub fn request_old_reactions(&self, thread_id: &str) -> Result<Value, String> {
         self.request_old_reactions_with_cooldown(
@@ -578,7 +578,7 @@ impl AppCore {
     }
 }
 
-/// `requestOldReactions` dùng 610 cho chat 1-1, 611 cho nhóm (zca-js listen.js).
+/// Truy vấn cảm xúc cũ dùng `cmd 610` cho hội thoại 1-1 và `cmd 611` cho nhóm.
 pub(crate) fn old_reaction_cmd(is_group: bool) -> u16 {
     if is_group { 611 } else { 610 }
 }

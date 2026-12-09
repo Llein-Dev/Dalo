@@ -1,7 +1,6 @@
 //! Thanh danh sách bên trái (Sidebar 320px, thu gọn 260px khi viewport < 760px) thuần GPUI 120Hz.
 //!
-//! Đối chiếu 1:1 với `main:src/ui/sidebar.rs` và `.sidebar`/`.side-head`/`.side-tabs`/`.thread`
-//! trong `main:assets/app.css`:
+//! Cấu trúc các phân vùng trên thanh danh sách:
 //! - Tab 0 (`Tin nhắn`): Ô tìm kiếm + biểu tượng kính lúp đổi màu hổ phách (`pal.amber`)
 //!   chỉ khi hội thoại ẩn có tin mới, chế độ Tìm kiếm (phạm vi Tất cả / Liên hệ / Nhóm / Tin nhắn,
 //!   lọc nhanh Nhắc bạn / Biểu cảm, Tìm gần đây, mở khoá PIN 4 số chuẩn riêng tư Zalo, tải thêm lô 20),
@@ -103,7 +102,7 @@ fn localize_preview(last: &str, lang: Lang) -> Option<&'static str> {
     }
 }
 
-/// Phân loại tab chuẩn Zalo PC: Khác = chỉ các hội thoại đã chuyển sang mục Khác (`archivedchat`).
+/// Phân loại tab danh sách hội thoại: Khác = chỉ các hội thoại đã chuyển sang mục Khác (`archivedchat`).
 /// Tắt thông báo (`muted`) vẫn nằm ở tab Ưu tiên (có icon chuông tắt), không bị đẩy sang Khác.
 pub fn is_other_thread(t: &api::Thread) -> bool {
     t.archived
@@ -4325,7 +4324,7 @@ impl Render for SidebarView {
             .overflow_hidden()
             .child(main_pane);
 
-        // Dải tiến trình đồng bộ lịch sử ở mép dưới sidebar (như bản Dioxus).
+        // Dải tiến trình đồng bộ lịch sử ở mép dưới cột danh sách hội thoại.
         if sync_prog.running {
             let strip_lbl = if sync_prog.messages > 0 {
                 if lang.is_en() {
@@ -5195,7 +5194,7 @@ fn render_icon_empty_state(
 }
 
 // ---------------------------------------------------------------------------
-// Unit tests (100% parity từ main:src/ui/sidebar.rs + PIN check)
+// Kiểm thử đơn vị bộ lọc hội thoại & mã PIN ẩn trò chuyện
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]

@@ -1,8 +1,8 @@
 //! Hạ tầng đa ngôn ngữ (i18n) cho Zalux-R: hỗ trợ Tiếng Việt (`vi`) và Tiếng Anh (`en`).
 //!
-//! - Trong Dioxus UI: đọc reactive qua `let lang = ui.lang();` rồi dùng `i18n::t(lang, "…", "…")`
+//! - Trong giao diện GPUI: đọc qua `store.read(cx).lang()` rồi dùng `i18n::t(lang, "…", "…")`
 //!   để toàn bộ giao diện cập nhật tức thì khi đổi ngôn ngữ trong Thiết lập (không cần restart).
-//! - Trong lớp native (GTK3 call window, Tray menu, Desktop Notification): dùng `i18n::current()`
+//! - Trong lớp tích hợp hệ thống (Tray menu, Desktop Notification): dùng `i18n::current()`
 //!   hoặc `i18n::tr("…", "…")` đọc từ `ShellSettings.lang`.
 
 /// Ngôn ngữ hiển thị của ứng dụng.
@@ -46,7 +46,7 @@ pub const fn t<'a>(lang: Lang, vi: &'a str, en: &'a str) -> &'a str {
     }
 }
 
-/// Chọn chuỗi theo ngôn ngữ hiện hành (`current()`) cho các module ngoài cây Dioxus.
+/// Chọn chuỗi theo ngôn ngữ hiện hành (`current()`) cho các module nền ngoài cây UI.
 #[inline]
 pub fn tr<'a>(vi: &'a str, en: &'a str) -> &'a str {
     t(current(), vi, en)

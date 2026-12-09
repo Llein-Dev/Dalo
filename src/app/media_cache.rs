@@ -1,5 +1,5 @@
 //! Bộ nhớ đệm ảnh GPU bất đồng bộ (`Arc<gpui::RenderImage>`) thay thế hoàn toàn
-//! giao thức `zasset://` của WebKitGTK.
+//! cơ chế nạp ảnh tuần tự, cấp phát trực tiếp texture lên GPU cho GPUI.
 //!
 //! Thiết kế tách biệt 3 kho LRU độc lập để không bao giờ đuổi lẫn nhau:
 //! - `AVATARS` (1024 mục): avatar hội thoại & thành viên
@@ -750,7 +750,7 @@ pub fn request_emoji_cell(
 }
 
 /// Lấy ảnh ô emoji Zalo theo chuỗi `pos` dạng CSS phần trăm (vd `"12.00% 45.00%"`),
-/// dùng đúng `api::emoji_cell_png_for_pos` (khớp 1:1 `EMOJI_SPRITE_META` của bản gốc).
+/// dùng `api::emoji_cell_png_for_pos` theo đúng bảng lưới `EMOJI_SPRITE_META`.
 pub fn emoji_cell_image(pos: &str) -> Option<Arc<RenderImage>> {
     if pos.trim().is_empty() {
         return None;

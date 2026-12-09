@@ -1747,7 +1747,7 @@ impl Render for InfoPanelView {
                 .into_any_element()
         };
 
-        // --- Thân cuộn thống nhất kiểu accordion 1:1 với `main:src/ui/info.rs` ---
+        // --- Thân cuộn thống nhất dạng các mục đóng/mở (accordion) ---
         let mut body = div()
             .id("info-body-scroll")
             .flex_1()
@@ -4279,7 +4279,7 @@ pub fn render_person_card(
         scroll = scroll.child(g_col);
     }
 
-    // Quản lý hội thoại — danh sách mục chuẩn Zalo PC gọn mắt, không dàn nhiều nút đóng khung nặng nề
+    // Quản lý hội thoại — danh sách mục thao tác gọn mắt, không dàn nhiều nút đóng khung nặng nề
     if !is_self && !person.uid.is_empty() {
         let menu_row = |id: &'static str,
                         kind: IconKind,
@@ -5407,7 +5407,7 @@ pub fn render_group_card(
             );
         }
 
-        // Nhóm thao tác nguy hiểm dạng list row chuẩn Zalo PC (không dàn nút đóng khung nặng)
+        // Nhóm thao tác nguy hiểm dạng dòng danh sách gọn gàng (không dàn nút đóng khung nặng)
         let danger_row = |id: &'static str,
                           kind: IconKind,
                           label: &'static str,

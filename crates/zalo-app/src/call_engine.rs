@@ -1,4 +1,4 @@
-//! Điều phối cuộc gọi (ZRTC + SRTP), không phụ thuộc Tauri.
+//! Bộ điều phối cuộc gọi 1-1 (ZRTC + SRTP).
 //!
 //! - Gọi đi: `requestcall` → relay handshake → offer → chờ answer → media.
 //! - Gọi đến: WS event `request` → dựng `IncomingCall` → nghe máy → answer → media.
@@ -404,7 +404,7 @@ fn save_short_uid(core: &AppCore, uid: u32) {
 }
 
 /// Tìm UID ngắn (32-bit VoIP SSRC) theo danh sách key ưu tiên (chấp nhận cả số nguyên lẫn chuỗi,
-/// tìm cả ở tầng gốc lẫn trong `params` JSON string giống `zcall-engine::apply_incoming_ids`).
+/// quét cả ở tầng gốc lẫn bên trong chuỗi JSON `params`).
 pub(crate) fn extract_short_uid_recursive(v: &Value, keys: &[&str]) -> u32 {
     fn parse_u32_val(x: &Value) -> Option<u32> {
         let n = x
@@ -567,7 +567,7 @@ pub(crate) fn parse_relay_str(s: &str) -> Option<std::net::SocketAddr> {
     None
 }
 
-/// Thu địa chỉ relay theo đúng thứ tự ưu tiên của `zcall-engine`:
+/// Thu thập danh sách địa chỉ máy chủ relay theo thứ tự ưu tiên:
 /// `serverAddr` → `serverResult` → `rtpSerIp` → `rtpIP` → `rtpAddress` → `rtcpAddress` → `rtp` → `rtcp`,
 /// tự động đệ quy gỡ bọc chuỗi JSON `extraData` / `extendData`.
 pub(crate) fn collect_relays(v: &Value) -> Vec<std::net::SocketAddr> {
@@ -707,7 +707,7 @@ fn find_str_rec(root: &Value, keys: &[&str]) -> String {
     walk(root, keys).unwrap_or_default()
 }
 
-/// Phát `12006 /api/voicecall/conf` đồng bộ trạng thái mic/camera đúng wire Zalo PC (`sendOnOffCamMic`).
+/// Phát lệnh `12006 /api/voicecall/conf` đồng bộ trạng thái bật/tắt micro và camera.
 async fn send_call_conf(
     sig: &Signalling,
     ctx: &zalo_core::context::Context,
@@ -1248,7 +1248,7 @@ pub fn accept_with_options(
     Ok(())
 }
 
-/// Từ chối cuộc gọi đến (`402 answer` với `status = 3` + `logendcall` `status = 160` chuẩn Zalo PC).
+/// Từ chối cuộc gọi đến (`402 answer` với `status = 3` kèm `logendcall` `status = 160`).
 pub fn decline(core: &Arc<AppCore>, call_id: u64) {
     let mgr = core.call.clone();
     let inc = mgr.incoming();
@@ -1797,8 +1797,8 @@ fn local_ip_for(addr: std::net::SocketAddr) -> String {
 }
 
 /// Sinh `srtpKey` 30 byte ASCII in được (16 master key + 14 salt theo wire
-/// Zalo) — GIỮ LẠI để tham khảo, hiện KHÔNG dùng: wire chuẩn Zalo PC
-/// (đối chiếu /opt/zalux renderer) không gửi `srtpKey` trong requestcall/request.
+/// giao thức SRTP) — giữ lại làm hàm tiện ích tham khảo: bản tin `requestcall`
+/// hiện nhận khoá phiên trực tiếp từ trường `session` do máy chủ cấp.
 #[allow(dead_code)]
 fn random_srtp_key() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1875,7 +1875,7 @@ async fn run(
     );
 
     let sig = Signalling::new(&snap.service_map)?;
-    // Wire chuẩn Zalo PC: requestcall không mang key — key media của caller
+    // Bản tin `requestcall` không tự đính kèm khoá — khoá media của bên gọi
     // chính là `session` server cấp trong response (dùng cho cả TX/RX).
     let resp = sig
         .request_call(
@@ -2234,7 +2234,7 @@ async fn run(
     )
     .await;
 
-    // Nếu đối phương chọn relay khác với `selected`, bắt tay đầy đủ chuẩn `zcall-engine::handshake_relay_with_fallback`.
+    // Nếu đối phương chọn máy chủ relay khác với `selected`, thực hiện bắt tay đầy đủ sang relay đó.
     if let Some(&target_relay) = ans_relays.first() {
         if relay.server() != Some(target_relay) {
             log(&core, format!("caller chuyển sang relay của callee: {target_relay} (pool={ans_relays:?})"));
@@ -2418,7 +2418,7 @@ async fn run_callee(
     );
     let sig = Signalling::new(&snap.service_map)?;
 
-    // Handshake chạy trên `spawn_blocking` theo chuẩn `zcall-engine::prepare_callee_relay`
+    // Bắt tay relay chạy trên `spawn_blocking` với các mốc thời gian chờ hợp lý
     // (2.5s / 1.8s / 2.5s), đồng thời lắng nghe `rx` (Hangup) & `ws_rx` (`cancel`) để huỷ ngay.
     let addrs_bg = addrs.clone();
     let p2p_bg = inc.p2p.clone();
@@ -2739,7 +2739,7 @@ async fn media_loop(
     let peer_video_expected = Arc::new(AtomicBool::new(video));
     let reset_video_asm = Arc::new(AtomicBool::new(false));
     let cam_on_flag = Arc::new(AtomicBool::new(video && !cam_start_off));
-    // Luồng bảo trì ZRTC + RTCP đúng chu kỳ `zcall-engine::MediaRunner::start`:
+    // Vòng lặp bảo trì kết nối ZRTC + báo cáo RTCP định kỳ (mỗi nhịp 100ms):
     // - ticks >= 2 (1 lần): `send_req_forward_camera(cam_on, 0)` (không tự tắt cam khi video call!)
     // - ticks % 2 == 0 (200ms): `send_twcc()` — phản hồi GCC dày và đều để đối phương không khoá video
     // - ticks % 2 == 0 (200ms, khi video đang bật hoặc vừa nâng cấp): `send_video_rtcp()`
@@ -2868,7 +2868,7 @@ async fn media_loop(
             );
             cam_stop = Some(cs);
             // Điện thoại chỉ mở ô video khi nhận 12006 conf `isOnCam=1` ngay khi
-            // vào call (reference zcall-engine: accept camStartOff=false PHẢI
+            // vào cuộc gọi (khi nhận cuộc gọi video với camera bật sẵn cần
             // phát conf isOnCam=1) — thiếu nó là chiều gọi đi không lên hình.
             send_call_conf(&sig, &ctx, &snap, &peer, call_id, false, true).await;
         }
@@ -3244,7 +3244,7 @@ async fn media_loop(
                         return Ok(());
                     }
                     if ev.act == "mute_audio" {
-                        // Theo `_parseActPartnerMicEvent` của Zalo PC: `type == 1` là đối phương tắt micro.
+                        // Sự kiện trạng thái micro đối phương: `type == 1` biểu thị đối phương tắt micro.
                         let peer_muted = find_u64_rec(&ev.params, &["type", "status", "isOnMic", "audioState"])
                             .or_else(|| find_u64_rec(&ev.data, &["type", "status", "isOnMic", "audioState"]))
                             .map(|t| t == 1);

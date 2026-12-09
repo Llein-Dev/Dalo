@@ -1,4 +1,4 @@
-//! Hệ thống giao diện & bảng màu GPUI cho Zalux (port 1:1 từ `assets/app.css`).
+//! Hệ thống giao diện và bảng màu chủ đề cho Zalux (GPUI).
 //!
 //! Hỗ trợ đầy đủ 2 bảng màu **Obsidian Dark** và **Light**, chuyển đổi tức thì
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
@@ -113,7 +113,7 @@ pub fn dark_palette() -> Palette {
     }
 }
 
-/// Bảng màu Light Theme (port 1:1 từ `.app-root[data-theme="light"]` trong `assets/app.css`).
+/// Bảng màu giao diện Sáng (Light Theme).
 pub fn light_palette() -> Palette {
     Palette {
         is_dark: false,

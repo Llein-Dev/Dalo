@@ -1,7 +1,7 @@
 //! Bộ chuyển đổi nhanh mã biểu cảm Zalo trong ô soạn tin (`:o`, `:D`, `:))`, `:)`, `:(`,
 //! `:-h`, `/-heart`, `<3`, `:grinning:`…) sang emoji Unicode mượt mà khi đang gõ.
 //!
-//! Tuân thủ đúng quy tắc ranh giới `xp5P` của Zalo PC:
+//! Quy tắc nhận diện ranh giới từ:
 //! - Chỉ đổi khi đứng đầu chuỗi, sau khoảng trắng (`' '`, `'\n'`, `'\t'`) hoặc ngay sau 1 emoji khác;
 //! - Chỉ đổi khi kết thúc bằng dấu cách/xuống dòng (lúc gõ) hoặc hết chuỗi (lúc gửi),
 //!   nhờ đó `"12:30"`, `"http://..."`, `"foo:bar"` KHÔNG BAO GIỜ bị đổi nhầm!
@@ -160,7 +160,7 @@ fn is_emoji_char(ch: char) -> bool {
         || cp == 0x200D
 }
 
-/// Ranh giới trái hợp lệ theo `xp5P`: đầu chuỗi, khoảng trắng, hoặc ký tự emoji đứng ngay trước.
+/// Ranh giới trái hợp lệ cho shortcode: đầu chuỗi, khoảng trắng, hoặc ký tự emoji đứng ngay trước.
 fn valid_left_boundary(prefix: &str) -> bool {
     match prefix.chars().next_back() {
         None => true,
@@ -169,7 +169,7 @@ fn valid_left_boundary(prefix: &str) -> bool {
 }
 
 /// Tự động đổi mã shortcode ngay lập tức khi vừa gõ xong ký tự cuối (KHÔNG cần bấm Space!),
-/// vẫn tuân thủ ranh giới `xp5P` để `"12:30"`, `"http://..."`, `"foo:bar"` không bị đổi nhầm,
+/// tuân thủ ranh giới từ để `"12:30"`, `"http://..."`, `"foo:bar"` không bị đổi nhầm,
 /// và hỗ trợ gõ nối chuỗi tiền tố `:)` → `🙂` rồi gõ tiếp `)` → `😂` (`:))`), `:(` → `🙁` + `(` → `😭` (`:((`).
 pub fn convert_instant_shortcode(draft: &str) -> Option<String> {
     if draft.is_empty() {
@@ -321,7 +321,7 @@ pub fn convert_trailing_shortcode(draft: &str) -> Option<String> {
     Some(out)
 }
 
-/// Đổi mọi shortcode hợp lệ (có ranh giới từ `xp5P`) trước khi gửi tin — xử lý trường hợp
+/// Đổi mọi shortcode hợp lệ (có ranh giới từ hợp lệ) trước khi gửi tin — xử lý trường hợp
 /// người dùng gõ `"ok :D"` rồi nhấn Enter ngay không gõ dấu cách cuối.
 pub fn convert_all_shortcodes(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -374,7 +374,7 @@ mod tests {
             convert_trailing_shortcode("Yêu /-heart "),
             Some("Yêu ❤️ ".to_string())
         );
-        // Ranh giới `xp5P`: KHÔNG đổi giờ giấc hay URL!
+        // Kiểm tra ranh giới từ: KHÔNG đổi giờ giấc hay URL!
         assert_eq!(convert_trailing_shortcode("Hẹn 12:30 "), None);
         assert_eq!(convert_trailing_shortcode("https://zalo.me/abc:d "), None);
         assert_eq!(convert_trailing_shortcode("foo:bar "), None);

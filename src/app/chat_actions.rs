@@ -297,7 +297,7 @@ fn media_rot_path() -> std::path::PathBuf {
     system::window_state::shell_data_dir().join("media-rot.json")
 }
 
-/// Đọc bản đồ góc xoay ảnh đã lưu trên đĩa (thay thế `localStorage` của WebKit).
+/// Đọc bản đồ góc xoay ảnh đã lưu bền vững trên đĩa.
 pub fn load_media_rot_from_disk() -> HashMap<String, u32> {
     std::fs::read_to_string(media_rot_path())
         .ok()
@@ -2345,7 +2345,7 @@ pub fn pick_image(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Gửi nhanh biểu tượng Like 👍 khi ô soạn tin trống (như Zalo PC).
+/// Gửi nhanh biểu tượng Like 👍 khi ô soạn tin trống.
 pub fn send_quick_like(store: Entity<AppStore>, cx: &mut App) {
     send_text_payload(store, "👍".to_string(), None, cx);
 }

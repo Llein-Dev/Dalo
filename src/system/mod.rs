@@ -56,7 +56,7 @@ pub fn startup_grace_active() -> bool {
     in_startup_grace(BOOT_MS.load(std::sync::atomic::Ordering::SeqCst), unix_ms())
 }
 
-/// Bộ quản lý desktop shell (pure DBus / Rust — không phụ thuộc GTK/WebView).
+/// Bộ quản lý tích hợp desktop shell thuần Rust.
 pub struct SystemManager;
 
 impl SystemManager {

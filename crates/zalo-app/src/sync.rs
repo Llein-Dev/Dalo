@@ -1,10 +1,9 @@
 //! Sync — đồng bộ lịch sử từ điện thoại (Zalo transfer sync).
 //!
-//! Cùng giao thức với Zalo PC: trạng thái nằm trong `SyncManager`, sự kiện đi
-//! qua `AppCore::emit("sync-progress", ..)`, lệnh WS đi qua kênh `ws_out` của
-//! listener realtime dùng chung.
+//! Trạng thái đồng bộ được quản lý bởi `SyncManager`, phát tiến trình qua
+//! `AppCore::emit("sync-progress", ..)` và gửi khung điều khiển trên kênh `ws_out`.
 //!
-//! Luồng chuẩn Zalo PC: xin danh sách hội thoại → chuẩn bị trước các gói tin
+//! Quy trình đồng bộ: lấy danh sách hội thoại → yêu cầu chuẩn bị song song các lô tin
 //! nhắn song song trong cửa sổ mở (`MAX_OPEN_MESSAGE_SIDS`) → giải mã theo từng
 //! `syncId` → giải phóng 1 lần duy nhất khi toàn bộ hoàn tất.
 
@@ -25,7 +24,7 @@ use crate::chat::media_label;
 use crate::core::AppCore;
 
 /// Số tin nhắn mỗi hội thoại trong 1 phiên đồng bộ — dùng `i32::MAX` (`2_147_483_647`)
-/// đúng chuẩn `const yo = 2147483647` của Zalo PC (`prepareSyncAllMessages`) để lấy sâu
+/// để yêu cầu máy chủ trả trọn vẹn chiều sâu lịch sử tin nhắn và tệp đính kèm (`share.file`)
 /// toàn bộ lịch sử & file (`share.file`) thay vì chỉ 100 tin gần nhất.
 const PAGE_LIMIT: i64 = i32::MAX as i64;
 /// Đồng bộ gần đây 1 lượt duy nhất mỗi hội thoại (`PAGE_LIMIT` = toàn bộ lịch sử).
@@ -33,9 +32,9 @@ const SINGLE_PASS_RECENT: bool = true;
 /// Chạy đa vòng liên tục (nhiều chunk nhỏ <= 3.6 KB, KHÔNG release giữa các chunk) để
 /// đồng bộ tới `MAX_SYNC_CONVS` hội thoại gần nhất mà không chạm giới hạn khung WS ~4 KB.
 const SINGLE_MESSAGE_ROUND: bool = false;
-/// Số hội thoại mỗi đợt (28 hội thoại < ngưỡng 30 query của Zalo PC, ~3.1 KB JSON < 4 KB WS).
+/// Số hội thoại mỗi đợt yêu cầu (28 hội thoại, dưới ngưỡng 30 query/frame và < 4 KB khung WS).
 const FIRST_CHUNK_CONVS: usize = 28;
-/// Trần tối đa số `syncId` mở song song trên máy chủ Zalo (Zalo PC giới hạn <= 5).
+/// Trần tối đa số phiên `syncId` mở song song trên máy chủ (`<= 5`).
 const MAX_OPEN_MESSAGE_SIDS: usize = 4;
 /// Giới hạn tổng số hội thoại gần nhất đồng bộ (10 đợt × 25 = 250 hội thoại gần nhất, tránh
 /// tốn nhiều phút kéo các hội thoại chết nhiều năm trước ở tài khoản 700+ hội thoại).
@@ -56,7 +55,7 @@ const IDLE_TIMEOUT_CONFIRM_SECS: u64 = 900;
 const WAKEUP_INTERVAL_SECS: u64 = 45;
 const MAX_WAKEUPS_PER_SYNC_ID: u32 = 4;
 
-/// Trạng thái riêng cho từng phiên `syncId` trong pha `"message"` (pipeline đa phiên chuẩn Zalo PC).
+/// Trạng thái riêng cho từng phiên `syncId` trong pha đồng bộ tin nhắn đa luồng.
 struct MsgSession {
     chunk_idx: u32,
     ek: Keypair,
@@ -106,7 +105,7 @@ struct Inner {
     round_last: Option<i64>,
     /// các idx đã xử lý xong của vòng hiện tại (pha conversation).
     round_seen: HashSet<i64>,
-    /// `syncType` gửi trong `cmd 0x024e` (`0` = SyncFull chuẩn Zalo PC).
+    /// Trường `syncType` gửi trong `cmd 0x024e` (`0` = đồng bộ đầy đủ).
     sync_type: i32,
     /// `tempKey` từ QR confirm (nếu có) cho phiên đồng bộ ban đầu.
     temp_key: String,
@@ -232,7 +231,7 @@ async fn ws_send_with_reconnect(
     }
 }
 
-/// Gửi `CMD_SYNC_REQUEST` và chờ RPC ACK (`req_sync_msg_*`) chuẩn `buildPrepareQuery` Zalo PC
+/// Gửi `CMD_SYNC_REQUEST` và chờ phản hồi RPC ACK (`req_sync_msg_*`) tuần tự
 /// để không dồn frame gây rớt socket; tự gửi lại 1 lần nếu WS rớt đúng lúc chờ ACK.
 async fn ws_send_sync_rpc(
     core: &AppCore,
@@ -2072,7 +2071,7 @@ fn build_queries(
 /// Bản hỗ trợ đồng bộ tăng dần (diff sync) dựa trên `sync_watermarks`:
 /// - Hội thoại đã `full_synced` và `last_ts <= synced_max_ts` → bỏ qua hoàn toàn (trả vào `skipped`).
 /// - Hội thoại đã `full_synced` và có tin mới hơn → chỉ yêu cầu khoảng `[synced_max_ts - 60s .. last_ts]`.
-/// - Hội thoại chưa `full_synced` → kéo đầy đủ `from = 0` như chuẩn Zalo PC.
+/// - Hội thoại chưa `full_synced` → kéo đầy đủ lịch sử từ mốc `from = 0`.
 fn build_queries_with_watermarks(
     convs: &[Conversation],
     oldest: &HashMap<String, i64>,
@@ -2212,7 +2211,7 @@ fn build_capped_message_request(
     }
 }
 
-/// Khởi động pha `"message"` theo mô hình Multi-Session Prepare Pipeline chuẩn Zalo PC:
+/// Khởi động pha `"message"` theo mô hình đường ống đa phiên (Multi-Session Prepare Pipeline):
 /// chia sẵn toàn bộ hội thoại thành các đợt `< 30` query và gửi ngay cửa sổ đầu tiên
 /// (`MAX_OPEN_MESSAGE_SIDS` = 4 phiên song song) để điện thoại chuẩn bị một lượt,
 /// không bị khoảng trống hàng đợi gây chớp tắt hay đứng giữa chừng.
@@ -3210,7 +3209,7 @@ fn extract_sync_mentions(
     Some(Value::Array(arr))
 }
 
-/// Bảng `msgType` số → chuỗi của Zalo PC & ZDB4 (`transfer-sync-v2`).
+/// Bảng ánh xạ mã `msgType` dạng số sang định danh chuỗi cho luồng đồng bộ `transfer-sync-v2`.
 fn msg_type_name(t: i32) -> String {
     match t {
         0 | 1 | 20 => "webchat",

@@ -1,11 +1,7 @@
-//! Âm thanh thông báo + ringtone, theo convention của bản Zalux gốc:
+//! Quản lý âm báo tin nhắn và nhạc chuông cuộc gọi cho Zalux:
 //!
-//! - sounds dir: `$XDG_DATA_HOME/zalux/sounds` (giống `ensureUserSoundsDir`,
-//!   và đúng chỗ `zcall-engine` resolve file — xem
-//!   `crates/zcall-engine/src/devices.rs::resolve_zalux_sound_file`);
-//! - `za-setup.json` trong config dir (giống cấu trúc main-enhancements:
-//!   `{ "ringtone": "…mp3", "noti": "…mp3", … }`) — ringtone ghi vào đây sẽ
-//!   được zcall-engine nạp cho cuộc gọi đến;
+//! - Thư mục âm thanh người dùng: `$XDG_DATA_HOME/zalux/sounds` (hoặc thư mục dữ liệu OS tương ứng);
+//! - Cấu hình lựa chọn chuông được lưu đồng bộ vào `shell-settings.json` và `za-setup.json`;
 //! - **Không nhúng asset độc quyền Zalo**: không có file nào trong repo,
 //!   function [`placeholder_wav`] sinh một tiếng "ding" tổng hợp (PCM sine)
 //!   ghi ra `noti-default.wav` để app vẫn có âm; user tự thả thêm
@@ -24,7 +20,7 @@ use super::window_state::{self, sanitize_file_name, ShellSettings};
 
 pub const PLACEHOLDER_FILE: &str = "noti-default.wav";
 
-/// Sounds dir theo chuẩn dữ liệu XFG của bản gốc (`zalux`, để engine dùng
+/// Thư mục âm thanh theo chuẩn dữ liệu XDG của ứng dụng (`zalux`, cho phép
 /// lại được; cho phép override bằng env cho test).
 pub fn sounds_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("ZALUX_SOUNDS_DIR") {
@@ -57,7 +53,7 @@ pub fn sounds_dir() -> PathBuf {
     base.join("zalux").join("sounds")
 }
 
-/// Config dir — **mirror** `zcall_engine::devices::user_config_dir` (crate đó
+/// Thư mục cấu hình người dùng của ứng dụng (hỗ trợ ghi đè qua biến môi trường khi test).
 /// không link vào binary UI; giữ nguyên thứ tự ưu tiên env).
 // API cho UI/settings ở slice sau — chưa có call-site trong binary.
 #[allow(dead_code)]
@@ -254,7 +250,7 @@ pub fn placeholder_wav() -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// za-setup.json (+ đồng bộ ringtone cho zcall-engine)
+// Đồng bộ cấu hình nhạc chuông trong `za-setup.json`
 // ---------------------------------------------------------------------------
 
 /// Đọc `za-setup.json` từ config dir; thiếu/hỏng → object rỗng.
@@ -290,7 +286,7 @@ pub fn update_setup_key(cfg_dir: &Path, key: &str, value: Option<&str>) -> Value
 }
 
 /// giống `updateAdvancedSettingsRingtone`: chọn ringtone → ghi cả `za-setup.json`
-/// (tên file, để zcall resolve sounds dir) lẫn `advanced-settings.json`
+/// (tên tệp để bộ phát âm thanh tra cứu trong thư mục sounds) lẫn `advanced-settings.json`
 /// (`sounds.ringtone` = đường dẫn tuyệt đối, cho consumer cũ).
 // API cho UI/settings ở slice sau — chưa có call-site trong binary.
 #[allow(dead_code)]
@@ -312,7 +308,7 @@ pub fn set_ringtone(file: &str) -> Result<(), String> {
 }
 
 /// Hook settings thay đổi: mirror ringtone hiện hành của ShellSettings sang
-/// za-setup.json (zcall-engine đọc). best-effort.
+/// `za-setup.json` ở chế độ best-effort.
 // API cho UI/settings ở slice sau — chưa có call-site trong binary.
 #[allow(dead_code)]
 pub(crate) fn sync_ringtone_setting(ringtone: &str) {
@@ -764,7 +760,7 @@ mod tests {
         update_setup_key(&dir, "ringtone", Some("new.mp3"));
         let cfg = load_setup(&dir);
         assert_eq!(cfg["ringtone"], "new.mp3");
-        // key khác giữ nguyên (contract với zcall-engine/settings UI)
+        // các khoá cấu hình khác giữ nguyên vẹn
         assert!(cfg["quickReply"].is_object());
         update_setup_key(&dir, "ringtone", None);
         assert!(load_setup(&dir).get("ringtone").is_none());

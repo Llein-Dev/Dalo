@@ -1,6 +1,6 @@
 //! Không gian Danh bạ / Bạn bè & các hộp thoại Tạo nhóm / Mời thành viên (100% GPUI).
 //!
-//! Đạt 100% feature parity với bản Dioxus v1.0.0:
+//! Cấu trúc thành phần giao diện:
 //! - [`ContactsPaneView`]: 4 tab (0 Danh sách bạn bè A-Z/Online + tìm kiếm + mở chat + gọi thoại/video +
 //!   thêm vào nhóm + hồ sơ + chặn + huỷ kết bạn; 1 Danh sách nhóm + sĩ số + mở chat + rời nhóm;
 //!   2 Lời mời kết bạn: Đã nhận [Đồng ý/Từ chối], Đã gửi [Thu hồi], Gợi ý [Kết bạn], kèm tìm theo SĐT;
@@ -1770,7 +1770,7 @@ impl ContactsPaneView {
                     )),
             );
 
-        // 1. Lời mời đã nhận (lưới thẻ nhiều cột chuẩn `main:assets/app.css:.req-cards`)
+        // 1. Lời mời đã nhận (lưới thẻ nhiều cột tự co giãn)
         let mut inc_sec = div()
             .flex()
             .flex_col()

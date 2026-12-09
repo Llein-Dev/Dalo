@@ -89,7 +89,7 @@ pub fn store_live_frame(slot: &str, width: u32, height: u32, jpeg: Vec<u8>) -> u
 }
 
 /// Lưu khung từ decoder RGBA: trên Linux lưu thẳng RGB 0ms (không nén JPEG);
-/// trên Windows/macOS nén JPEG nhị phân cho WebView `zasset://`.
+/// trên Windows/macOS nén JPEG nhị phân gọn nhẹ trong bộ nhớ đệm khung hình.
 fn store_decoded_rgba(slot: &str, rgba: &[u8], width: u32, height: u32, quality: &str) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {

@@ -1,4 +1,4 @@
-//! QR login for Zalo PC — reverse-engineered live 2026-10-28 (AppImage via mitmdump).
+//! Luồng đăng nhập mã QR cho phiên desktop (`reqqr` → `pc-status` → `getLoginInfo`).
 //!
 //! Flow:
 //! 1. `GET wpa.chat.zalo.me/api/login/reqqr?zcid&zcid_ext&enc_ver&params`
@@ -13,8 +13,7 @@
 //!    `GET .../api/login/getLoginInfo?...&params=` (per-request key again)
 //!    → `loginInfo {uid, zpw_enk, zpw_ws, zpw_service_map_v3, ...}`.
 //!
-//! The session message key is `zpw_enk` (`setDecryptKey(loginData.zpw_enk)` in
-//! pc-dist; AES-128-CBC, iv=0, for all `tt-*-wpa` API bodies).
+//! Khoá giải mã phiên là `zpw_enk` (AES-128-CBC, IV = 0 cho thân gói tin API).
 
 use crate::context::Context;
 use crate::crypto::aes_cbc_decrypt_request_key;
@@ -29,7 +28,7 @@ pub const QR_POLL_URL: &str = "https://qr.id.zalo.me/polling/qr/pc-status";
 pub const GET_SERVER_INFO_URL: &str = "https://wpa.chat.zalo.me/api/login/getServerInfo";
 pub const GET_LOGIN_INFO_URL: &str = "https://wpa.chat.zalo.me/api/login/getLoginInfo";
 
-/// Opaque HTTP client (reqwest) — constructed here so Tauri shell needs no reqwest dep.
+/// HTTP client dùng riêng cho phiên đăng nhập QR (giữ cookie xuyên suốt các bước xác thực).
 pub type HttpClient = reqwest::Client;
 
 fn millis() -> i64 {
@@ -47,7 +46,7 @@ fn hostname() -> String {
         .unwrap_or_else(|| "zalo-lite".to_string())
 }
 
-/// PC login payload — byte-exact shape reverse-engineered 2026-10-28:
+/// Cấu trúc tham số yêu cầu đăng nhập phiên desktop:
 /// `{"language","client_time"(sec),"imei","computer_name","logged_uids","self_g":0,"qr_form":0}`.
 fn pc_login_payload(ctx: &Context, ts_sec: i64) -> serde_json::Value {
     serde_json::json!({
@@ -62,7 +61,7 @@ fn pc_login_payload(ctx: &Context, ts_sec: i64) -> serde_json::Value {
 }
 
 /// Lab-only HTTP(S) proxy (e.g. `ZALO_LAB_PROXY=http://127.0.0.1:8080`).
-/// Our own app traffic then shows up in the mitmdump tap for verification.
+/// Cho phép định tuyến qua HTTPS proxy cục bộ khi biến môi trường proxy được cấu hình.
 pub fn lab_proxy() -> Option<String> {
     std::env::var("ZALO_LAB_PROXY").ok().filter(|s| !s.is_empty())
 }

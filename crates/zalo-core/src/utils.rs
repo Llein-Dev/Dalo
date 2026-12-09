@@ -1,4 +1,4 @@
-//! Small URL/sign helpers — port of `makeURL` + `generateZaloUUID`.
+//! Các hàm tiện ích dựng URL kèm tham số phiên và sinh định danh UUID thiết bị.
 
 use crate::context::Context;
 use crate::crypto::{generate_imei, get_sign_key};

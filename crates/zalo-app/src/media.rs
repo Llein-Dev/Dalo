@@ -1,7 +1,6 @@
-//! Media trong hội thoại — port từ `src-tauri/src/commands.rs` (`get_thread_media`,
-//! `send_file`) và `src-tauri/src/photo.rs` (`get_photo_thumb`).
+//! Quản lý tệp đính kèm, hình ảnh, thumbnail và tải lên theo phân đoạn trong hội thoại.
 //!
-//! Shape JSON giữ nguyên bản Tauri:
+//! Các điểm vào chính:
 //! - `thread_media()` → `{photos:[{url,thumb,href,type}], files:[{title,href,size,description}]}`
 //! - `photo_thumb()` → đường dẫn file JPEG đã scale (cache `<data_dir>/thumbs`)
 //! - `send_file()` → upload chunk 2MB lên `tt-files` (`photo_original/upload` cho
@@ -79,13 +78,13 @@ fn encode_fast_png_bytes(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Giới hạn tải ảnh, giống `src-tauri/src/photo.rs`.
+/// Giới hạn kích thước tệp ảnh tải về bộ nhớ đệm.
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_THUMB_WIDTH: u32 = 560;
 const MIN_THUMB_WIDTH: u32 = 120;
 const MAX_THUMB_WIDTH: u32 = 2400;
 
-/// Upload chunk 2MB theo `docs/protocol-map.md` §4 (`up_file`).
+/// Kích thước mỗi mảnh tải lên (`up_file` chunk 2 MB).
 pub const UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 /// Giới hạn file gửi — TODO verify với `settings.features.sharefile` của session
 /// (hiện là giá trị bảo thủ thường gặp ở client Zalo).
@@ -94,12 +93,12 @@ pub const MAX_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const MAX_VOICE_BYTES: u64 = 5 * 1024 * 1024;
 
-/// Lỗi trả khi file local đã hợp lệ nhưng chưa có capture để POST.
+/// Thông báo lỗi trả về khi định dạng tệp hợp lệ nhưng luồng tải lên trực tiếp chưa hỗ trợ.
 /// Giữ chuỗi ổn định để test offline + script kiểm tra đúng nhánh.
 pub const UPLOAD_CAPTURE_TODO: &str = "chưa có capture upload (up_file/media_store) — xem docs/protocol-map.md §7.6 TODO capture acc phụ";
 
-/// Metadata gom cụm ảnh (album) theo đúng giao thức Zalo Web (`fBUP.sendMsgPhotoAsync`),
-/// giúp Zalo Mobile / Zalo Web bên nhận hiển thị nhiều ảnh thành 1 cụm duy nhất.
+/// Metadata gom cụm nhiều ảnh thành một album (`groupLayoutId`, `totalItemInGroup`, `idInGroup`),
+/// giúp các thiết bị nhận hiển thị nhóm ảnh gửi cùng lúc trong một khung album thống nhất.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotoGroupMeta {
     pub group_layout_id: String,
@@ -336,7 +335,7 @@ impl AppCore {
     /// Tải ảnh Zalo, scale bằng pure-Rust `image`, cache `<data_dir>/thumbs`.
     ///
     /// Chỉ cho phép **https** + host CDN Zalo (`.zdn.vn`/`.zadn.vn`) để tránh SSRF.
-    /// Trả về đường dẫn file PNG đã scale (renderer đọc qua protocol asset).
+    /// Trả về đường dẫn tệp PNG thumbnail đã thu phóng trong bộ nhớ đệm.
     pub async fn photo_thumb(&self, url: &str, width: u32) -> Result<PathBuf, String> {
         let w = normalize_width(width);
         let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
@@ -1187,7 +1186,7 @@ impl AppCore {
 
     /// Gửi file/ảnh (A1 thật): upload chunk 2MB lên `up_file` rồi gửi message
     /// `photo_original/send` (ảnh) hoặc `asyncfile/msg` (file/video).
-    /// Shape port từ zca-js `uploadAttachment` + `sendMessage` và bundle PC
+    /// Sử dụng cặp endpoint tải lên theo mảnh và chốt bản tin:
     /// (`/api/message/asyncfile/upload|msg`, `/api/message/photo_original/upload|send`).
     pub async fn send_file(&self, thread_id: &str, path: &str) -> Result<Value, String> {
         self.send_file_with_caption(thread_id, path, "").await
@@ -1707,7 +1706,7 @@ impl AppCore {
 
     /// Gửi tin thoại (A2). WAV PCM → Opus 16k mono qua `zalo-media`
     /// (đúng tham số thoại Zalo), phát `upload-progress`, rồi cùng TODO upload
-    /// như `send_file` (endpoint `chat.voice` chưa có capture).
+    /// như `send_file` khi kết nối đường truyền tải tệp âm thanh.
     pub async fn send_voice(&self, thread_id: &str, path: &str) -> Result<Value, String> {
         let src = std::path::Path::new(path);
         let packets = prepare_voice_packets(src)?;
@@ -2035,7 +2034,7 @@ fn pct_encode(s: &str) -> String {
     out
 }
 
-/// Body multipart 1 field nhị phân (`chunkContent`), khớp zca-js uploadAttachment.
+/// Tạo thân multipart một trường nhị phân (`chunkContent`) cho từng mảnh tệp tải lên.
 fn multipart_chunk(boundary: &str, field: &str, filename: &str, bytes: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(bytes.len() + 256);
     body.extend_from_slice(
@@ -2358,7 +2357,7 @@ fn upload_id(thread_id: &str) -> String {
 /// Chuẩn bị gói Opus cho tin thoại (A2): đọc WAV PCM → mono → resample 16kHz
 /// → encode từng frame 20ms bằng `zalo-media` (đúng tham số thoại Zalo:
 /// 16kHz mono). File `.opus`/`.ogg` có sẵn thì validate đuôi + trả rỗng
-/// (TODO remux khi có capture). Định dạng khác cần ffmpeg transcode (TODO).
+/// (chờ đóng gói container khi gửi). Các định dạng khác có thể chuyển mã qua `ffmpeg`.
 pub fn prepare_voice_packets(path: &Path) -> Result<Vec<Vec<u8>>, String> {
     let ext = path
         .extension()

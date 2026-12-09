@@ -1,6 +1,6 @@
 //! Cửa sổ OS độc lập 120Hz cho Cuộc gọi 1-1 & Cuộc gọi nhóm (100% pure GPUI).
 //!
-//! KHÔNG dùng GTK3, KHÔNG dùng Cairo, KHÔNG dùng WebKitGTK:
+//! Kiến trúc hiển thị video thuần GPU:
 //! - Giải mã & đổ khung video live (`1v1-peer`, `1v1-local`, `grp-local`, `grp-{ssrc}`) trực tiếp
 //!   lên GPU thông qua `media_cache::render_image_from_rgb24` (hoặc JPEG fallback) + `img(ImageSource::Render(...))`
 //!   với `ObjectFit::Contain` và `fit_contain` chính xác tuyệt đối (video điện thoại 9:16 không bao giờ bị cắt hay kéo dãn),
@@ -36,7 +36,7 @@ use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette};
 
 // ---------------------------------------------------------------------------
-// Toán học bố cục & nhãn Dock (port 1:1 từ `main:src/ui/active_call_window.rs`)
+// Toán học bố cục & nhãn thanh điều khiển cuộc gọi
 // ---------------------------------------------------------------------------
 
 /// Nhãn 7 nút trên thanh điều khiển dock cuộc gọi, theo đúng thứ tự
@@ -117,7 +117,7 @@ pub fn window_size_for_count(n: usize, max_w: f64, max_h: f64) -> (f64, f64) {
     (w.min(max_w).max(640.0), h.min(max_h).max(480.0))
 }
 
-/// Thuật toán xếp lưới tối ưu diện tích kiểu `Zalo Linux/plugins/zcall/ui/group-layout.js::gallery`.
+/// Thuật toán xếp lưới tối ưu diện tích khung hình cho nhiều người tham gia.
 pub fn gallery_layout(n: usize, w: f64, h: f64, gap: f64, aspect: f64) -> Vec<TileRect> {
     if n == 0 || w <= 0.0 || h <= 0.0 {
         return Vec::new();

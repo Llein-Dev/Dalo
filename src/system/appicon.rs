@@ -6,9 +6,8 @@
 //! window-backed app với id `window:<n>` (shell-app.c:913) — không bao giờ
 //! khớp. Plasma `SmartLauncherBackend` cũng match theo desktop id từ URI.
 //!
-//! Module này đảm bảo identity tồn tại, idempotent, scope user (không cần
-//! quyền admin), đúng convention XDG — tương đương việc Zalo Linux đóng gói
-//! `zalux.desktop` + `app.setDesktopName('zalux.desktop')` lúc cài:
+//! Module này khởi tạo định danh ứng dụng ở phạm vi người dùng (idempotent,
+//! không cần quyền quản trị) theo chuẩn XDG Desktop Entry:
 //!
 //! - `$XDG_DATA_HOME/icons/hicolor/256x256/apps/zalux-r.png` — logo app
 //!   (resize từ `assets/zalux.png` nhúng trong binary);

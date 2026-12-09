@@ -1,6 +1,6 @@
 //! Trình phát video trực tiếp đa nền tảng (Linux / macOS / Windows) cho GPUI Lightbox.
 //!
-//! Kiến trúc 100% không phụ thuộc GTK / WebKitGTK / GStreamer:
+//! Kiến trúc giải mã & trình chiếu trực tiếp thuần Rust:
 //! - Giải mã khung hình BGRA trực tiếp qua `ffmpeg` (`-pix_fmt bgra -f rawvideo`) và đẩy thẳng
 //!   vào `gpui::RenderImage` (GPU texture upload 0 lần đảo kênh màu).
 //! - Giải mã & phát âm thanh đồng bộ đa nền tảng qua `cpal` (PipeWire/Pulse/ALSA trên Linux,

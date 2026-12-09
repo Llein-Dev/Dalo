@@ -290,7 +290,7 @@ fn main() {
         let _ = mallopt(-3, 131_072); // M_MMAP_THRESHOLD = 128 KiB
     }
 
-    // Khởi tạo logging (pure `tracing-subscriber`, không phụ thuộc Dioxus).
+    // Khởi tạo hệ thống ghi log (`tracing-subscriber`).
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zbus=warn,ksni=warn"));
     let _ = tracing_subscriber::fmt()

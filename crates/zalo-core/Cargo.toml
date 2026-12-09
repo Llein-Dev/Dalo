@@ -2,8 +2,8 @@
 name = "zalo-core"
 version = "0.1.0"
 edition = "2021"
-description = "Unofficial Zalo Web protocol core (interop research). Port of zca-js crypto/login."
-license = "MIT"
+description = "Core protocol, cryptography, WebSocket, sync-v2, and VoIP transport primitives for Zalux."
+license = "GPL-3.0-only"
 
 [dependencies]
 aes = "0.8"

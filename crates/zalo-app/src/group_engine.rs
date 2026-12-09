@@ -1,4 +1,4 @@
-//! Điều phối cuộc gọi nhóm (Zavi SFU) không phụ thuộc Tauri/IPC.
+//! Bộ điều phối cuộc gọi nhóm đa luồng (Zavi SFU).
 //!
 //! - Đổ chuông: WS `group_request` → `GroupRing`.
 //! - Nghe máy: gửi `12436 answer`, dựng `GroupCall`, mở media (GroupAudioEngine +
@@ -652,7 +652,7 @@ fn find_u64_nested(v: &Value, keys: &[&str]) -> Option<u64> {
 }
 
 /// Chuẩn hoá tên trường HTTP của các endpoint nhóm (`12097`/`12098`/`12043`/`12044`):
-/// Zalo PC bundle gửi `callstate`/`audiostate`/`videostate` **chữ thường** trên wire HTTP.
+/// Giao thức HTTP nhóm dùng khoá chữ thường `callstate`/`audiostate`/`videostate`.
 fn normalize_group_http_payload(op: u32, payload: &Value) -> Value {
     if !matches!(op, 12097 | 12098 | 12043 | 12044) {
         return payload.clone();
@@ -1644,7 +1644,7 @@ pub async fn hangup(core: &Arc<AppCore>) -> Result<Value, String> {
     }
 }
 
-/// Từ chối chuông nhóm (chỉ tắt chuông tại máy này theo `zcall-engine`, không gửi `12446 finish`
+/// Từ chối chuông gọi nhóm (chỉ dừng đổ chuông trên thiết bị hiện tại, không gửi `12446 finish`
 /// làm ảnh hưởng phòng của người khác).
 pub async fn decline(core: &Arc<AppCore>, call_id: &str) -> Result<Value, String> {
     let ring = {

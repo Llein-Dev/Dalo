@@ -1,4 +1,4 @@
-//! Session + QR login (port PC flow từ `src-tauri/src/commands.rs`).
+//! Quản lý phiên đăng nhập, xác thực mã QR và lưu trữ khoá phiên qua OS Keyring.
 //!
 //! - Secret Service: service `me.zalo.lite.unofficial`, user `session`.
 //! - Fallback plaintext `session.json` chỉ khi keyring không dùng được (có cảnh báo).
@@ -142,7 +142,7 @@ impl AppCore {
         Ok(())
     }
 
-    /// Tương thích command Tauri `login_qr` (UI mới dùng `qr_start`).
+    /// Bắt đầu quy trình đăng nhập bằng mã QR (tương thích ngược với luồng `qr_start`).
     pub async fn login_qr(&self) -> Result<Value, String> {
         Err("dùng qr_start (màn hình QR mới)".into())
     }
@@ -421,7 +421,7 @@ impl AppCore {
                 let core_arc = Arc::new(self.clone());
                 crate::live::start(core_arc.clone());
                 if auto_sync {
-                    // Zalo PC (`SCpg.d.SyncFull = 0`) luôn dùng `syncType = 0` kể cả khi
+                    // Luôn truyền `syncType = 0` trong yêu cầu khởi tạo phiên đồng bộ kể cả khi
                     // đồng bộ tự động sau QR với `tempKey = dkey` (`status = 5 BypassConfirmed`).
                     crate::sync::spawn_initial_sync(
                         core_arc,
@@ -439,7 +439,7 @@ impl AppCore {
     }
 
     /// Trạng thái phiên: RAM → `session.json` (keyring/migrate) → validate API nhẹ.
-    /// Shape giống command Tauri: `{logged_in, uid}` / `{logged_in:false}` /
+    /// Cấu trúc trả về: `{logged_in, uid}` / `{logged_in: false}` /
     /// `{logged_in:false, expired:true}`.
     pub async fn session_status(&self) -> Value {
         // 1) Fast path: RAM đã có phiên dùng được.
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(loaded.uid, "123");
         assert_eq!(loaded.cookies, "a=b");
         assert_eq!(loaded.zpw_ws, vec!["wss://ws".to_string()]);
-        // File phải là JSON object phẳng để Tauri store vẫn đọc được khi rollback.
+        // Tệp lưu ở dạng JSON object phẳng để đảm bảo tương thích định dạng lưu trữ giữa các phiên bản.
         let raw = std::fs::read_to_string(session_path(&dir)).unwrap();
         let v: Value = serde_json::from_str(&raw).unwrap();
         assert!(v.get("uid").is_some());

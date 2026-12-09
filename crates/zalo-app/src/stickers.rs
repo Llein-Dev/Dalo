@@ -1,17 +1,15 @@
-//! Sticker/emoji — port từ `src-tauri/src/commands.rs`.
+//! Quản lý kho sticker, tìm kiếm biểu cảm, GIF và bảng ánh xạ sprite emoji.
 //!
-//! Shape JSON giữ nguyên command Tauri:
+//! Định dạng dữ liệu trả về:
 //! - `search_stickers(keyword)` → `{stickers:[{id,catId,type}]}`
 //! - `list_sticker_packs()` → `{packs:[{catId,stickers:[i64]}]}`
 //! - `get_pack_stickers(cate_id)` → `{stickers:[{id,catId,type,frames,duration,url,sprite}]}`
 //! - `sticker_store()` → `{ts,packs:[{id,name,icon,cover,price,total,version}]}`
 //! - `my_sticker_packs()` → `{catIds:[i64]}`
 //! - `send_sticker()` → inner response của `/api/message/sticker` (hoặc `/api/group/sticker`)
-//! - `emoji_pack()` → `{sprite,map}` (`map` là **chuỗi JSON** như Tauri; `sprite` là đường dẫn)
+//! - `emoji_pack()` → `{sprite,map}` (`map` là chuỗi JSON ánh xạ toạ độ; `sprite` là đường dẫn tệp)
 //!
-//! Nguồn asset emoji: ưu tiên `<data_dir>/emoji-sprite.png` + `emoji-map.json`,
-//! sau đó `ui/assets` của repo, cuối cùng là bản Zalo PC giải nén trong
-//! `/tmp/appimage_extracted*/app/pc-dist` (hành vi cũ của Tauri).
+//! Nguồn dữ liệu sprite emoji: ưu tiên bộ đệm trong `<data_dir>/emoji-sprite.png` + `emoji-map.json`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,7 +42,7 @@ impl AppCore {
         Ok(json!({ "stickers": map_search_stickers(&v) }))
     }
 
-    /// Liệt kê bộ sticker có sẵn trong cache của Zalo PC
+    /// Liệt kê các bộ sticker đã có sẵn trong thư mục bộ nhớ đệm cục bộ
     /// (`~/.config/ZaloData/media/<uid>/sticker/<catId>/<stickerId>/`).
     pub async fn list_sticker_packs(&self) -> Result<Value, String> {
         let base = std::env::var("HOME")
@@ -53,7 +51,7 @@ impl AppCore {
         Ok(json!({ "packs": scan_local_packs(&base) }))
     }
 
-    /// Lấy toàn bộ sticker của một bộ (`11284 GET category/sticker_detail`, `cid` kiểu chuỗi chuẩn Zalo PC).
+    /// Lấy toàn bộ danh sách sticker của một bộ (`11284 GET category/sticker_detail`, `cid` dạng chuỗi).
     pub async fn get_pack_stickers(&self, cate_id: i64) -> Result<Value, String> {
         let (ctx, secret, cookies, _imei) = self.sticker_session()?;
         let v = zalo_core::api::pc_get_with_cookies(
@@ -142,8 +140,8 @@ impl AppCore {
     }
 
     /// Migrate 1 lần: đọc `zalo_my_packs` + `zalo_stickers` (recent) từ localstorage
-    /// của các WebView cũ (Tauri/dev origins) sang tiến trình hiện tại.
-    /// Electron/Tauri khác origin nên localStorage không dùng chung được.
+    /// từ thư mục dữ liệu phiên bản cũ sang tiến trình hiện tại.
+    /// Thực hiện an toàn một lần nếu phát hiện tệp `.localstorage` cũ.
     pub async fn import_local_packs(&self) -> Result<Value, String> {
         let dir = self.data_dir.join("localstorage");
         let mut packs = serde_json::Map::new();
@@ -207,7 +205,7 @@ impl AppCore {
             }
         }
 
-        // Fallback 2: Zalo PC AppImage đang chạy (giữ hành vi Tauri).
+        // Fallback 2: trích xuất từ thư mục tài nguyên cục bộ trên hệ thống nếu có.
         if let Some(pack) = extract_appimage_emoji(&self.data_dir) {
             return Ok(pack);
         }
@@ -220,7 +218,7 @@ impl AppCore {
     }
 
     /// Gửi sticker: 1-1 `POST /api/message/sticker` (cmd 11154), nhóm `POST /api/group/sticker` (cmd 11165).
-    /// Khớp Zalo Web (`fBUP.sendSticker`): HTTP API dùng `cateId` (không phải `catId`), `zsource: -1`.
+    /// Tham số HTTP API yêu cầu trường `cateId` (không phải `catId`) và `zsource: -1`.
     pub async fn send_sticker(
         &self,
         thread_id: &str,
@@ -483,7 +481,7 @@ impl AppCore {
         Ok(resp.get("data").cloned().unwrap_or(resp))
     }
 
-    /// Gửi GIF chuẩn Zalo PC (`compact-app-pc::sendGif`):
+    /// Gửi ảnh động GIF lên hội thoại:
     /// host `file` (`tt-files-wpa.chat.zalo.me`), `POST /api/message/gif` (11292) hoặc
     /// `POST /api/group/gif` (11194), `params` trên query string, `clientId` chuỗi, `type: 0`.
     pub async fn send_gif(
@@ -548,7 +546,7 @@ impl AppCore {
         Ok(resp)
     }
 
-    /// Chụp phiên + ép API type/version PC như bản Tauri.
+    /// Sao chụp thông tin phiên hiện tại với cấu hình phiên bản API desktop.
     fn sticker_session(&self) -> Result<(Context, String, String, String), String> {
         let parts = self.session_parts()?;
         let mut ctx = parts.ctx;
@@ -618,7 +616,7 @@ fn map_pack_stickers(v: &Value) -> Vec<Value> {
                         .or_else(|| m.get("cate_id")),
                 )
                 .unwrap_or(0);
-                // Ưu tiên `stickerWebpUrl` (nhẹ, sắc nét, chuẩn Zalo PC `_getStickerThumbUrl`) → `stickerUrl`.
+                // Ưu tiên `stickerWebpUrl` (nhẹ, sắc nét) trước khi fallback sang `stickerUrl`.
                 let url = m
                     .get("stickerWebpUrl")
                     .and_then(Value::as_str)
@@ -700,7 +698,7 @@ fn extract_cat_ids(pt: &Value) -> Vec<i64> {
     ids
 }
 
-/// Đọc 1 file localstorage WebKitGTK (SQLite, TEXT có thể là UTF-16).
+/// Đọc tệp cơ sở dữ liệu `.localstorage` cũ (định dạng SQLite, cột TEXT có thể mã hoá UTF-16).
 /// Trả về (packs: map id→meta, recent: mảng StickerRef).
 fn read_legacy_storage(path: &Path) -> (Vec<(String, Value)>, Vec<Value>) {
     let mut packs = Vec::new();
@@ -730,7 +728,7 @@ fn read_legacy_storage(path: &Path) -> (Vec<(String, Value)>, Vec<Value>) {
     (packs, recent)
 }
 
-/// Đọc TEXT từ bảng ItemTable, chịu được UTF-16 (WebKitGTK lưu TEXT UTF-16).
+/// Đọc giá trị TEXT từ bảng `ItemTable` (hỗ trợ giải mã cả chuỗi UTF-16LE).
 fn read_item_text(db_path: &Path, key: &str) -> Option<String> {
     let bytes = std::fs::read(db_path).ok()?;
     let key_b = key.as_bytes();
@@ -896,7 +894,7 @@ fn find_repo_ui_assets() -> Option<PathBuf> {
         .find(|dir| dir.join("emoji-sprite.png").is_file() && dir.join("emoji-map.json").is_file())
 }
 
-/// Fallback tương đương Tauri: đọc sprite + map từ Zalo PC AppImage đang giải nén.
+/// Fallback trích xuất bảng ánh xạ và ảnh sprite emoji từ thư mục giải nén tạm trên máy nếu có.
 fn extract_appimage_emoji(data_dir: &Path) -> Option<Value> {
     let base = find_appimage_pc_dist()?;
     let assets = base.join("assets");
@@ -955,7 +953,7 @@ fn find_appimage_pc_dist() -> Option<PathBuf> {
     None
 }
 
-/// Rút map emoji từ bundle `compact-app-pc*.js`, giữ nguyên thứ tự key.
+/// Trích xuất chuỗi JSON bảng ánh xạ emoji từ tệp tài nguyên JS, giữ nguyên thứ tự khoá.
 /// JS escape duy nhất trong map là `\'` (code `":'")`).
 fn emoji_map_from_js(txt: &str) -> Option<String> {
     let needle = "owK0:function(e){e.exports=JSON.parse('";
@@ -980,7 +978,7 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Dựng payload chuẩn Zalo Web (`fBUP.sendSticker`) cho `/api/group/sticker` và `/api/message/sticker`.
+/// Dựng payload gửi sticker cho `/api/group/sticker` và `/api/message/sticker`.
 fn send_sticker_payload(
     is_group: bool,
     thread_id: &str,

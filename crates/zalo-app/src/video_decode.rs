@@ -1,7 +1,6 @@
 //! Zero-buffering real-time H.264 / HEVC / VP8 / VP9 packet decoder (`libavcodec` FFI).
 //!
-//! Runs inside `zcall-engine`'s standalone Rust process (completely isolated from
-//! Electron's bundled `libffmpeg.so`), feeding Annex-B access units directly into
+//! Loads system `libavcodec` / `libswscale` dynamically at runtime, feeding Annex-B access units directly into
 //! `avcodec_send_packet` + `avcodec_receive_frame` with `flags=+low_delay` and
 //! `threads=1`. Every complete IDR / P-frame produces an RGBA buffer in ~0.3–1.5 ms
 //! with strictly zero `libavformat` demuxer / `probesize` buffering.
@@ -734,7 +733,7 @@ impl LiveVideoDecoder {
     }
 }
 
-/// Chế độ pipe nhị phân (`zcall-engine --decode-pipe [h264|hevc]`):
+/// Giao thức giải mã khung video qua đường ống nhị phân (`--decode-pipe [h264|hevc]`):
 /// - Stdin: lặp `[u32_le payload_len][payload_bytes]`
 /// - Stdout: mỗi frame giải mã xong xuất ngay `[u32_le width][u32_le height][rgba_bytes]`
 pub fn run_decode_pipe(codec_raw: &str) -> u8 {

@@ -1,6 +1,4 @@
-//! SQLite local: schema + truy vấn tin nhắn (port từ `src-tauri/src/commands.rs`).
-//!
-//! Schema giữ nguyên để sidecar Electron và Tauri dùng chung `zalo-lite.db`.
+//! Kho lưu trữ SQLCipher cục bộ: lược đồ bảng, chỉ mục FTS5 tiếng Việt và truy vấn tin nhắn.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -691,7 +689,7 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
                 updated_at INTEGER NOT NULL DEFAULT 0
             );
             -- Watermark trạng thái Đã nhận / Đã xem của từng người nhận theo hội thoại
-            -- (chuẩn MsgStatusManager Zalo PC: so sánh globalMsgId).
+            -- (đối chiếu theo mốc globalMsgId cao nhất của từng thành viên).
             CREATE TABLE IF NOT EXISTS conv_msg_status (
                 thread_id TEXT NOT NULL,
                 uid TEXT NOT NULL,
@@ -765,7 +763,7 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
             let _ = conn.execute("DELETE FROM settings WHERE key = 'deleted_msg_ids'", []);
         }
         // Nâng cấp tự động bảng `reaction_actions` cũ (chỉ có 1 cột `action_id`):
-        // tạo lại đủ 7 cột + làm sạch `messages.reactions` cũ bị đếm kép để rebuild chuẩn 1:1 từ 610/611.
+        // tạo lại đủ 7 cột + làm sạch `messages.reactions` cũ bị đếm kép để tổng hợp lại chính xác từ luồng sự kiện 610/611.
         let ra_has_msg_id: bool = conn
             .prepare("PRAGMA table_info(reaction_actions)")
             .and_then(|mut s| {
@@ -2591,7 +2589,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
 }
 
     /// Lưu một tin nhắn vào SQLite; trả `true` nếu thực sự chèn mới (hoặc nâng cấp sender từ rỗng/UID sang tên).
-    /// `cli_msg_id` là clientId lúc gửi (cần cho reaction/undo/delete — xem docs/probe-results.md).
+    /// `cli_msg_id` là `clientId` lúc gửi (dùng làm khoá tham chiếu cho thả cảm xúc, thu hồi và xoá tin).
     #[allow(clippy::too_many_arguments)]
     pub fn cache_message(
         &self,
@@ -3976,7 +3974,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         })?
     }
 
-    /// Lọc toàn bộ tin nhắn trên tất cả hội thoại theo bộ lọc nhanh kiểu Zalo PC:
+    /// Lọc nhanh tin nhắn trên toàn bộ hội thoại theo tiêu chí:
     /// - `"mentions"`: dùng partial index `idx_messages_at_mention_ts` (`instr(text, '@') > 0`).
     /// - `"reactions"`: dùng partial index `idx_messages_reactions_ts` (`reactions IS NOT NULL AND length(reactions) > 2`).
     pub fn filter_messages_global(
@@ -4377,7 +4375,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         update_message_reactions_by_ids(&conn, mid, cid, &json)
     }
 
-    /// Ghi tin vừa gửi (tối giản như command Tauri `send_text`).
+    /// Ghi nhanh bản ghi tin nhắn vừa gửi vào cơ sở dữ liệu cục bộ.
     pub fn insert_sent(&self, thread_id: &str, text: &str, ts: i64) -> bool {
         let Ok(conn) = self.lock() else {
             return false;
@@ -4413,9 +4411,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
     }
 
     /// Đánh dấu / bỏ đánh dấu tin (star) — LOCAL-ONLY, không chạm mạng.
-    /// Zalo PC cũng chỉ lưu IndexedDB (`StarMessage` + attr `staredDttm` trên
-    /// message cache), không có API server (phân tích `compact-app-pc.*.js`,
-    /// xem docs/protocol-map.md §7.8). Đồng bộ đa thiết bị: không (như PC).
+    /// Trạng thái đánh dấu sao được lưu thuần cục bộ trong SQLite (`starred = 1`),
+    /// không phát sinh truy vấn mạng và không đồng bộ sang thiết bị khác.
+    /// Hoạt động tức thì cả khi ngoại tuyến.
     /// Trả `Some(true/false)` = trạng thái mới, `None` = không tìm thấy tin.
     pub fn toggle_starred(&self, thread_id: &str, ts: i64, text: &str) -> Option<bool> {
         let Ok(conn) = self.lock() else {
@@ -6675,7 +6673,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         .unwrap_or_default()
     }
 
-    /// Phân trang lazy-load các tin nhắn thu hồi đã capture được nội dung trên toàn app
+    /// Phân trang lazy-load danh sách tin nhắn thu hồi đã lưu được nội dung trước khi bị gỡ
     /// (ẩn tuyệt đối các hội thoại đang khoá PIN `COALESCE(c.hidden, 0) = 0` `[CRIT-05]`).
     pub fn list_recalled_messages_page(
         &self,

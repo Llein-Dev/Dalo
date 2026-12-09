@@ -1,6 +1,6 @@
-//! WS realtime — port phần chat của `src-tauri/src/call.rs`.
+//! Bộ lắng nghe sự kiện WebSocket thời gian thực cho tin nhắn, biên nhận và trạng thái gõ.
 //!
-//! Không port call/sync. Event giữ nguyên shape Tauri:
+//! Các sự kiện phát lên tầng ứng dụng:
 //! - `chat-event` `{type:"message",thread_id,from,text,sender,ts,msg_type,content}`
 //!   chỉ phát cho tin **không phải của mình** (mine vẫn lưu DB nhưng không emit).
 //! - `chat-event` `{type:"delivered"|"seen",thread_id,ts}`
@@ -28,7 +28,7 @@ const MAX_BACKOFF_SECS: u64 = 30;
 /// Kiểm tra generation & watchdog liveness định kỳ để dừng/reconnect ngay kể cả khi WS im lặng.
 const GEN_POLL: Duration = Duration::from_millis(500);
 /// Chu kỳ gửi gói keepalive ứng dụng Zalo (`cmd=2, sub=1`, `{"eventId": ts_ms}`) để push router
-/// không đánh dấu phiên WS là stale và ngừng đẩy tin realtime (Zalo Web gửi mỗi ~2–3 phút).
+/// không đánh dấu phiên WebSocket là nhàn rỗi và ngừng đẩy tin realtime (chu kỳ ~2–3 phút).
 const ZALO_HEARTBEAT_SECS: u64 = 90;
 /// Nếu không nhận bất kỳ frame nào trong 30s, chủ động gửi WebSocket Ping kiểm chứng đường truyền.
 const WS_PING_IDLE_SECS: u64 = 30;
@@ -83,7 +83,7 @@ fn session_snapshot(core: &AppCore) -> Option<LiveSession> {
     })
 }
 
-/// URL WS kiểu Tauri: `<base>/?zpw_ver=&zpw_type=&t=`.
+/// Dựng URL kết nối WebSocket kèm tham số phiên: `<base>/?zpw_ver=&zpw_type=&t=`.
 fn build_urls(zpw_ws: &[String]) -> Vec<String> {
     let t = now_ms();
     zpw_ws
@@ -1161,7 +1161,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 }
             }
             if mine {
-                // Trả lời từ thiết bị khác (điện thoại / Zalo Web): TUYỆT ĐỐI không tăng unread
+                // Tin trả lời đồng bộ từ thiết bị khác của chính mình: TUYỆT ĐỐI không tăng unread
                 // và xoá luôn số chưa đọc cục bộ trên hội thoại đó.
                 core.db.mark_thread_read(&thread);
             }

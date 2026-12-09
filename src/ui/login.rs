@@ -1,6 +1,6 @@
 //! Màn hình đăng nhập QR thuần GPUI (400×640).
 //!
-//! Port 100% tính năng từ bản Dioxus `main:src/ui/login.rs`:
+//! Giao diện đăng nhập mã QR trên GPUI:
 //! - Thương hiệu Zalux (`media_cache::zalux_logo()`) + tiêu đề & mô tả song ngữ.
 //! - Hiển thị mã QR giải mã trực tiếp từ `data:image/png;base64,...` qua `media_cache::request_image`.
 //! - Khung xem trước tài khoản khi người dùng đã quét mã trên điện thoại (`qr_avatar` + `qr_name`).

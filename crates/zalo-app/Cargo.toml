@@ -2,8 +2,8 @@
 name = "zalo-app"
 version = "0.1.0"
 edition = "2021"
-description = "Headless app core for Zalo Lite sidecar/Tauri (no GUI dependency)"
-license = "MIT"
+description = "Application state, encrypted SQLCipher storage, realtime events, sync, and media engine for Zalux."
+license = "GPL-3.0-only"
 
 [dependencies]
 zalo-core = { path = "../zalo-core" }

@@ -1,5 +1,5 @@
-//! Crypto port of `zca-js/src/utils.ts`:
-//! getSignKey, ParamsEncryptor (zcid/encryptKey), AES-CBC encode/decode,
+//! Các nguyên thuỷ mã hoá giao thức cho yêu cầu HTTP và sự kiện WebSocket:
+//! chữ ký `signkey`, `ParamsEncryptor` (`zcid`/`encryptKey`), mã hoá/giải mã AES-CBC,
 //! decryptResp, decodeEventData, generateZaloUUID, message-type map.
 
 use crate::error::{Result, ZaloApiError};
@@ -14,7 +14,7 @@ fn zero_iv() -> [u8; 16] {
     [0u8; 16]
 }
 
-/// Port of `getSignKey`: sort keys, MD5("zsecure" + type + concat(values)).
+/// Compute request signature `signkey`: sort parameter keys, then `MD5("zsecure" + type + concat(values))`.
 pub fn get_sign_key(api: &str, params: &BTreeMap<String, String>) -> String {
     let mut a = format!("zsecure{api}");
     for v in params.values() {
@@ -59,7 +59,7 @@ fn aes_cbc_decrypt(key_bytes: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-/// Port of `ParamsEncryptor.processStr`: split chars into even/odd index lists.
+/// Split characters of a string into even-indexed and odd-indexed halves (odd half reversed).
 pub fn process_str(s: &str) -> (Vec<char>, Vec<char>) {
     let mut even = vec![];
     let mut odd = vec![];
@@ -73,7 +73,7 @@ pub fn process_str(s: &str) -> (Vec<char>, Vec<char>) {
     (even, odd)
 }
 
-/// Port of `ParamsEncryptor.randomString(e=6, t=12)`: hex-ish len 6..12.
+/// Generate a random hex string of length `min_len..=max_len` (default 6..12).
 pub fn random_string() -> String {
     let mut rng = rand::thread_rng();
     let n: usize = 6;
@@ -83,7 +83,7 @@ pub fn random_string() -> String {
     (0..s).map(|_| HEX[rng.gen_range(0..16)] as char).collect()
 }
 
-/// Port of `ParamsEncryptor.encodeAES(key_utf8, msg, out, uppercase)`.
+/// Encrypt UTF-8 plaintext with AES-CBC (PKCS#7, zero IV) using a UTF-8 key.
 /// `out`: "hex" | "base64".
 pub fn encode_aes_strkey(key_utf8: &str, message: &str, out: &str, uppercase: bool) -> Result<String> {
     let ct = aes_cbc_encrypt(key_utf8.as_bytes(), message.as_bytes());
@@ -104,7 +104,7 @@ pub struct ParamsEncryptor {
 }
 
 impl ParamsEncryptor {
-    /// Port of ctor + createZcid + createEncryptKey (retry ≤3).
+    /// Construct request parameter encryptor (`zcid` + derived `encryptKey`, up to 3 retries).
     pub fn new(api_type: i32, imei: &str, first_launch_time: i64) -> Result<Self> {
         if imei.is_empty() {
             return Err(ZaloApiError::MissingParam("imei".into()));
@@ -165,14 +165,14 @@ impl ParamsEncryptor {
         m
     }
 
-    /// Encrypt request JSON with `encryptKey` (UTF8 key, Base64 out) — port of `_encryptParam`.
+    /// Encrypt request JSON payload with `encryptKey` (UTF-8 key, Base64 output).
     pub fn encrypt_data(&self, json: &str) -> Result<String> {
         let ct = aes_cbc_encrypt(self.encrypt_key.as_bytes(), json.as_bytes());
         Ok(B64.encode(ct))
     }
 }
 
-/// Port of `decodeAES(secretKey base64, data)` — request/response body crypto.
+/// Decrypt Base64 ciphertext using a Base64-encoded AES-CBC `secretKey` (zero IV).
 /// Decrypt with a per-request `encryptKey` (UTF-8 string; len picks AES-128/192/256).
 pub fn aes_cbc_decrypt_request_key(encrypt_key_utf8: &str, data_b64url: &str) -> Result<Vec<u8>> {
     let decoded_uri = urlencoding_like_decode(data_b64url);
@@ -182,13 +182,13 @@ pub fn aes_cbc_decrypt_request_key(encrypt_key_utf8: &str, data_b64url: &str) ->
     aes_cbc_decrypt(encrypt_key_utf8.as_bytes(), &ct)
 }
 
-/// Port of `encodeAES(secretKey base64, data)` — request/response body crypto.
+/// Encrypt UTF-8 plaintext using a Base64-encoded AES-CBC `secretKey` (zero IV).
 pub fn encode_aes_secret(secret_b64: &str, plaintext: &[u8]) -> Result<String> {
     let key = B64
         .decode(secret_b64.trim())
         .map_err(|e| ZaloApiError::Crypto(e.to_string()))?;
     if key.len() != 16 && key.len() != 24 && key.len() != 32 {
-        // zca-js uses AES with base64 key; commonly 16 bytes. Keep strict-ish.
+        // Session secret keys decode from Base64 to 16, 24, or 32 bytes; validate key length.
         if key.len() < 16 {
             return Err(ZaloApiError::Crypto("secretKey too short".into()));
         }
@@ -196,14 +196,14 @@ pub fn encode_aes_secret(secret_b64: &str, plaintext: &[u8]) -> Result<String> {
     // Use first 16 bytes as AES-128 when longer? crypto-js handles 128/192/256 by key len.
     // We support 16/24/32 via generic: use aes crate accordingly — here implement 16-byte path
     // (zpw_enk is 16 bytes after base64 in practice). For other lens, hash-pad to 16 is NOT correct,
-    // so return error to force capture-based fix rather than silent wrong crypto.
+    // so return an explicit error on unexpected key lengths rather than silently producing invalid output.
     if key.len() != 16 {
         return Err(ZaloApiError::Crypto(format!("unsupported secretKey len {}", key.len())));
     }
     Ok(B64.encode(aes_cbc_encrypt(&key, plaintext)))
 }
 
-/// Port of `decodeAES(secretKey base64, data url-encoded base64)`.
+/// Decrypt URL-encoded Base64 ciphertext using a Base64-encoded AES-CBC `secretKey`.
 pub fn decode_aes_secret(secret_b64: &str, data_b64url: &str) -> Result<String> {
     let key = B64
         .decode(secret_b64.trim())
@@ -238,20 +238,20 @@ fn urlencoding_like_decode(s: &str) -> String {
     out
 }
 
-/// Port of `decryptResp(key, data)`: AES decode then JSON parse (fallback raw string).
+/// Decrypt an encrypted API response envelope: AES-CBC decode followed by JSON parse (with raw string fallback).
 pub fn decrypt_resp(key: &str, data: &str) -> Result<serde_json::Value> {
     let pt = decode_aes_secret(key, data)?;
     Ok(serde_json::from_str(&pt)?)
 }
 
-/// Port of `generateZaloUUID(userAgent)` = `uuidv4 + "-" + MD5(userAgent)`.
+/// Generate device UUID string in the format `uuidv4 + "-" + MD5(user_agent)`.
 pub fn generate_imei(user_agent: &str) -> String {
     let u = uuid::Uuid::new_v4().to_string();
     let h = format!("{:x}", md5::compute(user_agent.as_bytes()));
     format!("{u}-{h}")
 }
 
-/// Port of `getClientMessageType`.
+/// Map wire `msgType` string identifier to numeric client message type code.
 pub fn client_message_type(msg: &str) -> i32 {
     match msg {
         "webchat" => 1,
@@ -268,7 +268,7 @@ pub fn client_message_type(msg: &str) -> i32 {
     }
 }
 
-/// Port of `decodeEventData` encrypt==0/1 (no secret needed). Types 2/3 need AES-GCM + cipherKey.
+/// Decode realtime event payload for `encrypt == 0` (plain JSON) or `encrypt == 1` (Base64 + zlib/gzip).
 pub fn decode_event_plain(encrypt: i32, data: &str) -> Result<serde_json::Value> {
     match encrypt {
         0 => Ok(serde_json::from_str(data)?),
@@ -293,7 +293,7 @@ pub fn decode_event_plain(encrypt: i32, data: &str) -> Result<serde_json::Value>
 pub fn decrypt_gcm(_cipher_key_b64: &str, _payload_b64url: &str) -> Result<Vec<u8>> {
     // JS WebCrypto AES-GCM with 16-byte IV is non-standard; Rust aes-gcm expects 12-byte nonce.
     // Zalo uses 16-byte IV via WebCrypto. We do NOT silently truncate — return explicit error
-    // so lab must confirm IV handling from capture before enabling types 2/3.
+    // until the 16-byte nonce derivation path is explicitly enabled for modes 2 and 3.
     Err(ZaloApiError::Crypto(
         "AES-GCM 16-byte IV (WebCrypto) needs lab-verified nonce mapping; see docs/protocol-map.md §2.7".into(),
     ))

@@ -1,7 +1,7 @@
 //! Gom nhóm tin nhắn thành hàng hiển thị: chia ngày, mốc giờ 30 phút,
 //! cụm sticker (< 60s), avatar/nhãn người gửi chỉ ở hàng đầu nhóm (< 5 phút).
 //!
-//! Port logic từ `Zalo Linux/src/lib/utils/message.ts:459-555`
+//! Gom cụm tin nhắn liên tiếp cùng người gửi, album ảnh/sticker và chèn mốc thời gian.
 //! (`buildMessageRows`) + mạch divider trong `MessageList.svelte`
 //! (`listData`). Pure Rust, không chạm DOM → unit test được.
 
@@ -236,7 +236,7 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
         }
 
         if crate::api::is_groupable_photo(m) {
-            // Gom cụm ảnh (album): ưu tiên cùng `group_layout_id` chuẩn Zalo Web/Mobile;
+            // Gom cụm ảnh (album): ưu tiên cùng `group_layout_id` từ dữ liệu tin nhắn;
             // nếu ảnh cũ/mobile không gửi kèm `group_layout_id`, tự gom các ảnh liên tiếp
             // cùng người gửi cách nhau <= 12s (chốt cụm tại ảnh có caption để giữ text kèm cụm).
             let gid = crate::api::photo_group_meta(&m.raw).map(|(g, _)| g);

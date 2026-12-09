@@ -1,4 +1,4 @@
-//! Chạy module WASM `zproto` của Zalo PC (sync-v2 crypto) bằng wasmi.
+//! Bộ thực thi giải mã phiên `sync-v2` trên runtime WebAssembly (`wasmi`).
 //!
 //! Module wasm được wasm-bindgen sinh ra với một "JS heap" đơn giản; ở đây ta
 //! cài lại đúng các import mà đường decrypt dùng tới (Uint8Array/ArrayBuffer,
@@ -7,7 +7,7 @@
 //! - `zprotoSync2DecryptMetadata` (batch metadata → SessionProto)
 //! - `zprotoSync2DecryptMessage` (batch tin nhắn)
 //!
-//! Xem `docs/sync-v2.md` cho giao thức.
+//! phục vụ quá trình trao đổi khoá và giải mã dữ liệu đồng bộ từ thiết bị di động.
 
 use std::cell::RefCell;
 use std::rc::Rc;

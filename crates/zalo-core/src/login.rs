@@ -1,4 +1,4 @@
-//! Login — port of `zca-js/src/apis/login.ts` (+ QR flow outline from `loginQR.ts`).
+//! Luồng lấy thông tin máy chủ (`getServerInfo`) và khôi phục/đăng nhập phiên.
 
 use crate::context::{Context, COMPUTER_NAME};
 use crate::crypto::ParamsEncryptor;
@@ -58,7 +58,7 @@ fn chrono_like_millis() -> i64 {
         .unwrap_or(0)
 }
 
-/// Build `getLoginInfo` URL (caller performs HTTP with headers from docs/protocol-map.md §4).
+/// Build `getLoginInfo` endpoint URL (caller performs the authenticated HTTP GET request).
 pub fn get_login_info_url(ctx: &Context, enc: &EncryptedParams) -> Result<String> {
     let mut p = enc.params.clone();
     p.insert("nretry".into(), "0".into());

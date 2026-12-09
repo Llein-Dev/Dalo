@@ -197,7 +197,7 @@ fn find_str(v: &Value, keys: &[&str]) -> Option<String> {
 }
 
 /// Tìm session/relay trong response (hỗ trợ cả envelope `/data/...` khi gọi HTTP
-/// trực tiếp lẫn object phẳng `/...` sau khi renderer `kCOK` bóc `i.data`).
+/// trực tiếp lẫn object phẳng `/...` sau khi đã gỡ lớp bọc `data`).
 pub fn parse_request_call_response(v: &Value) -> RequestCallData {
     let parsed_str;
     let root = match v {

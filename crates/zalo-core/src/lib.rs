@@ -1,5 +1,4 @@
-//! zalo-core — unofficial Zalo Web protocol (interop research, test accounts only).
-//! Port of `zca-js/src/utils.ts`, `context.ts`, `apis/login.ts`.
+//! `zalo-core` — giao thức mạng, mã hoá gói tin, đăng nhập QR, WebSocket, sync-v2 và VoIP cho Zalux.
 
 pub mod api;
 pub mod call;

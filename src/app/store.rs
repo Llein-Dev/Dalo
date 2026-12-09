@@ -1,6 +1,6 @@
 //! `AppStore` — thực thể trạng thái trung tâm của Zalux trên GPUI.
 //!
-//! Chứa 100% trường trạng thái tương đương `struct Ui` bản Dioxus v1.0.0,
+//! Lưu trữ tập trung toàn bộ trạng thái phiên, hội thoại, tin nhắn và điều hướng UI,
 //! cộng với các hàm thuần thao tác dữ liệu (dedupe, trim, tìm kiếm, dựng
 //! gallery lightbox, thống kê unread, quản lý toast).
 
@@ -927,7 +927,7 @@ impl AppStore {
 }
 
 // ---------------------------------------------------------------------------
-// Các hàm thuần xử lý gallery lightbox (port 1:1 từ main.rs)
+// Các hàm thuần xây dựng danh sách phương tiện cho gallery lightbox
 // ---------------------------------------------------------------------------
 
 pub fn lightbox_item_from_photo(p: &api::MediaPhoto) -> Option<LightboxItem> {

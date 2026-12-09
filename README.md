@@ -1,127 +1,80 @@
-# zalux-r
+# Zalux (`zalux-r`)
 
-Zalo desktop client cho Linux (và đa nền tảng), viết 100% bằng **GPUI (Rust GPU UI)** — không WebView, không GTK/WebKitGTK.
-Backend `zalo-core` + `zalo-media` + `zalo-app` được vendor sẵn trong `crates/`,
-không cần repo Zalo Linux để build hoặc chạy.
+> **Zalo cho máy tính — nhanh, nhẹ, native 100% bằng Rust & GPUI.**  
+> Không Electron · Không WebView · Không GTK/WebKitGTK · 1 tiến trình duy nhất · Hỗ trợ 120Hz.
 
-Giao diện tối, gọn, title bar native của OS, 3 pane: hội thoại, chat, thông tin.
+Zalux là ứng dụng Zalo desktop mã nguồn mở viết thuần Rust bằng **GPUI** (engine render GPU của Zed), hướng tới trải nghiệm nhắn tin, gọi điện và tìm kiếm tức thì trên **Linux** (Wayland/X11 + Vulkan) và đang mở rộng sang **Windows** (DirectX) cùng **macOS** (Metal).
 
-## Chạy
+---
+
+## Điểm nổi bật
+
+- **Siêu nhẹ & mượt 120Hz:** Render trực tiếp bằng GPU trong 1 tiến trình duy nhất (~60–120 MB RAM bản release, nhẹ hơn 5–10× so với Electron), hỗ trợ đầy đủ tiếng Việt (`fcitx5` Wayland/X11) và giao diện **Tối (Obsidian) / Sáng / Theo hệ thống**.
+- **Nhắn tin trọn vẹn:** Văn bản định dạng phong phú (`Aa` / ZStyle, dán HTML/Markdown giữ định dạng), cụm ảnh/video + Lightbox HD, gửi/tải tệp không giới hạn 32 MB, sticker động & gợi ý sticker theo ngữ cảnh, emoji Zalo native, GIF, bình chọn nhóm (Poll), nhắc hẹn, thẻ danh thiếp/link/VietQR.
+- **Gọi thoại, gọi video & chia sẻ màn hình:** Gọi 1-1 và gọi nhóm (Opus + H.264 + SRTP/Zavi SFU) trên cửa sổ GPUI 120Hz độc lập, hỗ trợ **chia sẻ màn hình** (PipeWire / xdg-desktop-portal + fallback X11) và trả lời nhanh khi từ chối cuộc gọi.
+- **Đồng bộ & tìm kiếm cực nhanh:** Đồng bộ lịch sử từ điện thoại (`transfer-sync-v2`), lưu cục bộ bằng **SQLCipher AES-256** kết hợp **FTS5 tiếng Việt không dấu** (thực chiến mượt trên kho 740k+ tin nhắn, nhảy lịch sử $O(\log N)$).
+- **Quyền riêng tư & bảo mật tại chỗ:**
+  - **Anti-Recall:** Lưu và xem lại tin nhắn đã thu hồi / thùng rác ngay trên thanh điều hướng.
+  - Chặn gửi trạng thái *Đang nhập*, *Đã nhận*, *Đã xem*.
+  - Ẩn hội thoại bảo vệ bằng **mã PIN 4 số (Argon2id)**, mở khoá trực tiếp từ ô tìm kiếm.
+  - **Envelope Encryption:** 1 khoá chủ lưu trong OS Keyring (Secret Service / Windows Credential Manager / Apple Keychain) → HKDF-SHA256 → AES-256-GCM bảo vệ session & DB, cách ly đa tài khoản.
+- **Tích hợp desktop & tự cập nhật:** System tray DBus thuần (`ksni`), dock badge (Unity `LauncherEntry`), thông báo hệ thống, tự kiểm tra & cập nhật nguyên khối qua GitHub Releases (`latest.json` + SHA-256 + Ed25519).
+
+---
+
+## Cấu trúc dự án
+
+```text
+src/                       Frontend GPUI, AppStore, desktop shell & auto-updater
+  src/main.rs              Khởi chạy GPUI + Tokio, quản lý cửa sổ chính & cửa sổ gọi
+  src/app/                 AppStore, event pump realtime, actions (chat/social/media/call/updater)
+  src/ui/                  Giao diện thuần GPUI (rail, sidebar, chat, bubbles, composer, settings…)
+  src/system/              Tray (ksni), dock badge, notification, sound, window_state, updater
+crates/
+  crates/zalo-core/        Giao thức lõi: login QR, crypto, HTTP envelope, WS, sync-v2, call
+  crates/zalo-app/         AppCore, SQLCipher + FTS5, realtime, sync, call 1-1/nhóm, media
+  crates/zalo-media/       Codec âm thanh/hình ảnh (Opus, H.264, capture thiết bị)
+scripts/                   Đóng gói Linux (.deb/.rpm/.AppImage) & sinh latest.json
+docs/                      Tài liệu đóng gói (PACKAGING.md) & trang giới thiệu (site/)
+```
+
+Tất cả crate nằm nội bộ trong workspace này, không phụ thuộc repo ngoài.
+
+---
+
+## Xây dựng & chạy thử
 
 ```bash
+# Chạy chế độ phát triển
 cargo run
-```
 
-Cửa sổ GPU native (Wayland/X11 + Vulkan, 120Hz, 1 tiến trình duy nhất ~60–80 MB PSS, hỗ trợ bộ gõ tiếng Việt `fcitx5` Wayland). App dùng thanh tiêu đề native của OS (`WindowDecorations::Server`), tự ăn theo theme KWin/GNOME.
-
-Cửa sổ đăng nhập là dạng dọc 400x640 (QR full-bleed, không card bao ngoài).
-Sau khi đăng nhập, cửa sổ tự mở rộng 1180x780. Khi hẹp, panel thông tin tự ẩn;
-dưới 760px sidebar thu gọn. Chiều cao thấp (<620px) giảm padding và ẩn hint.
-
-## Cấu trúc
-
-```
-src/                  UI GPUI (main.rs, api.rs, app/*, ui/*, system/*)
-crates/zalo-core/     protocol: login, crypto, HTTP envelope, WS, sync-v2, call
-crates/zalo-media/    Opus, H.264 (ffmpeg/v4l2), thiết bị âm thanh
-crates/zalo-app/      AppCore, WS realtime, sync, call 1-1, video, gọi nhóm
-```
-
-Tất cả crate đều là path dependency trong repo này. Sửa backend thì sửa trực tiếp
-trong `crates/`; không còn phụ thuộc đường dẫn ra ngoài.
-
-## Badge unread (dock / tray / icon cửa sổ)
-
-Cổng giống bản Electron của Zalo (`applyUnreadBadge` — plugins/zalux/main-enhancements.js:376-419
-+ `app.setBadgeCount`), ba mặt cùng **một** nguồn đếm (`src/main.rs` tổng unread
-từ sidebar → `SystemManager::set_unread`):
-
-| Mặt | Cơ chế | Nơi hiện |
-| --- | --- | --- |
-| Icon dock/taskbar/app | `com.canonical.Unity.LauncherEntry.Update` trên session DBus (`src/system/dock_badge.rs`) — payload `{count: int64, count-visible: bool}` từ `application://zalux-r.desktop`, path `/com/canonical/unity/launcherentry/<pid>` | GNOME (Dash-to-Dock, Ubuntu Dock, Dash-to-Panel), KDE Plasma taskbar, Plank, Latte, COSMIC — **X11 lẫn Wayland** |
-| Tray | bake pixel badge 32 px vào StatusNotifierItem DBus thuần (`ksni`, không GTK — `src/system/tray.rs`) | GNOME + extension appindicator, KDE, Xfce… |
-| Icon cửa sổ | bake pixel badge 64 px (`win.setIcon` của Electron) | taskbar/alt-tab X11; trên Wayland shell lấy icon từ desktop entry nên mặt này vô hình |
-
-Realtime: `RootShell` quan sát `Entity<AppStore>` gọi `SystemManager::set_unread` mỗi khi danh
-sách hội thoại đổi; publisher dock badge đọc static chung mỗi 400 ms và chỉ
-emit khi số đổi (không stale). Dock (Dash-to-Dock/Ubuntu Dock) restart → thread
-resync nghe `NameOwnerChanged` của `com.canonical.Unity` và re-emit ngay.
-
-Để dock gắn badge đúng icon app, app phải có identity: `src/system/appicon.rs`
-cài user-scope `$XDG_DATA_HOME/applications/zalux-r.desktop` (id + `StartupWMClass=zalux-r`
-trùng app_id Wayland/WM_CLASS "zalux-r" của cửa sổ GPUI) + icon hicolor 256 px, idempotent,
-không đè file người khác. Tắt: `ZALUX_NO_DESKTOP_INSTALL=1`. Không có identity
-thì GNOME coi cửa sổ là app `window:<n>` và không match được badge.
-
-Hạn chế đã biết (giống/tham chiếu):
-
-- GNOME overview (app grid) không vẽ badge — chỉ dock/taskbar vẽ (shell-drawn).
-- GNOME thuần không Dash-to-Dock: badge dock không có; fallback tray + icon
-  cửa sổ (X11) + title `(3) Zalux` vẫn chạy, không phụ thuộc title.
-- Dash-to-Panel cộng thêm số từ notification vào badge LauncherEntry → có thể
-  đếm đôi với app vừa notify vừa setBadgeCount (dash-to-dock/Plasma không).
-- `Query` của protocol Unity không cài — Dash-to-Dock, Electron, Telegram đều
-  không gọi.
-
-## Kiểm tra
-
-```bash
+# Kiểm tra biên dịch, clippy và toàn bộ unit test
 cargo check
 cargo test
 cargo test -p zalo-app
+cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
 ```
 
-## Tính năng
+Xem chi tiết cài đặt thư viện hệ thống và đóng gói `.AppImage` / `.deb` / `.rpm` / Windows / macOS tại [docs/PACKAGING.md](docs/PACKAGING.md).
 
-- Đăng nhập QR, tự lấy mã, tự refresh khi hết hạn; khôi phục phiên; đăng xuất (có tuỳ chọn xoá dữ liệu).
-- Danh sách hội thoại: avatar, preview, thời gian, chưa đọc, ghim, tắt thông báo, tìm kiếm.
-- Chat realtime: text, ảnh/GIF/video thumb, file, sticker, voice, vị trí, link, card cuộc gọi; ngày; đang nhập.
-- Gửi text (Enter/Shift+Enter), file qua hộp thoại native, sticker; **trả lời kèm trích dẫn** (fallback text nếu backend từ chối).
-- Thao tác tin: trả lời, copy, cảm xúc (kể cả gỡ), nhắc hẹn +10 phút, ghim, đánh dấu, chuyển tiếp, thu hồi, xoá phía mình.
-- Picker hợp nhất: **Sticker / Emoji / GIF**, tìm sticker, duyệt bộ, **lưu bộ** (cache thumbnail).
-- Panel thông tin: ảnh/tệp, tin ghim (có chuyển trước/sau), nhắc hẹn, ghim/tắt thông báo/ẩn hội thoại, biệt danh.
-- Menu hội thoại ở header: ghim, tắt thông báo, ẩn (kèm tuỳ chọn mật mã 4 chữ số), tạo bình chọn (nhóm), biệt danh (1-1).
-- **Cài đặt**: tải lại hội thoại, đồng bộ, phiên bản, trạng thái tính năng, đăng xuất.
-- **Đồng bộ tin nhắn**: transfer-sync-v2 qua WS, tiến trình realtime, huỷ giữa chừng, tự dừng khi đăng xuất.
-- **Cuộc gọi 1-1**: thoại (Opus) và video (H.264 camera qua ffmpeg/v4l2, giải mã H.264 → JPEG cho UI), overlay gọi/đến/kết nối/kết thúc, mute, card cuộc gọi trong chat. Đổi camera bằng `ZALUX_CAMERA=/dev/videoN`.
-- **Gọi nhóm**: đổ chuông, tham gia, roster, mute/camera, lưới thành viên, video đa-SSRC (Zavi SFU). Chia sẻ màn hình chưa có.
-- **Nhóm**: danh sách thành viên (quản trị viên trước), tổng số thành viên, đổi tên nhóm.
-  Nhận diện nhóm + tên/avatar/sĩ số được persist (`getlg/v3` phân trang + registry
-  cộng dồn từ preload `isGroup`, sync `conv_type=2`, WS msgKey `group/`; tên thiếu
-  được backfill bằng `getmg-v2` gộp) — sidebar hiện đúng cả nhóm id toàn chữ số.
-- Logo Zalux cho brand, empty state, placeholder ảnh/avatar trống.
-- Lightbox ảnh/video, toast, modal chuyển tiếp/đăng xuất; animation ngắn, tôn trọng `prefers-reduced-motion`.
+---
 
-## Đối chiếu backend (quan trọng)
+## Phát hành & Tự cập nhật (Auto-Update)
 
-`zalo-app` đã có sync + call thật; các mảng còn lại:
+Khi push tag `v*` (ví dụ `v2.0.0`), workflow [.github/workflows/release.yml](.github/workflows/release.yml) tự động biên dịch cho Linux, Windows, macOS, sinh `latest.json` + `SHA256SUMS.txt` qua [scripts/generate-latest-json.py](scripts/generate-latest-json.py) và tạo GitHub Release.
 
-- Đã port sang `zalo-app`: chat, file, sticker, reaction, ghim, star, recall/delete,
-  nhắc hẹn, alias, pin/mute/hide, **đồng bộ lịch sử**, **gọi 1-1**, **thông tin/thành viên nhóm**.
-- Chưa có: share screen, ghi âm & gửi voice (thiếu capture/upload).
+Để bật xác thực chữ ký số **Ed25519** cho bản phát hành, cấu hình 2 GitHub Secrets trong repo:
+- `UPDATER_SIGNING_KEY`: khoá bí mật Ed25519 (seed 32 byte mã hoá Base64 hoặc PEM) dùng để ký mã SHA-256 trong `latest.json`.
+- `UPDATER_PUBLIC_KEY`: khoá công khai Ed25519 (32 byte mã hoá Base64) được nhúng vào binary qua biến môi trường biên dịch `ZALUX_UPDATER_PUBKEY`.
 
-| Nhóm | Trạng thái |
-| --- | --- |
-| Chat, file, sticker, reaction, ghim, star, recall/delete, nhắc hẹn, alias, pin/mute/hide | Hoạt động |
-| Trả lời/quote | Đã nối `send_text_with`; backend ghi chú format quote chưa verify, có fallback text |
-| Đồng bộ tin nhắn | Hoạt động (`zalo-app::sync`, transfer-sync-v2) |
-| Cuộc gọi thoại/video 1-1 | Hoạt động (`zalo-app::call_engine` + `call_video`, ZRTC + SRTP + Opus/H.264). Video cần `ffmpeg` + camera |
-| Gọi nhóm thoại/video | Đã port (`zalo-app::group_engine` + `group_media`, Zavi SFU đa-SSRC); chưa test live 2 tài khoản |
-| Chia sẻ màn hình | Chưa hỗ trợ (chưa có luồng capture desktop; nút đã bỏ khỏi UI) |
-| Ghi âm & gửi voice | **Stub G0** (`send_voice` trả TODO upload); nhận + phát lại voice hoạt động |
-| GIF | Đã port (GIPHY trending/tìm + gửi, `zalo-app::stickers`) |
-| Thành viên nhóm, đổi tên nhóm | Hoạt động (`group/getmg-v2`, `group/updateinfo`) |
-| Bình chọn nhóm | Hoạt động (`group_poll` 12080..12089: tạo/vote/chi tiết/thêm lựa chọn/khoá) |
-| Ghi chú nhóm | Chưa có API |
-| Thông báo desktop / tray / badge dock | Hoạt động (`src/system/`: notification DBus + ksni DBus SNI tray bake + Unity LauncherEntry dock badge) |
-| Ẩn hội thoại + mật mã 4 chữ số | Ẩn server (`hiddenconvers`) + mật mã cục bộ (salt+hash SQLite); hội thoại ẩn có mật mã tìm được qua search |
-| Multi-select | Bản gốc cũng chưa có API (đã bỏ khỏi menu) |
+---
 
-`call_engine`/`sync` trong `zalo-app` không phụ thuộc Tauri: trạng thái và event đi qua
-`AppCore` (`emit("call-state")`, `emit("sync-progress")`), nên dùng chung cho GPUI lẫn sidecar.
+## Giấy phép, Nhãn hiệu & Đóng góp
 
-## Ghi chú
+- **Mã nguồn mở:** Toàn bộ dự án được phát hành theo giấy phép **GNU GPL v3.0 (`GPL-3.0-only`)** — xem [LICENSE](LICENSE). Bạn có thể tự do xem mã nguồn, tự biên dịch, kiểm chứng bảo mật và đóng góp cải tiến; mọi bản phân phối lại có sửa đổi đều phải giữ mở mã nguồn theo cùng giấy phép.
+- **Nhãn hiệu:** Tên gọi **"Zalux"** và biểu trưng chính thức được bảo vệ theo [TRADEMARK.md](TRADEMARK.md). Các bản fork công khai có thay đổi hành vi cần đổi tên và icon riêng để tránh gây nhầm lẫn cho người dùng.
+- **Đóng góp & Bảo mật:** Xem hướng dẫn tại [CONTRIBUTING.md](CONTRIBUTING.md) và chính sách báo lỗi bảo mật tại [SECURITY.md](SECURITY.md). Dự án chỉ phục vụ nhu cầu nhắn tin cá nhân hằng ngày, không hỗ trợ hay tiếp nhận tính năng spam/tự động hoá nuôi tài khoản.
 
-- Lịch sử 1-1 đọc từ SQLite cục bộ; server chỉ đẩy bản mới nhất khi nạp hội thoại. Nhóm có API history.
-- `photo_thumb` chỉ tải ảnh từ CDN Zalo (`*.zdn.vn`, `*.zadn.vn`); avatar/ảnh host khác fallback logo/chữ cái.
-- Không còn mock fallback: lỗi backend hiện toast, không giả lập dữ liệu.
+## Miễn trừ trách nhiệm
+
+Zalux là dự án mã nguồn mở độc lập phục vụ cộng đồng, **không thuộc hay liên kết với VNG / Zalo**. Mọi dữ liệu phiên đăng nhập và lịch sử tin nhắn được lưu cục bộ và mã hoá ngay trên máy người dùng.

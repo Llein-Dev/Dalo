@@ -1,4 +1,4 @@
-//! ZRTC framing + relay handshake (đã verify từ capture, docs/zrtc-media.md).
+//! Đóng khung gói ZRTC và bắt tay máy chủ relay UDP.
 //!
 //! - client → relay: `<type:1> <stream_id:4> <srtp…>` (type 0x03 audio, 0x0d video)
 //! - relay → client: 1 byte prefix + srtp
@@ -86,7 +86,7 @@ pub fn unwrap_p2p(payload: &[u8]) -> Option<&[u8]> {
 
 /// Parse reply của relay (`02 7e …`) cho packet init `01 7e`.
 ///
-/// Hai dạng đã gặp trên capture thật:
+/// Các định dạng phản hồi từ máy chủ relay:
 /// - **25 byte — lỗi**:  `02 7e` + 8 zero + ssrc + 4 zero + `0b 00 <mode>` + code(i32 LE)
 /// - **33 byte — OK**:   … + code=0 + callId(u32 LE) + streamId(4)
 /// - **55 byte — OK**:   … + streamId + peerLen(u16 LE) + `IP|port` ASCII
@@ -143,7 +143,7 @@ pub fn parse_peer_addr(peer: &str) -> Option<std::net::SocketAddr> {
     Some(std::net::SocketAddr::new(ip.parse().ok()?, port.parse().ok()?))
 }
 
-/// 2 hằng số cố định trong probe (giống nhau ở mọi cuộc gọi đã capture).
+/// Hai hằng số định danh cố định trong gói thăm dò relay.
 pub const PROBE_A: u32 = 0x003e_9765;
 pub const PROBE_B: u32 = 0x012f_833c;
 
@@ -353,7 +353,7 @@ pub fn build_req_forward_status(
 ///   của event `request`). Trùng với SSRC của media đi.
 /// - `caller_short` = **uid ngắn của đối phương** (toId).
 /// - `session`: chuỗi server cấp cho cuộc gọi — tự sinh sẽ bị relay trả **-106**.
-/// - `mode`: capture PC dùng 2 cho cả cuộc thoại lẫn video.
+/// - `mode`: giá trị `2` dùng chung cho cả cuộc gọi thoại lẫn video.
 pub fn build_init_packet(
     ssrc: u32,
     call_id: u32,
@@ -365,7 +365,7 @@ pub fn build_init_packet(
 }
 
 /// Như `build_init_packet` nhưng cho phép đổi byte 18 (app dùng `0x0b`;
-/// capture Zalo PC ở vai bên nhận dùng `0x0c`).
+/// vai bên nhận có thể dùng `0x0c`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_init_packet_with(
     ssrc: u32,
@@ -388,7 +388,7 @@ pub fn build_init_packet_with(
     out
 }
 
-/// Gói init ZRTC của **Group Call (`Zavi` SFU)** (`ZRTPPacket::initZRTPPacketRequestInitCall` overload nhóm tại `0x16af80`, serialize tại `0x16fe90`):
+/// Gói khởi tạo ZRTC cho **Cuộc gọi nhóm (`Zavi` SFU)**:
 /// - `0..2`: `01 7e`
 /// - `2..10`: 8 byte `0`
 /// - `10..14`: `uid` (`u32 LE`)
@@ -396,9 +396,9 @@ pub fn build_init_packet_with(
 /// - `18..20`: `cmd` (`0x000b` nếu `is_host`, `0x000c` nếu người tham gia)
 /// - `20`: `subCmd = 0x04` (cố định cho Group Call)
 /// - `21..25`: `call_id` (`roomId`, `u32 LE`)
-/// - `25..28`: `[0x00, ver_byte, 0x00]` (`this+0xe8 = 0`, `this+0xe9 = 0xff` ở lần khởi tạo đầu `0x26386d`, `0x05` khi retry `0x267790`, `debugLoopback = 0`)
+/// - `25..28`: `[0x00, ver_byte, 0x00]` (`0xff` ở lần khởi tạo đầu, `0x05` khi thử lại)
 /// - `28..30`: `sessionLen (u16 LE)` + `session`
-/// - Tiếp theo (`0x170600` cho `cmd = 11 | 12 | 51`): `subSessionLen = 4u32 LE` (4 byte!) + `[0x00, u8::from(audio_on), 0x01, u8::from(!unmuted)]`
+/// - Tiếp theo (cho `cmd = 11 | 12 | 51`): `subSessionLen = 4u32 LE` (4 byte) + `[0x00, u8::from(audio_on), 0x01, u8::from(!unmuted)]`
 pub fn build_group_init_packet(
     uid: u32,
     call_id: u32,
@@ -411,9 +411,9 @@ pub fn build_group_init_packet(
 }
 
 /// Như `build_group_init_packet` nhưng cho phép chọn `ver_byte` (`0xff` hoặc `0x05`).
-/// Gói init ZRTP nhóm — layout theo `ZaloCall` (26.10.20):
-/// `ZRTPPacket::initZRTPPacketRequestInitCall(bool,uint,uint,uint,string,uchar,string,bool)`
-/// + `_buildPacketInternal` tại `0x10016b830` (nhánh `cmd = 0x0b`).
+/// Gói khởi tạo ZRTC nhóm với cấu trúc header mở rộng:
+/// dùng nhánh `cmd = 0x0b`, `subCmd = 0x04` và khối tham số phụ ở cuối gói.
+///
 ///
 /// Kích thước thật (session 147): 184 byte, relay `42.119.138.x:3000` trả
 /// `02 7e` 33 byte với `code = 0` + `callId` + `streamId`.
@@ -426,7 +426,7 @@ pub fn build_group_init_packet(
 /// ```
 ///
 /// Hai field 4 byte sau `subCmd` là 2 field struct chưa set (bằng 0); **không phải
-/// `callId` + `ver`** như bản dịch ngược trước — đó là lý do relay trả `-101`.
+/// `callId` + `ver` — nếu điền sai máy chủ relay sẽ từ chối với mã `-101`).
 /// `cmd` phải là `0x0b` cho cả bên gọi và bên nhận (thử `0x0c` → `-101`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_group_init_packet_with_ver(
@@ -449,8 +449,8 @@ pub fn build_group_init_packet_with_ver(
 }
 
 /// Như `build_group_init_packet_with_ver` nhưng chọn magic 2 byte.
-/// Capture thật: **iPhone** dùng `01 01` (SFU trả `02 01`); **Zalo PC host** dùng
-/// `01 7e` (SFU trả `02 7e`). Host PC gửi được video sang iPhone; engine host dùng
+/// Quy ước header magic theo vai trò trong phòng gọi nhóm: client di động/callee dùng `01 01` (SFU trả `02 01`);
+/// máy chủ tạo phòng desktop dùng `01 7e` (SFU trả `02 7e`) để kích hoạt luồng chuyển tiếp video.
 /// `01 01` thì không → chọn magic theo vai.
 #[allow(clippy::too_many_arguments)]
 pub fn build_group_init_packet_magic(
@@ -467,8 +467,8 @@ pub fn build_group_init_packet_magic(
 }
 
 /// Như trên nhưng có cờ `video`:
-/// - tail `04 00 00 02 01 01` = cuộc gọi **thoại** (iPhone host capture);
-/// - tail `04 00 00 03 01 01` = cuộc gọi **video** (Zalo PC host capture — PC gửi
+/// - đuôi `04 00 00 02 01 01` = cuộc gọi **thoại**;
+/// - đuôi `04 00 00 03 01 01` = cuộc gọi **video** (báo cho SFU mở luồng chuyển tiếp hình ảnh;
 ///   video sang iPhone được). Engine host video trước đây dùng `0x02` → SFU coi là
 ///   thoại, không forward hình.
 #[allow(clippy::too_many_arguments)]
@@ -521,7 +521,7 @@ pub fn build_group_quality_payload(layers: &[(u8, u32, u16, u16)]) -> Vec<u8> {
 /// khoảng **1 giây/lần** (và ngay khi roster đổi):
 /// `len=16, count=3, [100589984, 464511826, 466795960] × 0xff`.
 ///
-/// Bản cũ đặt bản thân mask `0x03` là đọc sai capture; gói này là *subscription* nên
+/// Lưu ý: đây là danh sách *đăng ký nhận luồng* (subscription), nếu đặt sai bitmask
 /// mask sai làm SFU ngừng chuyển một số luồng (triệu chứng mất video chiều nhận).
 pub fn build_group_subscribers_payload(
     self_uid: u32,
@@ -529,8 +529,8 @@ pub fn build_group_subscribers_payload(
     include_self: bool,
     peer_mask: u8,
 ) -> Vec<u8> {
-    // Capture thật (Zalo PC 17:30 + iPhone 13:32/17:30):
-    // - host PC: **[peer uid, mask 0x06]**, KHÔNG self.
+    // Quy tắc bitmask đăng ký layer theo vai trò:
+    // - chủ phòng 2 người: **[peer uid, mask 0x06]**, không kèm self.
     // - callee iPhone: **[peer uid, mask 0x03], [self uid, mask 0xff]**.
     // - host iPhone (3 người): mọi uid mask 0xff.
     // Mask là **bitmask layer nhận** (0x03 = base+mid, 0x06 = mid+high, 0xff = all/loopback),
@@ -583,7 +583,7 @@ pub fn build_group_multi_sync_payload(a: u32, b: u32, c: u32) -> Vec<u8> {
     build_group_reference_clock_payload(a, b, c)
 }
 
-/// Gói Ping giữ kết nối ZRTC của **Group Call (`Zavi` SFU)** (`ZRTPPacket::initZRTPPacketRequestInitZaviPing` tại `0x16f040`):
+/// Gói Ping giữ kết nối ZRTC của **Cuộc gọi nhóm (`Zavi` SFU)**:
 /// `cmd = 0x0033` (51), `subCmd = 0x01`, `token/stream_id` ở byte `14..18`, byte `25..28` là `[u8::from(is_host), 0xff, 0x00]`,
 /// tiếp theo là `sessionLen(u16 LE) + session` + `subSessionLen = 0u32 LE` (4 byte `0`).
 pub fn build_group_ping_packet(
@@ -600,7 +600,7 @@ pub fn build_group_ping_packet(
     )
 }
 
-/// Như trên với cờ `video`: tail `03 00 00 03 01` cho video (Zalo PC),
+/// Như trên với cờ `video`: đuôi `03 00 00 03 01` cho cuộc gọi video,
 /// `03 00 00 02 01` cho thoại (iPhone).
 #[allow(clippy::too_many_arguments)]
 pub fn build_group_ping_packet_video(
@@ -613,9 +613,9 @@ pub fn build_group_ping_packet_video(
     _unmuted: bool,
     video: bool,
 ) -> Vec<u8> {
-    // Layout thật (iPhone capture): magic + 8 zero + uid + stream_id
+    // Cấu trúc khung ping: magic + 8 zero + uid + stream_id
     // + `33 00 01` + 8 zero + sessionLen(u16) + session + tail media flag.
-    // Zalo PC host dùng magic `01 7e`; iPhone/callee dùng `01 01`.
+    // Chủ phòng dùng magic `01 7e`; thành viên tham gia dùng `01 01`.
     let _ = (call_id, _audio_on, _unmuted);
     let magic: [u8; 2] = if is_host { [0x01, 0x7e] } else { [0x01, 0x01] };
     let mut out = Vec::with_capacity(36 + session.len());
@@ -660,7 +660,7 @@ mod tests {
 
     #[test]
     fn parse_handshake_long() {
-        // dạng 55 byte — cùng layout với capture (kèm địa chỉ public của mình)
+        // dạng 55 byte — phản hồi đầy đủ kèm địa chỉ IP|port công khai của client
         let mut p = vec![0u8; 35];
         p[0] = 0x02;
         p[1] = 0x7e;
@@ -834,7 +834,7 @@ mod tests {
 
     #[test]
     fn group_subscribers_match_real_iphone_capture() {
-        // Capture thật `13:32:12` (3 người): payload
+        // Kịch bản phòng 3 người: payload
         // `10 00 03 | a0e1fe05 ff | 52e3af1b ff | b8bdd21b ff`.
         // self (100589984) đứng đầu, còn lại tăng dần.
         let payload = build_group_subscribers_payload(
@@ -851,7 +851,7 @@ mod tests {
             ],
             "self đứng đầu, người khác tăng dần, mọi mask 0xff"
         );
-        // Callee iPhone (capture 17:30): peer mask 0x03, self mask 0xff, uid tăng dần.
+        // Kịch bản người nhận 2 người: peer mask 0x03, self mask 0xff, uid tăng dần.
         let callee = build_group_subscribers_payload(466795960, &[100589984], true, 0x03);
         assert_eq!(
             callee,
@@ -864,7 +864,7 @@ mod tests {
             build_group_subscribers_payload(0, &[], true, 0xff),
             vec![1, 0, 0]
         );
-        // Host PC (capture 17:30): chỉ peer, mask 0x06, không self.
+        // Kịch bản chủ phòng 2 người: chỉ gồm peer với mask 0x06, không kèm self.
         assert_eq!(
             build_group_subscribers_payload(466795960, &[100589984, 466795960], false, 0x06),
             vec![0x06, 0x00, 0x01, 0xa0, 0xe1, 0xfe, 0x05, 0x06]

@@ -462,7 +462,7 @@ fn decode_basic_html_entities(s: &str) -> String {
         .to_string()
 }
 
-/// Giải mã HTML template `zinstant.bankcard` (Zalo PC/Mobile) thành [`BankCardInfo`].
+/// Giải mã HTML template `zinstant.bankcard` thành [`BankCardInfo`].
 pub fn parse_bankcard_html(html: &str) -> Option<BankCardInfo> {
     let extract_by_marker = |needle: &str| -> String {
         let Some(pos) = html.find(needle) else {
@@ -1407,7 +1407,7 @@ pub fn render_message_row(
                         .and_then(sticker_url_hint)
                         .is_some());
 
-            // Thẻ Bình chọn nhóm (`poll_of`) — căn giữa toàn khung chat khớp 1:1 `.msg.poll-row` trên `main` & Zalo Web.
+            // Thẻ Bình chọn nhóm (`poll_of`) — căn giữa toàn khung chat.
             if !is_recalled && !is_sticker_row {
                 if let Some(poll) = poll_of(&msg) {
                     return div()
@@ -1577,7 +1577,7 @@ pub fn render_message_row(
                 footer = footer.child(render_tick(&msg, pal));
             }
 
-            // Nền bong bóng (khớp 1:1 main:assets/app.css: incoming `pal.surface2`, outgoing `pal.mine`,
+            // Nền bong bóng (tin đến `pal.surface2`, tin đi `pal.mine`,
             // và nền gradient nổi bật cho tin Kiểu chữ `decorInfo`).
             let decor_cls = if !is_recalled && !is_sticker_row && !is_poll && !is_media_only {
                 decor_class_of(&msg.raw)
@@ -1892,7 +1892,7 @@ pub fn render_message_row(
 
             // Bọc bong bóng + pill cảm xúc neo sát góc dưới-phải của chính bong bóng.
             // QUAN TRỌNG: khi tin nhắn CHƯA có cảm xúc (`!has_pills`), nút thả nhanh chỉ hiện lúc hover
-            // phải đặt `.absolute()` để CHIẾM 0px chiều cao dọc -> khoảng cách giữa các tin nhắn liền kề khít như Zalo Web!
+            // phải đặt `.absolute()` để CHIẾM 0px chiều cao dọc -> khoảng cách giữa các tin nhắn liền kề khít và đều.
             let mut bubble_anchor = div()
                 .relative()
                 .max_w(px(bubble_max_w))
@@ -2024,7 +2024,7 @@ pub fn render_message_row(
                 None
             };
 
-            // Khoảng cách dọc tinh gọn chuẩn Zalo Web:
+            // Khoảng cách dọc tinh gọn giữa các cụm tin nhắn:
             // - Cùng người gửi liền kề: tổng khe hở 3px (`pt: 1.5, pb: 1.5`, không có khoảng chết từ nút like ẩn!)
             // - Khác người gửi / đầu cụm: tổng khe hở 10.5px (`pt: 9.0, pb: 1.5`)
             // - Có reaction pill thực tế: cộng thêm 3px đáy để pill không chạm vào tin tiếp theo.
@@ -3060,7 +3060,7 @@ fn render_media_bubble(
     col.into_any_element()
 }
 
-/// Chia chỉ số ảnh album thành các hàng luôn lấp đầy 100% chiều rộng khung (khớp Zalo PC/Web),
+/// Chia chỉ số ảnh album thành các hàng luôn lấp đầy 100% chiều rộng khung,
 /// tuyệt đối không còn khoảng trống đen thừa bên phải/dưới như `flex_wrap` lẻ cột.
 fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
     // Trả về danh sách `(số_ảnh_trong_hàng, chiều_cao_hàng_px)` tổng bằng `count`.
@@ -5309,7 +5309,7 @@ fn render_system_note(
         low_text.contains("nhắc việc") || low_text.contains("giao việc") || low_text.contains("công việc");
 
     // Nếu payload không có `highLightsV2` (vd tin ghim dạng `{"title": "Nam Phan đã ghim tin nhắn ..."}`),
-    // tách nhẹ tên người thao tác + đoạn trích dẫn để tô đậm khớp Zalo Web.
+    // tách nhẹ tên người thao tác + đoạn trích dẫn để tô đậm rõ ràng.
     if hls.is_empty() && (is_pin || is_unpin) {
         let raw_t = msg.text.trim();
         for sep in [
@@ -6001,7 +6001,7 @@ fn render_bubble_rich_text(
     pal: Palette,
     cx: &mut App,
 ) -> AnyElement {
-    // Tin chỉ gồm 1..=3 emoji/emoticon → phóng to sắc nét 38px đúng chuẩn Zalo PC.
+    // Tin chỉ gồm 1..=3 emoji/emoticon → phóng to sắc nét 38px.
     if api::emoji_only_count(text).is_some() {
         let mut row = div().flex().items_center().gap(px(4.0)).py(px(2.0));
         for part in api::tokenize_emoji(text.trim()) {

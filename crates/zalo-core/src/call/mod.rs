@@ -1,4 +1,4 @@
-//! Call signalling + ZRTC media (docs/call-signalling.md, docs/zrtc-media.md).
+//! Điều phối tín hiệu cuộc gọi (Call Signalling) và truyền tải media ZRTC.
 
 pub mod events;
 pub mod relay;

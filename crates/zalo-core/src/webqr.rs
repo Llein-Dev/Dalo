@@ -1,5 +1,5 @@
-//! Web QR login (id.zalo.me) — port 1:1 của `zca-js/src/apis/loginQR.ts`.
-//! Ổn định hơn hẳn `wpa.../reqqr` của PC. Sau khi confirm, cookie jar có session
+//! Luồng đăng nhập mã QR qua cổng xác thực web (`id.zalo.me`).
+//! Sau khi người dùng xác nhận trên điện thoại, cookie phiên được dùng để gọi
 //! chat.zalo.me; gọi tiếp `getLoginInfo` (web type 30/ver 685) để lấy `zpw_enk`.
 
 use crate::context::Context;
@@ -162,7 +162,7 @@ pub const ACCOUNT_PAGE: &str = "https://id.zalo.me/account?continue=https%3A%2F%
 const CONTINUE: &str = "https://chat.zalo.me/";
 const FORM: &str = "application/x-www-form-urlencoded";
 
-/// Web session UA (zca-js default cho loginQR).
+/// Chuỗi User-Agent mặc định cho phiên xác thực QR.
 pub const WEB_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
 
@@ -275,7 +275,7 @@ pub struct WebQr {
     pub image_b64: String,
 }
 
-/// logininfo + verify-client + generate (đúng thứ tự zca-js).
+/// Khởi tạo phiên QR: `logininfo` → `verify-client` → `generate`.
 pub async fn request_qr(client: &HttpClient) -> Result<WebQr> {
     let version = load_version(client).await?;
     let _ = post_form(

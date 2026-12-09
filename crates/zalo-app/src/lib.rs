@@ -1,7 +1,6 @@
-//! `zalo-app` — core headless dùng chung cho sidecar Electron và vỏ Tauri.
+//! `zalo-app` — tầng nghiệp vụ trung tâm tách biệt hoàn toàn khỏi giao diện đồ hoạ.
 //!
-//! Không phụ thuộc Tauri/Electron/GUI. Mọi method giữ **cùng shape JSON** với command Tauri
-//! trong `src-tauri/src/commands.rs` để UI/docs không lệch.
+//! Quản lý phiên đăng nhập, kho SQLCipher cục bộ, WebSocket realtime, đồng bộ lịch sử và cuộc gọi.
 
 pub mod call;
 pub mod call_debug;

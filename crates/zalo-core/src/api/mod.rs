@@ -414,7 +414,7 @@ mod tests {
         let params = pc_send_envelope(&key, "<PEER_UID>", "hello", "test-imei", 123).unwrap();
         let raw = B64.decode(params.as_bytes()).unwrap();
         assert_eq!(raw.len() % 16, 0);
-        // request decrypt đúng shape đã capture live
+        // Kiểm thử giải mã payload yêu cầu theo đúng cấu trúc khung chuẩn
         let pt = crate::crypto::decode_aes_secret(&key, &params).unwrap();
         let v: serde_json::Value = serde_json::from_str(&pt).unwrap();
         assert_eq!(v["toid"], "<PEER_UID>");

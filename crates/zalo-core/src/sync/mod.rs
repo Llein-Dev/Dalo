@@ -1,6 +1,6 @@
 //! Đồng bộ tin nhắn từ điện thoại (Zalo "transfer-sync-v2").
 //!
-//! Luồng (đã capture từ Zalo PC 26.8.20):
+//! Trình tự giao thức đồng bộ:
 //! 1. Client gửi WS `cmd 0x024e sub 0` `{syncId, ek, ik, req:{type,...}}`.
 //! 2. Server báo `transfer_status` (3/4/5) và `upload_batch` qua WS control.
 //! 3. Mỗi `upload_batch` có `msgUrl` tải blob: chuỗi `[u32 LE len][payload]`.
@@ -8,7 +8,7 @@
 //!    (session_id, session_key, aad) để giải mã các batch tin nhắn.
 //!    `batchType=1` (message): giải mã bằng session_record rồi zstd → protobuf.
 //!
-//! Xem `docs/sync-v2.md`.
+//! Toàn bộ quá trình tải và giải nén đều giới hạn dung lượng an toàn chống tràn bộ nhớ.
 
 pub mod proto;
 pub mod zproto;
@@ -68,7 +68,7 @@ pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Tạo syncId 32 ký tự như Zalo PC.
+/// Sinh chuỗi định danh phiên đồng bộ (`syncId`) ngẫu nhiên dài 32 ký tự chữ-số.
 pub fn random_sync_id() -> String {
     use rand::Rng;
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -202,7 +202,7 @@ pub fn request_body_full(
     })
 }
 
-/// Body `cmd 0x024f` để kết thúc phiên theo đúng `ReleaseReason` của Zalo PC
+/// Body `cmd 0x024f` để kết thúc phiên đồng bộ kèm mã lý do (`ReleaseReason`:
 /// (`0 = UserCancel`, `1 = SyncSuccess`, `2 = Error`, `3 = OutDated`).
 pub fn release_body_with_reason(sync_id: &str, reason: u8, req_id: &str) -> Value {
     json!({

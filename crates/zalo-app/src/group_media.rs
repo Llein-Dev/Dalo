@@ -1,6 +1,6 @@
 //! Media cuộc gọi nhóm (Zavi SFU): audio đa-SSRC + video.
 //!
-//! Chuyển từ `zcall-engine` sang `zalo-app`, bỏ phụ thuộc IPC/UI/openh264.
+//! Xử lý truyền tải RTP/SRTP âm thanh và hình ảnh trực tiếp trong `zalo-app`.
 //! Video nhận được chuyển nguyên H.264 (Annex-B) cho tầng controller giải mã.
 
 use std::net::SocketAddr;
@@ -99,7 +99,7 @@ pub struct GroupMediaConfig {
     pub video: bool,
     /// uid ngắn của các thành viên khác trong phòng (để gửi `0x0d` danh sách người nhận).
     pub peers: Vec<u32>,
-    /// Thư mục dữ liệu app để đọc cấu hình thiết bị âm thanh đã lưu (`zcall-devices.json`).
+    /// Thư mục dữ liệu ứng dụng để đọc cấu hình thiết bị âm thanh đã lưu.
     pub data_dir: Option<std::path::PathBuf>,
 }
 
@@ -322,7 +322,7 @@ impl GroupMediaRunner {
                     // gồm cả bản thân, mask 0xff) **mỗi ~1 giây**. Thiếu `0x0d`, SFU không
                     // chuyển video của ta cho các thành viên khác (và giữ chiều nhận ở base layer).
                     if has_relay && ticks % 10 == 0 {
-                        // Thứ tự giống Zalo PC: gửi `0x0c` (publish layers) TRƯỚC,
+                        // Thứ tự khởi tạo chuẩn: gửi `0x0c` (cấu hình publish layers) TRƯỚC,
                         // rồi `0x0d` (subscription). Engine cũ gửi ngược.
                         // Layers giống hệt client thật theo vai (host 960-max).
                         let qr =
@@ -845,7 +845,7 @@ impl GroupMediaRunner {
             .relay
             .send_req_forward_camera(on, if on { 0 } else { 9 });
         // KHÔNG gửi `ReqForward 0x0d` dạng 10 byte (count + layer + bitrate + w/h) nữa.
-        // Capture iPhone thật cho thấy `0x0d` là danh sách subscription `[uid, mask]`;
+        // Bản tin `0x0d` chỉ mang danh sách đăng ký nhận luồng `[uid, mask]`;
         // cùng subCmd nhưng payload khác sẽ bị SFU/điện thoại hiểu sai. Cấu hình chất
         // lượng publish nằm ở `0x0c`, được gửi mỗi giây trong `GroupMediaRunner`.
     }
@@ -993,7 +993,7 @@ fn subscriber_config(is_callee: bool) -> Option<(bool, u8)> {
     }
 }
 
-/// Layer publish `0x0c` (VidQualConfig, đơn vị bitrate **kbps** như `zcall-engine`).
+/// Cấu hình layer phát video `0x0c` (`VidQualConfig`, đơn vị bitrate tính bằng **kbps**).
 /// Chỉ công bố 1 layer khớp kích thước encoder thực gửi (640×480 @ 700 kbps) để SFU
 /// không yêu cầu layer cao hơn khiến peer đứng hình.
 fn zalux_publish_layers(_is_callee: bool) -> &'static [(u8, u32, u16, u16)] {

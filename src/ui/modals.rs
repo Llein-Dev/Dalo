@@ -1202,7 +1202,7 @@ impl GlobalModalsView {
         let voter_count = all_voter_ids.len() as i64;
 
         // Batch-resolve mọi voter & người trong nhật ký hoạt động còn thiếu tên hoặc avatar
-        // (khớp 1:1 main:src/ui/mod.rs:1203-1236).
+        // ngay khi mở hộp thoại chi tiết bình chọn.
         {
             let mut missing_uids: Vec<String> = Vec::new();
             {

@@ -1,6 +1,6 @@
 //! Panel chọn Sticker / Emoji / GIF + Kho sticker + Quản lý bộ sticker (100% thuần GPUI).
 //!
-//! Port đầy đủ tính năng từ bản Dioxus `main:src/ui/picker.rs`:
+//! Hộp chọn Sticker · Emoji · GIF hợp nhất trên GPUI:
 //! - 3 tab: **Sticker** (`pick_tab == 0`), **Emoji** (`pick_tab == 1`), **GIF** (`pick_tab == 2`).
 //! - Thanh tìm kiếm native (`gpui_component::input::Input`) với debounce 350ms + huỷ kết quả phiên cũ.
 //! - Phóng to / Thu nhỏ (`pick_big`: 380×430 ↔ 540×560) và nút đóng.
@@ -549,7 +549,7 @@ impl PickerView {
     }
 
     fn render_search_bar(&self, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
-        // Ô tìm kiếm gọn nhẹ chuẩn Zalo PC (cao 30px, bo góc nhẹ 6px đồng bộ phong cách tìm kiếm chung).
+        // Ô tìm kiếm gọn nhẹ (cao 30px, bo góc nhẹ 6px đồng bộ phong cách tìm kiếm chung).
         div()
             .px(px(10.0))
             .pt(px(6.0))

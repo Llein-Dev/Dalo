@@ -1,4 +1,4 @@
-//! Rail dọc 64px thuần GPUI — đối chiếu 1:1 với `main:src/ui/rail.rs` và `.rail` trong `app.css`.
+//! Thanh điều hướng dọc 64px bên trái của Zalux (GPUI).
 //!
 //! - Trên cùng: Avatar chính mình (`42×42` tròn + chấm online xanh `10px`) bấm mở thẻ hồ sơ cá nhân
 //!   qua `social_actions::open_person_card`.
@@ -23,7 +23,7 @@ use crate::ui::common::{count_badge, render_avatar};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette};
 
-/// 4 tab rail chuẩn 1:1 với `main:src/ui/rail.rs`: Tin nhắn · Bạn bè · Thông báo · Thùng rác.
+/// 4 tab thanh điều hướng trái: Tin nhắn · Bạn bè · Thông báo · Thùng rác.
 #[allow(dead_code)]
 pub const RAIL_TABS: &[(usize, &str, &str)] = &[
     (0, "Tin nhắn", "chat"),
@@ -256,7 +256,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     };
 
     // Avatar chính mình 42×42 + chấm xanh online 10px ở góc dưới-phải.
-    // Bấm mở thẻ cá nhân thật qua `social_actions::open_person_card` (đúng như main:src/ui/rail.rs:78-90).
+    // Bấm mở thẻ hồ sơ cá nhân qua `social_actions::open_person_card`.
     let st_me = store.clone();
     let uid_click = my_uid;
     let name_click = me_name;

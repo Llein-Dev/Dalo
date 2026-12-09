@@ -1,4 +1,4 @@
-//! Thiết lập Zalux thuần GPUI — đối chiếu 1:1 với `main:src/ui/settings.rs` (đúng 5 tab:
+//! Hộp thoại Thiết lập Zalux trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
 use std::path::PathBuf;
@@ -774,7 +774,7 @@ impl SettingsModalView {
                 t(lang, "Giao diện & hiển thị", "Appearance & display"),
                 pal,
             ))
-            // 1. Ngôn ngữ (Tiếng Việt / English) — khớp 1:1 main:src/ui/settings.rs
+            // 1. Ngôn ngữ giao diện (Tiếng Việt / English)
             .child(inline_seg_card(
                 IconKind::Globe,
                 t(lang, "Ngôn ngữ", "Language"),
@@ -2897,7 +2897,7 @@ pub fn render_settings_modal(view: &Entity<SettingsModalView>) -> AnyElement {
 }
 
 // ---------------------------------------------------------------------------
-// Modal Đồng bộ lịch sử (transfer-sync-v2) — 1:1 với main:src/ui/settings.rs:901-1008
+// Modal Đồng bộ lịch sử tin nhắn từ điện thoại (`transfer-sync-v2`)
 // ---------------------------------------------------------------------------
 
 fn sync_step_chip(label: &'static str, done: bool, active: bool, pal: Palette) -> AnyElement {

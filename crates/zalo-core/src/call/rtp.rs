@@ -57,7 +57,7 @@ pub fn build_rtp_packet(
 /// `ID 3` (3 byte, timestamp µs), `ID 5` (TWCC 16-bit), `ID 12` (3 byte, layer/frame),
 /// `ID 13` (7 byte = **NTP 56-bit**), padding 0.
 ///
-/// Capture iPhone: ID 12 byte đầu ∈ {0x00,0x03,0x06,0x33,0x36,0x66} — ghép spatial/temporal
+/// Trường `ID 12` có byte đầu ∈ `{0x00, 0x03, 0x06, 0x33, 0x36, 0x66}` — biểu diễn spatial/temporal
 /// layer (0/3/6). Ta encode một luồng 640×480 nên gắn layer cao nhất `0x66`.
 ///
 /// **ID 13 là mốc NTP, không phải RTP timestamp.**
@@ -138,7 +138,7 @@ fn build_rtp_packet_video_group_with_ntp(
     out
 }
 
-/// Gói audio gọi nhóm (`PT 112`): extension 3 word giống Zalo PC/iPhone —
+/// Gói audio gọi nhóm (`PT 112`): RTP header extension 3 word —
 /// `ID 2` (1 byte, mức âm thanh 0..127, dùng cho chỉ báo "đang nói") +
 /// `ID 13` (7 byte = NTP 56-bit, **cùng mốc** với `PT 200` Sender Report) + 2 byte padding.
 pub fn build_rtp_packet_audio_group(
@@ -171,7 +171,7 @@ pub fn build_rtp_packet_audio_group(
     out
 }
 
-/// Gói stats video `PT 100` (Zalo PC/iPhone gửi ~2 gói/s): RTP + extension 5 word,
+/// Gói thống kê video `PT 100` (phát định kỳ ~2 gói/giây): RTP + extension 5 word,
 /// **ID 12 = 0, ID 13 = 0**, payload stats 1000 byte. Thiếu gói này SFU không
 /// forward video của publisher.
 pub fn build_rtp_packet_video_stats(
@@ -324,7 +324,7 @@ impl RtpPacketizer {
         self.audio_packets = self.audio_packets.wrapping_add(1);
         self.audio_octets = self.audio_octets.wrapping_add(opus.len() as u32);
         let pkt = if self.group_video_ext {
-            // Gọi nhóm: extension `ID 2` (mức âm thanh) + `ID 13` (NTP) như Zalo PC/iPhone.
+            // Gọi nhóm: gắn RTP extension `ID 2` (mức âm thanh) + `ID 13` (mốc NTP 56-bit).
             build_rtp_packet_audio_group(false, seq, ts, self.ssrc, 0x50, opus)
         } else {
             build_rtp_packet(PT_OPUS, false, seq, ts, self.ssrc, tw, opus)

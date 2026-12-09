@@ -9,7 +9,7 @@
 //!   - `db_key(uid)` (`info = "db-v1:<uid>"`) làm khoá raw 256-bit cho **SQLCipher**
 //!     (`accounts/<uid>/zalo-lite.db`).
 //! - Băm mật mã ẩn hội thoại bằng **Argon2id** (tương thích ngược xác thực & tự nâng cấp MD5 cũ).
-//! - Siết chặt quyền thư mục (`0700`) / tệp nhạy cảm & log (`0600`) trên Unix và dọn tệp WebKit cũ.
+//! - Siết chặt quyền thư mục (`0700`) / tệp nhạy cảm & log (`0600`) trên Unix và xoá tệp cookie cũ tồn đọng.
 
 use std::path::Path;
 #[cfg(not(test))]
@@ -348,7 +348,7 @@ pub fn set_dir_mode_0700(path: &Path) {
     let _ = path;
 }
 
-/// Siết quyền thư mục dữ liệu gốc, thư mục con, file log và dọn tệp WebKit cũ (`webview-session-cookies.txt`).
+/// Siết quyền thư mục dữ liệu gốc, thư mục con, tệp log và xoá tệp cookie dạng rõ từ bản cũ nếu còn trên đĩa.
 pub fn harden_data_dir(data_dir: &Path) {
     set_dir_mode_0700(data_dir);
     for sub in ["accounts", "thumbs", "rich-cache", "downloads"] {
@@ -368,7 +368,7 @@ pub fn harden_data_dir(data_dir: &Path) {
     ] {
         set_file_mode_0600(&data_dir.join(fname));
     }
-    // Dọn tệp cookie di sản của bản WebKitGTK cũ (pure-GPUI không còn dùng).
+    // Xoá tệp cookie dạng rõ tồn đọng từ các bản cài cũ nếu còn trên đĩa.
     let legacy_cookies = data_dir.join("webview-session-cookies.txt");
     if legacy_cookies.exists() {
         let _ = std::fs::remove_file(&legacy_cookies);

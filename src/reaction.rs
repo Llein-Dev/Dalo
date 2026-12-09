@@ -1,5 +1,4 @@
-//! Reducer thuần cho cảm xúc (reaction) — port từ `applyReaction` của Zalo
-//! Linux (`src/lib/stores/messages.svelte.ts:468-488`).
+//! Bộ tổng hợp trạng thái cảm xúc (reaction) thuần Rust trên tin nhắn.
 //!
 //! Bất khả xâm phạm của hành vi Zalo:
 //! - **Một người đúng một cảm xúc** trên mỗi tin: server gửi *thay thế* chứ
@@ -8,10 +7,7 @@
 //! - Chỉ sửa mảng tin nhắn đang có trong RAM — **không reload history**.
 //! - Event match cả `msgId` lẫn `cliMsgId` (tin optimistic chưa có id server).
 //!
-//! Module thuần Rust + `serde_json`, không chạm Dioxus/web → unit test chạy
-//! trực tiếp; `src/main.rs` chỉ cần clone signal, gọi reducer, set lại signal.
-// allow(dead_code): surface cho bước integration (main.rs/chat.rs) — xem
-// INTEGRATION-REACTION.md; gỡ khi các consumer đã nối vào.
+//! Module thuần Rust + `serde_json`, tách biệt khỏi tầng hiển thị nên kiểm thử đơn vị trực tiếp.
 #![allow(dead_code)]
 
 use crate::api::{reaction_emoji, Message, Reaction};
@@ -20,7 +16,7 @@ use crate::api::{reaction_emoji, Message, Reaction};
 pub const HEART: &str = "/-heart";
 
 /// Chuẩn hoá mã cảm xúc: server thỉnh thoảng trả khoá kèm space cuối
-/// (`":-(( "`). Zalo Linux trim trước khi tra sprite; ta giữ khoá chuẩn hoá
+/// (`":-(( "`). Cần cắt khoảng trắng thừa trước khi tra sprite và giữ khoá chuẩn hoá
 /// trong state để reducer idempotent.
 pub fn norm_icon(icon: &str) -> &str {
     icon.trim()
@@ -245,7 +241,7 @@ pub fn toggle_heart(messages: &[Message], msg_index: usize, uid: &str) -> bool {
 }
 
 /// Mã cảm xúc mà uid đã thả trên tin `msg_index` (`None` = chưa thả).
-/// Nút ✕ trong picker chỉ hiện khi hàm này trả `Some` (Zalo Linux: myReaction).
+/// Nút ✕ trong picker chỉ hiện khi hàm này trả `Some` (trạng thái cảm xúc của chính mình).
 pub fn my_reaction(messages: &[Message], msg_index: usize, uid: &str) -> Option<String> {
     let m = messages.get(msg_index)?;
     if uid.is_empty() {
@@ -319,7 +315,7 @@ pub fn reaction_groups(msg: &Message) -> Vec<ReactionGroup> {
     out
 }
 
-/// Tổng số lượt thả cảm xúc trên tin nhắn (cộng dồn đúng như badge của Zalo PC/Mobile).
+/// Tổng số lượt thả cảm xúc trên tin nhắn (cộng dồn trên huy hiệu bong bóng).
 pub fn reaction_total(msg: &Message) -> usize {
     reaction_groups(msg).iter().map(|g| g.count).sum()
 }
@@ -348,7 +344,7 @@ pub fn short_uid(uid: &str) -> String {
 }
 
 /// Tên một người thả: map server → tên hội thoại 1-1 → uid rút gọn; đánh dấu
-/// "(Bạn)" cho chính mình (reactionName của Zalo Linux).
+/// "(Bạn)" cho chính mình.
 pub fn reaction_name(
     msg: &Message,
     uid: &str,
@@ -377,7 +373,7 @@ pub fn reaction_name(
 }
 
 /// Danh sách người đã thả cho modal: gộp mã theo uid, sort số icon giảm dần,
-/// tên A→B làm tie-break (reactionPeople của Zalo Linux).
+/// tên A→B làm tie-break.
 pub fn reaction_people(
     msg: &Message,
     self_uid: &str,

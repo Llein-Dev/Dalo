@@ -1,10 +1,10 @@
 //! Media helper thuần (pure, test được): xác định loại tin theo kind + đuôi
 //! URL, chọn URL preview/đầy đủ cho bubble + lightbox, tỉ lệ khung xoay được,
-//! zoom/pan clamp và map góc xoay từng ảnh — port từ
-//! `Zalo Linux/src/lib/components/chat/bubbles/*` + `utils/media-rot.ts`.
+//! zoom/pan clamp và bản đồ góc xoay cho từng ảnh.
+//!
 //!
 //! Tách riêng khỏi component để mọi nhánh quyết định đều chạy được trong
-//! `cargo test` (không đụng webview).
+//! `cargo test` độc lập với tầng giao diện.
 
 use serde_json::Value;
 
@@ -178,7 +178,7 @@ pub fn rot_set(map: &mut std::collections::HashMap<String, u32>, key: &str, deg:
 
 pub const ZOOM_MIN: f64 = 0.5;
 pub const ZOOM_MAX: f64 = 6.0;
-/// Biên dịch chuyển khi pan (±800px như bản Zalo Linux).
+/// Biên dịch chuyển tối đa khi kéo pan (±800px).
 pub const PAN_LIMIT: f64 = 800.0;
 
 /// Nhân zoom một bước rồi kẹp [0.5..6], làm tròn 2 số thập phân để chữ số
@@ -211,7 +211,7 @@ pub fn pan_reset_at_neutral(zoom: f64) -> bool {
 /// - **video**: preview = poster (thumb), đầy đủ = href (file mp4 thật).
 /// - **gif dạng video** (href mp4/webm): cả hai là href — chỉ `<video>` giữ
 ///   được animation, không re-decode khung đầu như thumbnail server.
-/// - **gif .gif**: ưu tiên chính file gif (thumb `.p` của Zalo WebKit không
+/// - **gif .gif**: ưu tiên chính file gif (thumbnail `.p` trên CDN không phải
 ///   giải mã được); đầy đủ = href nếu href cũng là gif.
 /// - **ảnh**: preview = thumb (else url); đầy đủ = href → url → thumb.
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -256,7 +256,7 @@ pub fn media_src(kind_hint: &str, thumb: &str, url: &str, href: &str) -> MediaSr
     }
 
     if kind == MediaKind::Gif {
-        // .gif → hiển thị thẳng file gốc (WebKit tự decode animation);
+        // .gif → hiển thị thẳng file gốc để giữ trọn chuyển động;
         // .p thumb chỉ dùng khi không còn gì khác.
         let animated = first_non_empty(&[
             if is_gif_url(url) { url } else { "" },
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn media_src_gif_uu_tien_file_gif_hon_thumb_p() {
-        // Thumb `.p` của Zalo WebKit không giải mã được → lấy chính .gif.
+        // Thumbnail `.p` không chứa ảnh động GIF chuẩn → lấy chính tệp `.gif`.
         let s = media_src("gif", "https://z/t.p", "https://z/a.gif", "https://z/a.gif");
         assert_eq!(s.preview, "https://z/a.gif");
         assert_eq!(s.full, "https://z/a.gif");

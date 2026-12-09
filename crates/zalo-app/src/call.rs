@@ -1,4 +1,4 @@
-//! Facade cuộc gọi cho UI. Engine nằm trong [`crate::call_engine`] (không Tauri).
+//! Giao diện điều khiển cuộc gọi cho tầng UI, uỷ quyền xử lý cho [`crate::call_engine`].
 
 use std::sync::Arc;
 

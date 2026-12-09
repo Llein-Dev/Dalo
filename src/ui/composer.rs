@@ -1789,7 +1789,7 @@ impl ComposerView {
                 Box::new(move |_, cx| Self::apply_fmt_op(&st_s, &in_s, FmtOp::ToggleStrike, cx)),
             ))
             .child(sep())
-            // Cỡ chữ chuẩn bản gốc (`main`): A- (f_13) / A+ (f_18)
+            // Cỡ chữ định dạng văn bản: Nhỏ `A-` (`f_13`) / Lớn `A+` (`f_18`)
             .child(fmt_btn(
                 "fmt-sz-13",
                 t(lang, "Chữ nhỏ (chuẩn Zalo f_13)", "Small text (Zalo f_13)"),
@@ -2009,7 +2009,7 @@ impl ComposerView {
             )
         };
 
-        // Khớp 1:1 `.composer-tools` trên `main:src/ui/composer.rs:1244-1315`:
+        // Thanh công cụ khung soạn tin:
         // ĐÚNG 4 nút: Biểu cảm gộp (Emoji · Sticker · GIF), Gửi ảnh, Gửi tệp, Định dạng Aa + gợi ý phím tắt bên phải.
         div()
             .flex()

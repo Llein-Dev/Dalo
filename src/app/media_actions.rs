@@ -1,7 +1,7 @@
 //! Hành động Picker: Sticker, Emoji, GIF & Kho sticker (GPUI).
 //!
 //! Toàn bộ request `api::*` chạy trên Tokio pool qua `crate::app::spawn_bg(...)`,
-//! khoá chống trùng per-pack qua `tokio::sync::Mutex` giống bản gốc.
+//! khoá chống trùng theo từng gói sticker qua `tokio::sync::Mutex`.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};

@@ -1,5 +1,5 @@
 //! Relay UDP client: echo probe → handshake (stream_id) → SRTP media.
-//! Format lấy từ capture thật (docs/zrtc-media.md §4c).
+//! Đóng gói khung UDP, thăm dò độ trễ đa đường và duy trì kết nối phiên thoại/video.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket};
@@ -17,7 +17,7 @@ use super::zrtc::{
 
 /// Tham số cho packet init `01 7e`.
 pub struct InitParams<'a> {
-    /// uid ngắn của **chính mình** — cả 2 capture Zalo PC đều gửi giá trị này
+    /// UID ngắn 32-bit của **chính mình** — dùng thống nhất cho cả hai chiều gọi/nhận,
     /// (bất kể vai gọi hay nhận), trùng với SSRC của media đi.
     pub ssrc: u32,
     pub call_id: u32,
@@ -26,7 +26,7 @@ pub struct InitParams<'a> {
     pub session: &'a str,
     /// 1 = thoại, 2 = video.
     pub mode: u8,
-    /// Byte 18 của gói init (app: 0x0b; Zalo PC vai bên nhận: 0x0c).
+    /// Byte 18 của gói khởi tạo (`0x0b` mặc định; `0x0c` cho vai bên nhận).
     pub byte18: u8,
 }
 
@@ -134,7 +134,7 @@ impl RelayClient {
         Ok(self.sock.local_addr()?.port())
     }
 
-    /// Echo probe 1 vòng tới mọi relay: idx = round + 0x14*i (như capture).
+    /// Echo probe 1 vòng tới mọi máy chủ relay: `idx = round + 0x14 * i`.
     fn probe_round(&self, relays: &[SocketAddr], base: u32, counter: u16) {
         for (i, addr) in relays.iter().enumerate() {
             let idx = base.wrapping_add(0x14 * i as u32);
@@ -313,12 +313,12 @@ impl RelayClient {
 
     /// Gửi 1 vòng hello P2P tới các candidate **chưa trả lời**.
     ///
-    /// Layout 15 byte (capture `call-20261029-084045`):
+    /// Cấu trúc gói 15 byte:
     /// `7f 00 <side> <callId LE:4> 01 00 00 00 <round LE:2> 00 <index>`
     /// — `index` là vị trí candidate trong danh sách `p2p` truyền vào.
     ///
-    /// Zalo PC chỉ gửi hello 1 lần cho mỗi đường: nhận được packet từ địa chỉ
-    /// nào là dừng gửi tới địa chỉ đó (capture `pc-callee2`: 1 hello IPv4 rồi
+    /// Chỉ gửi gói hello 1 lần cho mỗi ứng viên mạng: ngay khi nhận được phản hồi từ địa chỉ
+    /// nào thì dừng gửi hello tới địa chỉ đó để chuyển sang đo RTT.
     /// chuyển ngay sang RTT). Bắn hello liên tục làm đối phương kẹt ở vòng
     /// hello/0x02 và **không phát media**.
     pub fn send_p2p_hello_round(&self) -> io::Result<()> {
@@ -370,7 +370,7 @@ impl RelayClient {
     /// Thông báo "bắt đầu gửi media audio" (type `05`, gửi 3 bản như helper PC
     /// ngay trước gói audio P2P đầu tiên). Thiếu → máy kia không nhận stream.
     pub fn announce_p2p_media(&self) -> io::Result<()> {
-        // Chỉ bên GỌI gửi announce (capture: mọi packet `0x05` đều có side = 0).
+        // Chỉ bên gọi đi gửi gói announce (mọi gói `0x05` đều mang `side = 0`).
         if self.p2p_side != 0 {
             return Ok(());
         }
@@ -434,7 +434,7 @@ impl RelayClient {
         Ok(())
     }
 
-    /// Ping định kỳ ZRTC của Group Call (`Zavi` SFU, `cmd=0x33, subCmd=1`, `0x10016b040`).
+    /// Ping định kỳ ZRTC của cuộc gọi nhóm (`Zavi` SFU, `cmd=0x33, subCmd=1`).
     pub fn send_group_zavi_ping(
         &self,
         call_id: u32,
@@ -518,7 +518,7 @@ impl RelayClient {
     }
 
     /// Gửi `ReqForward 0x0d`: danh sách subscription/publish routing của cuộc gọi nhóm.
-    /// Capture iPhone thật: **self đứng đầu**, sau đó người khác tăng dần, mask `0xff`,
+    /// Thứ tự chuẩn: **self đứng đầu**, sau đó các thành viên khác tăng dần theo UID, mask `0xff`,
     /// gửi mỗi ~1 giây (xem [`super::zrtc::build_group_subscribers_payload`]).
     pub fn send_group_subscribers(
         &self,
@@ -835,7 +835,7 @@ impl RelayClient {
     }
 
     /// SSRC phải khai trong stream register: **chính là `init.ssrc`** mà relay
-    /// echo lại (capture pc-callee2: init/register/media relay đều mang uid bên
+    /// phản hồi lại (khi ở vai bên nhận, các gói init/register/media qua relay đều mang UID bên
     /// GỌI khi ta là bên nhận), không phải uid của mình.
     pub fn register_ssrc(&self) -> u32 {
         self.handshake_ssrc.or(self.own_ssrc).unwrap_or(0)
@@ -879,7 +879,7 @@ impl RelayClient {
 
     /// Packet báo địa chỉ (type `0x02` trả lời hello, `0x03` xác nhận).
     ///
-    /// Layout (capture `call-20261029-084045`):
+    /// Cấu trúc gói:
     /// `7f 00 <side> <callId LE:4> <kind> 00 00 00 00 00 00 <index>
     ///  <len LE:4> "<ip>|<port>"` + (`0xff` nếu là bên nhận).
     fn send_p2p_report(&self, to: SocketAddr, kind: u8, seen: SocketAddr, index: u8) {
@@ -889,7 +889,7 @@ impl RelayClient {
         pkt.extend_from_slice(&[kind, 0, 0, 0, 0, 0, 0, index]);
         pkt.extend_from_slice(&(s.len() as u32).to_le_bytes());
         pkt.extend_from_slice(s.as_bytes());
-        // Capture pc-callee2 (thành công): index biết được → 38 byte, không đuôi.
+        // Khi đã xác định được chỉ số candidate: gói 38 byte gọn, không gắn byte đuôi.
         // Khi index = 0xff (không biết) thì điện thoại giữ nguyên vòng hello.
         if index == 0xff {
             pkt.push(0xff);

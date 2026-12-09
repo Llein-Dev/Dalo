@@ -1,6 +1,6 @@
 //! Hồ sơ cá nhân & bộ hàm thuần trích xuất thông tin hội thoại (GPUI).
 //!
-//! - Giữ 100% các kiểu/hàm thuần từ `main:src/ui/profile.rs` (`ProfileKind`,
+//! - Cung cấp các kiểu và hàm trích xuất dữ liệu hội thoại (`ProfileKind`,
 //!   `HistoryItem`, `LinkItem`, `identity_sub`, `message_preview`, `history_items`,
 //!   `is_user_shared_link`, `extract_links`, `urls_in`, `link_label`, `media_grid`,
 //!   `person_sub`) và re-export `photo_is_video`.
@@ -27,7 +27,7 @@ use crate::ui::theme::{Palette, hexa, palette};
 pub use crate::app::types::photo_is_video;
 
 // ---------------------------------------------------------------------------
-// Kiểu & hàm thuần phân tích hồ sơ hội thoại (tương thích 1:1 với bản v1.0.0)
+// Kiểu dữ liệu & hàm thuần phân tích hồ sơ hội thoại
 // ---------------------------------------------------------------------------
 
 /// Loại profile: ảnh hưởng section + action (OA không gọi, nhóm có member…).

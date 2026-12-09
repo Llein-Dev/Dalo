@@ -1,4 +1,4 @@
-//! HTTP signalling cho cuộc gọi — shape lấy từ bundle Zalo PC 26.8.20.
+//! Giao thức báo hiệu HTTP cho cuộc gọi thoại và video.
 //! Endpoints: `/api/voicecall/*` trên host `zpw_service_map_v3.voice_call`.
 
 use serde_json::{json, Value};
@@ -21,7 +21,7 @@ pub const OP_UNHOLD_REQ: i32 = 413;
 pub const OP_UNHOLD_RESP: i32 = 414;
 
 // --- Group call (VOICE_CALL domain, cùng host voicecall) ---
-// Shape từ docs/group-call-re.md §9 + dev-traffic live 2026-11-02
+// Các mã lệnh tín hiệu cuộc gọi nhóm trên miền `voicecall`
 // (12433/12434/12097/12438/12446 đã verify err=0 trên cuộc nhóm video đi).
 pub const OP_GROUP_REQUESTCALL: i32 = 12433;
 pub const OP_GROUP_REQUEST: i32 = 12434;
@@ -108,7 +108,7 @@ impl Signalling {
         codec: &str,
         type_request: i32,
     ) -> Result<Value> {
-        // Wire chuẩn Zalo PC (xác minh từ /opt/zalux renderer):
+        // Cấu trúc payload `requestcall` chuẩn trên đường truyền:
         // `requestcall` KHÔNG có `srtpKey` — chỉ {calleeId,callId,codec,typeRequest,imei}.
         let payload = request_call_payload(callee_id, call_id, codec, type_request, imei(ctx));
         self.get(ctx, secret, cookies, "/api/voicecall/requestcall", &payload).await
@@ -234,7 +234,7 @@ impl Signalling {
         duration: i64,
         role: i32,
     ) -> Result<Value> {
-        // Capture Zalo PC gửi `status: 50`, `role` dạng bool, kèm `duration` (giây);
+        // Báo kết thúc cuộc gọi với `status: 50`, `role` dạng bool kèm `duration` (giây);
         // server dựng bubble `chat.recommended` có "X phút Y giây" từ các field này.
         let payload = json!({
             "call_id": call_id,
@@ -351,7 +351,7 @@ pub fn request_call_payload(
     type_request: i32,
     imei: String,
 ) -> Value {
-    // Wire chuẩn Zalo PC (sync-v2-sub-worker): {calleeId,callId,codec,typeRequest,imei}.
+    // Cấu trúc payload yêu cầu gọi: `{calleeId, callId, codec, typeRequest, imei}`.
     json!({
         "calleeId": callee_id,
         "callId": call_id,
@@ -373,7 +373,7 @@ pub fn send_request_payload(
     extend_data: Option<&str>,
     imei: String,
 ) -> Value {
-    // Wire chuẩn Zalo PC (11301): {calleeId,rtcpAddress,rtpAddress,codec,session,callId,imei}
+    // Cấu trúc payload khởi tạo phiên (`11301`): `{calleeId, rtcpAddress, rtpAddress, codec, session, callId, imei}`
     // + optional {extendData,subCommand:3}. Không có `srtpKey` top-level.
     let mut v = json!({
         "calleeId": callee_id,
@@ -457,8 +457,8 @@ pub fn group_finish_payload(
 
 /// Body của `/api/voicecall/answer`.
 ///
-/// Shape lấy từ control `act=answer` mà Zalo PC gửi renderer (capture
-/// `call-20261029-084045`): `rtpSerIp`, `rtpIP`, `sessId`, `protocol`,
+/// Tập trường đầy đủ cho phản hồi `act=answer`:
+/// `rtpSerIp`, `rtpIP`, `sessId`, `protocol`,
 /// `platform`, `reveiverId` (đúng chính tả của Zalo), `minBitratePC`,
 /// `maxBitratePC`, `id`, `status`, `codec`, `extendData`. Thiếu `sessId` thì
 /// server không gắn khoá media cho chân bên nhận → relay không chuyển gói về.
@@ -474,11 +474,11 @@ pub fn answer_payload(
     session_id: &str,
     extend_data: Option<&str>,
 ) -> Value {
-    // Zalo PC (bundle `sendAnswerCall`) gửi:
+    // Bộ trường cơ bản gồm:
     //   {callerId, callId, status, codec, rtcpAddress, rtpAddress, session_id}
     //   + extendData + subCommand:3
     // Nhưng đường HTTP `zpw_type=23` yêu cầu đầy đủ bộ field đã kiểm chứng 2 chiều
-    // trên `Zalo Linux` (`sent=563 recv=562`): `sessId`, `session`, `session_id`,
+    // đầy đủ các trường đồng bộ khoá phiên hai chiều: `sessId`, `session`, `session_id`,
     // `rtpSerIp`, `rtpIP`, `protocol: 3`, `platform: 1`, `reveiverId`, `receiverId`,
     // `minBitratePC`, `maxBitratePC` để server gắn khoá media cho cả hai chân.
     let mut v = json!({

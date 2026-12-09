@@ -1,7 +1,7 @@
 //! Decoder protobuf tối thiểu cho `proto.Sync2.*` của Zalo.
 //!
-//! Schema lấy từ bundle JS của Zalo PC (`Sync2.Message.*`, `Sync2.Conversation.*`);
-//! xem `docs/sync-v2.md`.
+//! Giải mã các trường wire-format protobuf cho `Sync2.Message` và `Sync2.Conversation`;
+//! phục vụ đồng bộ lịch sử tin nhắn và danh sách hội thoại.
 
 use crate::error::{Result, ZaloApiError};
 

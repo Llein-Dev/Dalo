@@ -1,5 +1,5 @@
 //! Lớp ứng dụng (`src/app/`) — quản lý trạng thái GPUI, Tokio runtime,
-//! điều phối sự kiện realtime và toàn bộ nghiệp vụ tách khỏi Dioxus.
+//! điều phối sự kiện realtime và toàn bộ luồng nghiệp vụ bất đồng bộ.
 
 pub mod call_actions;
 pub mod chat_actions;
@@ -255,7 +255,7 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
 }
 
 /// Đọc dữ liệu HTML có định dạng (`text/html`) từ clipboard hệ thống để hỗ trợ dán văn bản
-/// giàu định dạng (từ trình duyệt, Word, Google Docs, Notion, Zalo Web…) vào chế độ Rich Text (`Aa`).
+/// giàu định dạng (từ trình duyệt, trình soạn thảo văn bản, tài liệu trực tuyến…) vào chế độ Rich Text (`Aa`).
 pub fn read_clipboard_html() -> Option<String> {
     #[cfg(target_os = "linux")]
     {

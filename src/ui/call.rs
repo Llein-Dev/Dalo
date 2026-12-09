@@ -74,7 +74,7 @@ pub fn render_call_bar(
 }
 
 // ---------------------------------------------------------------------------
-// Tab nổi cuộc gọi neo mép phải khung chat (`CallPillView`) — đối chiếu 1:1 `main`:
+// Tab nổi cuộc gọi neo mép phải khung chat (`CallPillView`):
 // - Bình thường gọn gàng sát mép phải (58px: tay nắm 3 chấm + avatar 32px + chấm xanh).
 // - Rê chuột vào trượt bung ra mượt 120Hz hiện tên, thời lượng, nút Mời (nhóm), Micro, Kết thúc.
 // - Kéo lên/xuống tự do dọc mép phải khung chat; bấm để quay lại cửa sổ cuộc gọi.

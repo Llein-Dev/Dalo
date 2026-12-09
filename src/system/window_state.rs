@@ -1,7 +1,5 @@
-//! Lưu trạng thái cửa sổ + settings của shell trong app data dir.
-//!
-//! Tương đương `windowStatePath` / `loadShellSettings` / `saveShellSettings`
-//! trong `main.cjs` (chỉ hình học cửa sổ + boolean, **không có secret/token**).
+//! Lưu trữ hình học cửa sổ và tuỳ chọn giao diện (`shell-settings.json`) trong thư mục dữ liệu ứng dụng
+//! (chỉ gồm kích thước cửa sổ và cờ cấu hình, **không chứa khoá bí mật hay token**).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -536,7 +534,7 @@ pub fn update_settings(patch: &serde_json::Value) -> ShellSettings {
     if let Ok(mut s) = settings_mutex().lock() {
         *s = merged.clone();
     }
-    // Ringtone đổi → đồng bộ za-setup.json cho zcall-engine (giống main-enhancements).
+    // Nhạc chuông thay đổi → đồng bộ sang `za-setup.json`.
     if patch.get("ringtone").is_some() {
         crate::system::sound::sync_ringtone_setting(&merged.ringtone);
     }

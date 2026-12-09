@@ -1,4 +1,4 @@
-//! WS realtime: frame codec + key state (verified từ capture 2026-10-29).
+//! WebSocket realtime: bộ giải mã khung nhị phân và quản lý khoá phiên.
 //!
 //! Frame: 4 byte prefix + JSON `{key, encrypt, data}`.
 //! `key` chỉ gửi một lần cho mỗi connection → `WsCodec` giữ key cho các frame sau.
