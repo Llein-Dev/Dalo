@@ -318,7 +318,7 @@ async fn session_loop(
                                 hb_interval = Duration::from_secs(secs);
                             }
                             last_hb_sent = Instant::now();
-                            open_queues(conn, &v, &mut nreq, &mut pending_queues).await;
+                            open_queues(core, conn, &v, &mut nreq, &mut pending_queues).await;
                             if is_reconnect {
                                 core.emit("chat-event", json!({ "type": "ws_reconnected" }));
                             }
@@ -410,15 +410,15 @@ struct QueueReq {
 
 const MAX_QUEUE_PAGES: u32 = 25;
 
-/// Đăng ký một lệnh queue gửi qua `ws_out` (510/511/513/516/518/610/611) vào `pending_queues`
-/// để `next_queue_page` tự phân trang nếu server trả `more: 1`.
+/// Đăng ký một lệnh queue gửi qua `ws_out` (500..=599 cho tin nhắn/OA, 610/611 cho reaction)
+/// vào `pending_queues` để `next_queue_page` tự phân trang nếu server trả `more: 1`.
 fn register_pending_queue(
     pending: &mut std::collections::HashMap<String, QueueReq>,
     cmd: u16,
     sub: u8,
     body: &str,
 ) {
-    if !matches!(cmd, 510 | 511 | 513 | 516 | 518 | 610 | 611) {
+    if !((500..=599).contains(&cmd) || matches!(cmd, 610 | 611)) {
         return;
     }
     let Ok(v) = serde_json::from_str::<Value>(body) else {
@@ -445,12 +445,14 @@ fn register_pending_queue(
 
 /// Mở các queue server yêu cầu (`qCmds`/`ctrl_qCmds`) để nhận push realtime.
 async fn open_queues(
+    core: &AppCore,
     conn: &mut WsConnection,
     v: &Value,
     nreq: &mut u32,
     pending: &mut std::collections::HashMap<String, QueueReq>,
 ) {
     let mut list: Vec<(u16, u8, String)> = Vec::new();
+    let mut oa_queues: Vec<(u16, u8)> = Vec::new();
     for key in ["/data/qCmds", "/data/ctrl_qCmds"] {
         if let Some(arr) = v.pointer(key).and_then(|x| x.as_array()) {
             for q in arr {
@@ -463,10 +465,14 @@ async fn open_queues(
                     .to_string();
                 if cmd != 0 {
                     list.push((cmd, sub, name));
+                    if (512..=529).contains(&cmd) && !oa_queues.contains(&(cmd, sub)) {
+                        oa_queues.push((cmd, sub));
+                    }
                 }
             }
         }
     }
+    core.set_oa_ws_queues(oa_queues);
     for (cmd, sub, name) in list {
         let req_id = format!("req_{}", *nreq);
         *nreq += 1;
@@ -476,9 +482,9 @@ async fn open_queues(
             "lastId": "0",
             "preIds": [],
         });
-        // Phân trang cả queue tin nhắn (510/511/513/516/518) lẫn queue reaction cũ (610/611)
-        // để đồng bộ đủ toàn bộ cảm xúc 1-1 & nhóm khớp chat.zalo.me (không dừng ở trang 1).
-        if matches!(cmd, 510 | 511 | 513 | 516 | 518 | 610 | 611) {
+        // Phân trang mọi queue tin nhắn/OA (500..=599) lẫn queue reaction cũ (610/611)
+        // để đồng bộ đủ tin OA/ZNS (`pageMsgs`/`oaMsgs`) và cảm xúc (không dừng ở trang 1).
+        if (500..=599).contains(&cmd) || matches!(cmd, 610 | 611) {
             pending.insert(
                 req_id,
                 QueueReq {
@@ -865,7 +871,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     }
 
     // Tin mới: `msgs` (1-1 + nhóm), **`groupMsgs`** (tin nhóm đẩy riêng) và
-    // **`pageMsgs`** (tin từ Official Account / Zalo Page như OA Thời Tiết, Báo Mới, Zalo…).
+    // **`pageMsgs`/`oaMsgs`/`znsMsgs`/`officialMsgs`** (tin từ Official Account / ZNS / Zalo Page).
     {
         let u1: Vec<&Value> = data
             .get("msgs")
@@ -877,11 +883,12 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             .and_then(|x| x.as_array())
             .map(|a| a.iter().collect())
             .unwrap_or_default();
-        let u3: Vec<&Value> = data
-            .get("pageMsgs")
-            .and_then(|x| x.as_array())
-            .map(|a| a.iter().collect())
-            .unwrap_or_default();
+        let mut u3: Vec<&Value> = Vec::new();
+        for oa_key in ["pageMsgs", "oaMsgs", "znsMsgs", "officialMsgs"] {
+            if let Some(arr) = data.get(oa_key).and_then(|x| x.as_array()) {
+                u3.extend(arr.iter());
+            }
+        }
         for (m, bucket) in u1
             .into_iter()
             .map(|m| (m, MsgBucket::Normal))
@@ -2269,5 +2276,33 @@ mod tests {
             .expect("m_norm_1 row");
         assert_eq!(row["sender"], "Minh");
         assert_eq!(row["senderUid"], "1000999888");
+    }
+
+    #[test]
+    fn oa_msgs_and_zns_msgs_dispatch_and_mark_oa_conversation() {
+        let (core, mut rx, _dir) = core_with_events();
+        let v = json!({"data": {"znsMsgs": [{
+            "oaId": "oa_longchau_1",
+            "idTo": "me1",
+            "msgType": "chat.webcontent",
+            "content": r#"{"title":"Đặt lịch thành công","params":"{\"elements\":[{\"type\":\"table\",\"content\":[{\"key\":\"Mã\",\"value\":\"LP5370992\"}]}]}"}"#,
+            "ts": "1796830440000",
+            "msgId": "zns_m1",
+            "dName": "Tiêm chủng Long Châu",
+        }]}});
+        dispatch_chat(&core, "me1", &v);
+
+        let (ev, payload) = rx.try_recv().expect("znsMsgs phải emit chat-event");
+        assert_eq!(ev, "chat-event");
+        assert_eq!(payload["thread_id"], "oa_longchau_1");
+        assert_eq!(payload["msgId"], "zns_m1");
+
+        let conv = core
+            .db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == "oa_longchau_1")
+            .expect("OA conversation row");
+        assert_eq!(conv.conv_type, "oa");
     }
 }

@@ -114,15 +114,17 @@ fn greeting_cache() -> &'static RwLock<GreetingStickerCache> {
 fn resolve_hydrated_rich(
     store: &Entity<AppStore>,
     rich: &RichMessage,
+    cache_salt: u64,
     cx: &mut App,
 ) -> (RichMessage, RichLoad) {
     let url = rich.data_url.trim();
     if url.is_empty() || rich.source == RichSource::ZinstantHtml {
         return (rich.clone(), RichLoad::Done);
     }
+    let cache_key = format!("{url}#{cache_salt:x}");
 
     if let Ok(g) = hydrate_cache().read() {
-        if let Some(res) = g.map.get(url) {
+        if let Some(res) = g.map.get(&cache_key) {
             return match res {
                 Ok(hydrated) => (hydrated.clone(), RichLoad::Done),
                 Err(()) => (rich.clone(), RichLoad::Failed),
@@ -132,11 +134,11 @@ fn resolve_hydrated_rich(
 
     let should_spawn = hydrate_cache()
         .write()
-        .map(|mut g| !g.map.contains_key(url) && g.inflight.insert(url.to_string()))
+        .map(|mut g| !g.map.contains_key(&cache_key) && g.inflight.insert(cache_key.clone()))
         .unwrap_or(false);
 
     if should_spawn {
-        let key = url.to_string();
+        let key = cache_key;
         let input = rich.clone();
         let weak = store.downgrade();
         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -246,7 +248,47 @@ fn seed_hash(s: &str) -> u64 {
 
 fn is_nav_url(u: &str) -> bool {
     let t = u.trim();
-    !t.is_empty() && !zalo_app::rich::is_static_asset_url(t)
+    if t.is_empty() {
+        return false;
+    }
+    if t.to_ascii_lowercase().starts_with("tel:") {
+        return true;
+    }
+    !zalo_app::rich::is_static_asset_url(t)
+}
+
+/// Mở liên kết từ thẻ OA / ZNS:
+/// - `tel:<số>`: sao chép số tổng đài vào clipboard + báo toast để dùng ngay trên máy tính.
+/// - Liên kết `http://` / `https://`: mở trực tiếp trên trình duyệt hệ thống.
+pub fn open_rich_link(
+    store: &Entity<AppStore>,
+    url: &str,
+    _title_hint: &str,
+    cx: &mut App,
+) {
+    let u = url.trim();
+    if u.is_empty() {
+        return;
+    }
+    if let Some(tel) = u
+        .strip_prefix("tel:")
+        .or_else(|| u.strip_prefix("TEL:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(tel.to_string()));
+        let phone = tel.to_string();
+        store.update(cx, |s, cx| {
+            let msg = if s.lang().is_en() {
+                format!("Copied phone number: {phone}")
+            } else {
+                format!("Đã sao chép số tổng đài: {phone}")
+            };
+            s.show_toast(msg, false, cx);
+        });
+        return;
+    }
+    crate::app::open_external(u);
 }
 
 // ---------------------------------------------------------------------------
@@ -262,9 +304,9 @@ pub fn render_rich_card(
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (view, load) = resolve_hydrated_rich(store, rich, cx);
     let lang = store.read(cx).lang();
-    let msg_seed = seed_hash(&format!("{}-{}-{}", msg.id, msg.ts, view.title));
+    let msg_seed = seed_hash(&format!("{}-{}-{}", msg.id, msg.ts, rich.title));
+    let (view, load) = resolve_hydrated_rich(store, rich, msg_seed, cx);
 
     if let Some(greeting) = view.greeting.as_ref() {
         return render_greeting_ecard(store, &view.title, &view.subtitle, greeting, pal, lang, msg_seed, cx);
@@ -274,6 +316,7 @@ pub fn render_rich_card(
         return div().into_any_element();
     }
 
+    let chosen_logo = banner_for_theme(&view.logo, view.logo_dark.clone(), pal.is_dark);
     let base_banner = banner_for_theme(&view.banner, view.banner_dark.clone(), pal.is_dark);
     let block_img = fallback_image(
         &view
@@ -356,18 +399,67 @@ pub fn render_rich_card(
         })
         .or(single_url_btn);
 
+    let has_table = body_blocks
+        .iter()
+        .any(|b| matches!(b, RichBlock::Table(_)));
+    let has_zns_cta = buttons.iter().any(|b| {
+        matches!(
+            b,
+            RichBlock::Button { action, .. }
+                if action.starts_with("zns.")
+        )
+    });
+    let is_zns_card = has_table || has_zns_cta || !chosen_logo.is_empty();
+
     let visible_buttons: Vec<&RichBlock> = buttons
         .into_iter()
         .filter(|b| match b {
-            RichBlock::Button { url, action, .. } => {
+            RichBlock::Button { label, url, action } => {
                 let u = url.trim();
+                let act_low = action.to_ascii_lowercase();
                 if u.is_empty() {
-                    action.contains("calendar")
-                        || action.contains("reminder")
-                        || action.contains("grouptopic")
+                    act_low.contains("calendar")
+                        || act_low.contains("reminder")
+                        || act_low.contains("grouptopic")
+                        || act_low.contains("oa.open.phone")
+                        || act_low.contains("oa.query")
+                        || act_low.starts_with("zns.")
+                        || (!label.trim().is_empty() && act_low.starts_with("oa."))
+                } else if u.to_ascii_lowercase().starts_with("tel:") || is_zns_card {
+                    true
                 } else {
                     primary_url.as_deref() != Some(u)
                 }
+            }
+            _ => true,
+        })
+        .collect();
+
+    // Khử trùng đoạn chữ lặp lại tiêu đề của thẻ con (`view.cards`) hoặc nhãn nút (`visible_buttons`)
+    // để tránh hiển thị double dòng ở các thẻ quảng cáo/game OA (vd: text + card click trùng nhau).
+    let mut rendered_card_or_btn_texts: HashSet<String> = HashSet::new();
+    for (cidx, c) in view.cards.iter().enumerate() {
+        let is_dup_header = cidx == 0
+            && !c.title.is_empty()
+            && c.title.eq_ignore_ascii_case(&view.title)
+            && (c.description.is_empty() || c.description.eq_ignore_ascii_case(&view.subtitle));
+        if !is_dup_header && !c.title.trim().is_empty() {
+            rendered_card_or_btn_texts.insert(norm_rich_label(&c.title));
+        }
+    }
+    for b in &visible_buttons {
+        if let RichBlock::Button { label, .. } = b {
+            if !label.trim().is_empty() {
+                rendered_card_or_btn_texts.insert(norm_rich_label(label));
+            }
+        }
+    }
+    let body_blocks: Vec<&RichBlock> = body_blocks
+        .into_iter()
+        .filter(|b| match b {
+            RichBlock::Paragraph(inl) | RichBlock::Heading(inl) => {
+                let norm = norm_rich_label(&inl.plain());
+                norm.is_empty() || !rendered_card_or_btn_texts.contains(&norm)
             }
             _ => true,
         })
@@ -378,6 +470,7 @@ pub fn render_rich_card(
         || !body_blocks.is_empty()
         || !view.cards.is_empty()
         || !visible_buttons.is_empty()
+        || !chosen_logo.is_empty()
         || chosen_banner.is_some();
 
     let mut card = div()
@@ -389,15 +482,50 @@ pub fn render_rich_card(
         .flex_col()
         .gap(px(8.0));
 
-    // OA icon header (nếu có)
-    if let Some(oa_icon) = view.oa.as_ref().and_then(|o| o.icons.first()) {
+    // Logo thương hiệu ZNS (vd: FPT Retail | Tiêm chủng Long Châu) — giữ đúng tỷ lệ gốc, căn trái gọn gàng.
+    if !chosen_logo.is_empty() {
+        let (logo_w, logo_h) = request_image_for_store(store, &chosen_logo, 360, 0, cx)
+            .map(|im| {
+                let sz = im.size(0);
+                let nw = (sz.width.0 as f32).max(1.0);
+                let nh = (sz.height.0 as f32).max(1.0);
+                let h = 36.0f32;
+                let w = ((h * nw) / nh).clamp(72.0, 220.0).round();
+                (w, h)
+            })
+            .unwrap_or((168.0, 36.0));
+        let logo_el: AnyElement = if let Some(arc_img) =
+            request_image_for_store(store, &chosen_logo, 360, 0, cx)
+        {
+            img(ImageSource::Render(arc_img))
+                .w(px(logo_w))
+                .h(px(logo_h))
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            render_async_img(store, &chosen_logo, 360, 0, logo_w, logo_h, 4.0, pal, cx)
+        };
         card = card.child(
             div()
+                .w_full()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
-                .child(render_async_img(store, oa_icon, 64, 0, 26.0, 26.0, 6.0, pal, cx)),
+                .pb(px(2.0))
+                .child(logo_el),
         );
+    }
+
+    // OA icon header (nếu có và chưa có logo ZNS)
+    if chosen_logo.is_empty() {
+        if let Some(oa_icon) = view.oa.as_ref().and_then(|o| o.icons.first()) {
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(render_async_img(store, oa_icon, 64, 0, 26.0, 26.0, 6.0, pal, cx)),
+            );
+        }
     }
 
     // Banner ảnh (tự co giãn chiều cao theo tỷ lệ ảnh thật — nếu ảnh cao cho hiển thị cao tự nhiên tới 460px, bo góc 10px trực tiếp)
@@ -413,6 +541,8 @@ pub fn render_rich_card(
         let banner_img =
             render_async_img(store, &banner_src, 640, 0, 330.0, banner_h, 10.0, pal, cx);
         if let Some(u) = primary_url.clone() {
+            let st_click = store.clone();
+            let title_hint = view.title.clone();
             card = card.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -422,7 +552,7 @@ pub fn render_rich_card(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        crate::app::open_external(&u);
+                        open_rich_link(&st_click, &u, &title_hint, cx);
                     })
                     .child(banner_img),
             );
@@ -441,6 +571,8 @@ pub fn render_rich_card(
             .child(view.title.clone());
 
         if let Some(u) = primary_url.clone() {
+            let st_click = store.clone();
+            let title_hint = view.title.clone();
             card = card.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -451,7 +583,7 @@ pub fn render_rich_card(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        crate::app::open_external(&u);
+                        open_rich_link(&st_click, &u, &title_hint, cx);
                     })
                     .child(title_el),
             );
@@ -472,6 +604,8 @@ pub fn render_rich_card(
             .child(view.subtitle.clone());
 
         if let Some(u) = primary_url.clone() {
+            let st_click = store.clone();
+            let title_hint = view.title.clone();
             card = card.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -481,7 +615,7 @@ pub fn render_rich_card(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        crate::app::open_external(&u);
+                        open_rich_link(&st_click, &u, &title_hint, cx);
                     })
                     .child(sub_el),
             );
@@ -490,34 +624,49 @@ pub fn render_rich_card(
         }
     }
 
-    // Các block nội dung (Heading / Paragraph / Image / List)
+    // Các block nội dung (Heading / Paragraph / Image / List / Table)
     for (bidx, block) in body_blocks.iter().enumerate() {
-        let rendered = render_rich_block(store, block, pal, lang, msg_seed ^ (bidx as u64 * 31), cx);
-        if let Some(u) = primary_url.clone() {
-            card = card.child(
-                div()
-                    .id(ElementId::Name(SharedString::from(format!(
-                        "rich-blk-{msg_seed:x}-{bidx}"
-                    ))))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        crate::app::open_external(&u);
-                    })
-                    .child(rendered),
-            );
-        } else {
-            card = card.child(rendered);
+        let rendered = render_rich_block(
+            store,
+            block,
+            pal,
+            lang,
+            msg_seed ^ (bidx as u64 * 31),
+            false,
+            is_zns_card,
+            cx,
+        );
+        let clickable_block = !is_zns_card && !matches!(block, RichBlock::Table(_));
+        if clickable_block {
+            if let Some(u) = primary_url.clone() {
+                let st_click = store.clone();
+                let title_hint = view.title.clone();
+                card = card.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "rich-blk-{msg_seed:x}-{bidx}"
+                        ))))
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            open_rich_link(&st_click, &u, &title_hint, cx);
+                        })
+                        .child(rendered),
+                );
+                continue;
+            }
         }
+        card = card.child(rendered);
     }
 
-    // Thẻ con `cards` (tránh lặp `l.a.header.only`)
+    // Thẻ con `cards` (bỏ qua card đầu nếu trùng header chính, hiển thị đủ toàn bộ các mục con
+    // `attaches[1..]` như 3 dòng con trong bản tin OA Long Châu).
     for (cidx, c) in view.cards.iter().enumerate() {
-        let is_dup_header = view.cards.len() == 1
+        let is_dup_header = cidx == 0
             && !c.title.is_empty()
-            && c.title == view.title
-            && (c.description.is_empty() || c.description == view.subtitle);
+            && c.title.eq_ignore_ascii_case(&view.title)
+            && (c.description.is_empty() || c.description.eq_ignore_ascii_case(&view.subtitle));
         if is_dup_header {
             continue;
         }
@@ -530,16 +679,17 @@ pub fn render_rich_card(
             .border_color(pal.border)
             .flex()
             .items_center()
-            .gap(px(9.0));
+            .gap(px(10.0));
 
         if !c.image.is_empty() {
-            mini = mini.child(render_async_img(store, &c.image, 120, 0, 52.0, 52.0, 7.0, pal, cx));
+            mini = mini.child(render_async_img(store, &c.image, 120, 0, 44.0, 44.0, 7.0, pal, cx));
         }
         let mut meta = div().flex_1().min_w(px(0.0)).flex().flex_col().gap(px(2.0));
         if !c.title.is_empty() {
             meta = meta.child(
                 div()
                     .text_size(px(13.0))
+                    .line_height(px(18.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(pal.text)
                     .child(c.title.clone()),
@@ -549,6 +699,7 @@ pub fn render_rich_card(
             meta = meta.child(
                 div()
                     .text_size(px(11.5))
+                    .line_height(px(16.0))
                     .text_color(pal.muted)
                     .child(c.description.clone()),
             );
@@ -557,6 +708,8 @@ pub fn render_rich_card(
 
         if is_nav_url(&c.url) {
             let cu = c.url.trim().to_string();
+            let ctitle = c.title.clone();
+            let st_click = store.clone();
             card = card.child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
@@ -568,7 +721,7 @@ pub fn render_rich_card(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        crate::app::open_external(&cu);
+                        open_rich_link(&st_click, &cu, &ctitle, cx);
                     })
                     .child(mini),
             );
@@ -577,16 +730,27 @@ pub fn render_rich_card(
         }
     }
 
-    // Các nút hành động
+    // Các nút hành động (nếu là thẻ ZNS thì xếp dọc full-width: nút chính xanh #0068FF, nút phụ nền tối/trung tính)
     if !visible_buttons.is_empty() {
-        let mut btn_row = div().flex().flex_wrap().gap(px(6.0)).pt(px(2.0));
+        let mut btn_row = if is_zns_card {
+            div().w_full().flex().flex_col().gap(px(7.0)).pt(px(4.0))
+        } else {
+            div().flex().flex_wrap().gap(px(6.0)).pt(px(2.0))
+        };
         for (bi, b) in visible_buttons.iter().enumerate() {
+            let full_primary = match b {
+                RichBlock::Button { action, .. } if action.starts_with("zns.primary") => true,
+                RichBlock::Button { action, .. } if action.starts_with("zns.secondary") => false,
+                _ => is_zns_card && bi == 0,
+            };
             btn_row = btn_row.child(render_rich_block(
                 store,
                 b,
                 pal,
                 lang,
                 msg_seed ^ ((bi as u64 + 100) * 17),
+                full_primary,
+                is_zns_card,
                 cx,
             ));
         }
@@ -649,6 +813,8 @@ pub fn render_rich_card(
         } else {
             link.label.clone()
         };
+        let st_click = store.clone();
+        let lbl_hint = lbl.clone();
         card = card.child(
             div()
                 .id(ElementId::Name(SharedString::from(format!(
@@ -668,7 +834,7 @@ pub fn render_rich_card(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    crate::app::open_external(&lu);
+                    open_rich_link(&st_click, &lu, &lbl_hint, cx);
                 })
                 .child(icon(IconKind::Link, 13.0, pal.accent_fg))
                 .child(
@@ -714,6 +880,8 @@ fn render_rich_block(
     pal: Palette,
     lang: Lang,
     seed: u64,
+    full_primary: bool,
+    full_width_cta: bool,
     cx: &mut App,
 ) -> AnyElement {
     match block {
@@ -721,10 +889,10 @@ fn render_rich_block(
             .text_size(px(14.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(pal.text)
-            .child(render_rich_inline(inl, 14.0, pal.text, pal, seed))
+            .child(render_rich_inline(store, inl, 14.0, pal.text, pal, seed))
             .into_any_element(),
         RichBlock::Paragraph(inl) => {
-            render_rich_inline(inl, 13.0, pal.text2, pal, seed)
+            render_rich_inline(store, inl, 13.0, pal.text2, pal, seed)
         }
         RichBlock::Image { url, .. } => {
             let img_h = request_image_for_store(store, url, 640, 0, cx)
@@ -740,33 +908,77 @@ fn render_rich_block(
         RichBlock::Button { label, url, action } => {
             if !url.trim().is_empty() {
                 let u = url.trim().to_string();
+                let is_tel = u.to_ascii_lowercase().starts_with("tel:");
                 let lbl = if label.trim().is_empty() {
-                    t(lang, "Mở liên kết", "Open link").to_string()
+                    if is_tel {
+                        t(lang, "Liên hệ Tổng đài", "Call hotline").to_string()
+                    } else {
+                        t(lang, "Mở liên kết", "Open link").to_string()
+                    }
                 } else {
                     label.clone()
                 };
-                div()
+                let st_click = store.clone();
+                let lbl_hint = lbl.clone();
+                let mut btn = div()
                     .id(ElementId::Name(SharedString::from(format!(
                         "rich-btn-{seed:x}"
                     ))))
                     .px(px(12.0))
-                    .py(px(6.0))
+                    .py(px(if full_primary { 8.0 } else { 6.0 }))
                     .rounded(px(8.0))
-                    .bg(pal.accent_soft)
-                    .border_1()
-                    .border_color(pal.accent2)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(pal.accent_fg)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(pal.surface3))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        crate::app::open_external(&u);
-                    })
-                    .child(lbl)
-                    .into_any_element()
+                        open_rich_link(&st_click, &u, &lbl_hint, cx);
+                    });
+                if full_primary {
+                    btn = btn
+                        .w_full()
+                        .py(px(9.0))
+                        .bg(pal.accent)
+                        .text_color(pal.accent_ink)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(move |s| s.opacity(0.92));
+                } else if full_width_cta {
+                    btn = btn
+                        .w_full()
+                        .py(px(9.0))
+                        .bg(if pal.is_dark { pal.surface3 } else { pal.surface2 })
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_color(pal.text)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .hover(move |s| s.bg(pal.surface2));
+                } else {
+                    btn = btn
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(pal.accent2)
+                        .text_color(pal.accent_fg)
+                        .hover(move |s| s.bg(pal.surface3));
+                }
+                if is_tel {
+                    btn = btn.child(icon(
+                        IconKind::Phone,
+                        14.0,
+                        if full_primary {
+                            pal.accent_ink
+                        } else if full_width_cta {
+                            pal.text
+                        } else {
+                            pal.accent_fg
+                        },
+                    ));
+                }
+                btn.child(lbl).into_any_element()
             } else if action.contains("calendar")
                 || action.contains("reminder")
                 || action.contains("grouptopic")
@@ -827,6 +1039,43 @@ fn render_rich_block(
                     .into_any_element()
             }
         }
+        RichBlock::Table(rows) => {
+            let mut tbl = div()
+                .w_full()
+                .py(px(4.0))
+                .flex()
+                .flex_col()
+                .gap(px(7.0));
+            for (k, v) in rows {
+                tbl = tbl.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .w(px(106.0))
+                                .flex_shrink_0()
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .text_color(pal.muted)
+                                .child(k.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.5))
+                                .line_height(px(18.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .child(v.clone()),
+                        ),
+                );
+            }
+            tbl.into_any_element()
+        }
         RichBlock::List(items) => {
             let mut list = div().flex().flex_col().gap(px(4.0));
             for (i, inl) in items.iter().enumerate() {
@@ -847,6 +1096,7 @@ fn render_rich_block(
                                 .flex_1()
                                 .min_w(px(0.0))
                                 .child(render_rich_inline(
+                                    store,
                                     inl,
                                     13.0,
                                     pal.text2,
@@ -862,6 +1112,7 @@ fn render_rich_block(
 }
 
 fn render_rich_inline(
+    store: &Entity<AppStore>,
     inl: &RichInline,
     font_px: f32,
     default_fg: gpui::Hsla,
@@ -910,6 +1161,8 @@ fn render_rich_inline(
         if let Some(href) = span.href.as_ref().filter(|h| !h.is_empty()) {
             for (wi, chunk) in span.text.split_inclusive(' ').enumerate() {
                 let u = href.clone();
+                let st_click = store.clone();
+                let ch_hint = chunk.trim().to_string();
                 let mut el = div()
                     .id(ElementId::Name(SharedString::from(format!(
                         "rich-inl-{seed:x}-{i}-{wi}"
@@ -922,7 +1175,7 @@ fn render_rich_inline(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        crate::app::open_external(&u);
+                        open_rich_link(&st_click, &u, &ch_hint, cx);
                     });
                 if span.bold {
                     el = el.font_weight(FontWeight::SEMIBOLD);
@@ -1890,6 +2143,13 @@ pub fn render_link_preview_card(
     }
 
     card.child(body).into_any_element()
+}
+
+fn norm_rich_label(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 #[cfg(test)]

@@ -1885,31 +1885,91 @@ async fn process_batch(
     // gồm cả thread ẩn/người lạ/OA/Cloud `My Documents` mà `get-last-msgs` không trả.
     let mut gmap = gmap;
     if phase == "conversation" && !new_convs.is_empty() {
-        // Giải mã ngay các `oneone/<globalId>` chưa có trong `gmap` (OA Báo Mới,
-        // Nạp Điện Thoại, Cloud `My Documents`, người lạ) qua `/api/gid/decrypt` +
-        // `getprofiles/v2` để phase message lưu thẳng vào `uid` số thật.
-        let mut unknown_gids: Vec<String> = Vec::new();
+        // Giải mã ngay các `globalId` 32 ký tự chưa có trong `gmap` trong phase conversation:
+        // - Tách riêng `group/` (nhóm) và `oneone/`/`oa/`/`page/` (cá nhân/OA/Cloud).
+        // - Nhóm giải mã qua `decrypt_global_ids` + `group_infos_bulk` (`getmg-v2`),
+        //   TUYỆT ĐỐI KHÔNG đưa ID nhóm qua `user_profiles_bulk` để không ghi đè tên nhóm thành tên user lạ.
+        let mut unknown_user_gids: Vec<String> = Vec::new();
+        let mut unknown_group_gids: Vec<String> = Vec::new();
         for c in &new_convs {
             let raw = c.conv_id.trim();
-            if raw.starts_with("group/") || c.conv_type == 2 {
+            let is_group_conv = raw.starts_with("group/") || c.conv_type == 2;
+            let gid = normalize_partition(raw);
+            if !crate::chat::looks_like_global_id(&gid) || gid == me_global || gmap.contains_key(&gid)
+            {
                 continue;
             }
-            let gid = raw.strip_prefix("oneone/").unwrap_or(raw);
-            if crate::chat::looks_like_global_id(gid)
-                && gid != me_global
-                && !gmap.contains_key(gid)
-                && !unknown_gids.iter().any(|x| x == gid)
-            {
-                unknown_gids.push(gid.to_string());
+            if is_group_conv {
+                if !unknown_group_gids.iter().any(|x| x == &gid) {
+                    unknown_group_gids.push(gid);
+                }
+            } else if !unknown_user_gids.iter().any(|x| x == &gid) {
+                unknown_user_gids.push(gid);
             }
         }
-        if !unknown_gids.is_empty() {
-            let dec = core.decrypt_global_ids(&unknown_gids).await;
+        if !unknown_group_gids.is_empty() {
+            let dec = core.decrypt_global_ids(&unknown_group_gids).await;
             if !core.check_session_guard(&guard) {
                 return Ok(());
             }
             if !dec.is_empty() {
-                let uids: Vec<String> = dec.values().cloned().collect();
+                let grids: Vec<String> = dec.values().cloned().collect();
+                core.db.merge_group_ids(&grids);
+                let infos = core.group_infos_bulk(&grids).await;
+                if !core.check_session_guard(&guard) {
+                    return Ok(());
+                }
+                let info_map: HashMap<String, String> = infos
+                    .into_iter()
+                    .filter_map(|g| {
+                        let id = g.get("id").and_then(Value::as_str)?.to_string();
+                        let nm = g
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        Some((id, nm))
+                    })
+                    .collect();
+                let mut added_pairs = Vec::new();
+                for (gid, grid) in dec {
+                    let name = info_map.get(&grid).cloned().unwrap_or_default();
+                    added_pairs.push((gid.clone(), grid.clone(), name.clone()));
+                    gmap.insert(
+                        gid,
+                        Friend {
+                            uid: grid,
+                            name,
+                            is_friend: false,
+                        },
+                    );
+                }
+                if let Ok(mut st) = mgr.lock() {
+                    for (gid, grid, name) in &added_pairs {
+                        st.gmap.insert(
+                            gid.clone(),
+                            Friend {
+                                uid: grid.clone(),
+                                name: name.clone(),
+                                is_friend: false,
+                            },
+                        );
+                    }
+                }
+                core.db.migrate_global_ids(&added_pairs, &me_global);
+            }
+        }
+        if !unknown_user_gids.is_empty() {
+            let dec = core.decrypt_global_ids(&unknown_user_gids).await;
+            if !core.check_session_guard(&guard) {
+                return Ok(());
+            }
+            if !dec.is_empty() {
+                let uids: Vec<String> = dec
+                    .values()
+                    .filter(|u| !core.is_group(u))
+                    .cloned()
+                    .collect();
                 let profs = core.user_profiles_bulk(&uids).await;
                 if !core.check_session_guard(&guard) {
                     return Ok(());
@@ -1927,7 +1987,7 @@ async fn process_batch(
                         .and_then(|p| p.get("oa"))
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    if is_oa {
+                    if is_oa && !core.is_group(&uid) {
                         let avatar = profs
                             .get(&uid)
                             .and_then(|p| p.get("avatar"))
@@ -2001,9 +2061,12 @@ async fn process_batch(
 
 fn normalize_partition(partition: &str) -> String {
     partition
+        .trim()
         .strip_prefix("oneone/")
-        .or_else(|| partition.strip_prefix("group/"))
-        .unwrap_or(partition)
+        .or_else(|| partition.trim().strip_prefix("group/"))
+        .or_else(|| partition.trim().strip_prefix("oa/"))
+        .or_else(|| partition.trim().strip_prefix("page/"))
+        .unwrap_or(partition.trim())
         .to_string()
 }
 
@@ -2031,9 +2094,20 @@ fn resolve_conversation(
 ) -> (String, &'static str, String) {
     let raw = conv_id.trim();
     if let Some(gid) = raw.strip_prefix("group/") {
+        if let Some(f) = gmap.get(gid) {
+            if !f.uid.is_empty() {
+                return (f.uid.clone(), "group", f.name.clone());
+            }
+        }
         return (gid.to_string(), "group", String::new());
     }
-    let gid = raw.strip_prefix("oneone/").unwrap_or(raw).to_string();
+    let is_oa_prefix = raw.starts_with("oa/") || raw.starts_with("page/");
+    let gid = raw
+        .strip_prefix("oneone/")
+        .or_else(|| raw.strip_prefix("oa/"))
+        .or_else(|| raw.strip_prefix("page/"))
+        .unwrap_or(raw)
+        .to_string();
     if gid.is_empty() || gid == "0" {
         return (gid, "unknown", String::new());
     }
@@ -2043,12 +2117,17 @@ fn resolve_conversation(
     }
     if let Some(f) = gmap.get(&gid) {
         if !f.uid.is_empty() {
-            let t = if conv_type == 3 { "oa" } else { "user" };
+            let t = if conv_type == 3 || is_oa_prefix { "oa" } else { "user" };
             return (f.uid.clone(), t, f.name.clone());
         }
     }
-    // Không phân giải được globalId → giữ id gốc, suy loại theo protobuf.
-    (gid, conv_type_name(conv_type), String::new())
+    // Không phân giải được globalId → giữ id gốc, suy loại theo prefix/protobuf.
+    let fallback_t = if is_oa_prefix {
+        "oa"
+    } else {
+        conv_type_name(conv_type)
+    };
+    (gid, fallback_t, String::new())
 }
 
 /// Khoảng chồng lấp an toàn (60 giây) khi đồng bộ diff để không bỏ sót tin nhắn sát mốc `synced_max_ts`.
@@ -2110,7 +2189,11 @@ fn build_queries_with_watermarks(
                 0
             };
             let raw = c.conv_id.trim();
-            let partition = if raw.starts_with("oneone/") || raw.starts_with("group/") {
+            let partition = if raw.starts_with("oneone/")
+                || raw.starts_with("group/")
+                || raw.starts_with("oa/")
+                || raw.starts_with("page/")
+            {
                 raw.to_string()
             } else if c.conv_type == 2 {
                 format!("group/{raw}")
@@ -2743,18 +2826,20 @@ fn prepare_partition_batch(
         return None;
     }
     let group_partition = part.id.starts_with("group/");
+    let oa_partition = part.id.starts_with("oa/") || part.id.starts_with("page/");
     let cloud = (!me_uid.is_empty() && thread == me_uid)
         || (!me_global.is_empty() && global_key == me_global);
     let is_known_friend = gmap
         .get(&global_key)
         .map(|f| f.is_friend)
         .unwrap_or(false);
-    let any_oa_msg = !group_partition
-        && !cloud
-        && !is_known_friend
-        && rows
-            .iter()
-            .any(|r| crate::chat::content_hints_oa(&r.msg_type, &r.content));
+    let any_oa_msg = oa_partition
+        || (!group_partition
+            && !cloud
+            && !is_known_friend
+            && rows
+                .iter()
+                .any(|r| crate::chat::content_hints_oa(&r.msg_type, &r.content)));
     let ctype = if group_partition {
         "group"
     } else if cloud {
@@ -2871,6 +2956,7 @@ fn message_content(
             put("thumb", a.thumb.clone());
             put("description", a.description.clone());
             put("extInfo", a.ext_info.clone());
+            put("extra", a.extra.clone());
             put("remains", a.remains.clone());
             put("zinstantData", a.zinstant_data.clone());
             put("zinstantMsg", a.zinstant_msg.clone());
@@ -2898,6 +2984,11 @@ fn message_content(
                         "thumb": a.thumb,
                         "description": a.description,
                         "params": a.params,
+                        "extInfo": a.ext_info,
+                        "extra": a.extra,
+                        "remains": a.remains,
+                        "zinstantData": a.zinstant_data,
+                        "zinstantMsg": a.zinstant_msg,
                     })
                 })
                 .collect();
@@ -4119,5 +4210,47 @@ mod tests {
         let v2: Value = serde_json::from_str(&c2).unwrap();
         assert_eq!(v2["mentions"][0]["uid"], "-1");
         assert_eq!(v2["mentions"][0]["type"], 1);
+    }
+
+    #[test]
+    fn oa_page_and_group_partitions_normalize_resolve_and_query_without_double_prefix() {
+        assert_eq!(normalize_partition("oa/OA_GID_1"), "OA_GID_1");
+        assert_eq!(normalize_partition("page/PAGE_GID_2"), "PAGE_GID_2");
+        assert_eq!(normalize_partition("group/GRP_GID_3"), "GRP_GID_3");
+
+        let gm = gmap(&[
+            ("OA_GID_1", "555111", "Tiêm chủng Long Châu"),
+            ("GRP_GID_3", "888333", "Nhóm Cư Dân Phú Đông"),
+        ]);
+        let (oa_id, oa_t, oa_n) = resolve_conversation("oa/OA_GID_1", 3, &gm, "MG", "me1");
+        assert_eq!((oa_id.as_str(), oa_t, oa_n.as_str()), ("555111", "oa", "Tiêm chủng Long Châu"));
+
+        let (g_id, g_t, g_n) = resolve_conversation("group/GRP_GID_3", 2, &gm, "MG", "me1");
+        assert_eq!((g_id.as_str(), g_t, g_n.as_str()), ("888333", "group", "Nhóm Cư Dân Phú Đông"));
+
+        let convs = vec![
+            Conversation {
+                conv_id: "oa/OA_GID_1".into(),
+                conv_type: 3,
+                last_ts: 9000,
+                ..Default::default()
+            },
+            Conversation {
+                conv_id: "page/PAGE_GID_2".into(),
+                conv_type: 3,
+                last_ts: 8000,
+                ..Default::default()
+            },
+        ];
+        let (qs, _, _) = build_queries_with_watermarks(
+            &convs,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashMap::new(),
+            10,
+        );
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0].partition, "oa/OA_GID_1", "không được ghép kép thành oneone/oa/...");
+        assert_eq!(qs[1].partition, "page/PAGE_GID_2", "không được ghép kép thành oneone/page/...");
     }
 }

@@ -65,8 +65,11 @@ pub struct AppCore {
     last_status: Arc<Mutex<Value>>,
     /// Mốc `typing_start` cuối theo thread (debounce 4s phía gửi).
     typing_last: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
-    /// Mốc gọi `request_old_messages` gần nhất theo WS cmd (510 = 1:1, 511 = nhóm) để debounce 20s.
+    /// Mốc gọi `request_old_messages` gần nhất theo WS cmd (510 = 1:1, 511 = nhóm, 513/516/518 = OA) để debounce 20s.
     old_msg_req_last: Arc<Mutex<std::collections::HashMap<u16, std::time::Instant>>>,
+    /// Danh sách hàng đợi OA/Page (`cmd`, `subCmd`) mà server cung cấp trong `qCmds` lúc handshake WS
+    /// (vd `513_0`, `516_0`, `518_0`) để có thể kéo bổ sung khi phát hiện tin OA/ZNS mới.
+    pub(crate) oa_ws_queues: Arc<Mutex<Vec<(u16, u8)>>>,
     /// Mốc gọi `request_old_reactions` gần nhất theo WS cmd (610 = 1:1, 611 = nhóm) để debounce 20s.
     old_react_req_last: Arc<Mutex<std::collections::HashMap<u16, std::time::Instant>>>,
     /// Cooldown đồng bộ nền `/api/group/history` theo nhóm (30s) để tránh gọi lặp mỗi chu kỳ 45s.
@@ -135,6 +138,7 @@ impl AppCore {
             last_status: Arc::new(Mutex::new(serde_json::json!({"state": "idle"}))),
             typing_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
             old_msg_req_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            oa_ws_queues: Arc::new(Mutex::new(Vec::new())),
             old_react_req_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
             group_hist_cool: Arc::new(Mutex::new(std::collections::HashMap::new())),
             pending_group_gaps: Arc::new(Mutex::new(std::collections::HashMap::new())),
@@ -232,6 +236,9 @@ impl AppCore {
         }
         if let Ok(mut m) = self.old_msg_req_last.lock() {
             m.clear();
+        }
+        if let Ok(mut q) = self.oa_ws_queues.lock() {
+            q.clear();
         }
         if let Ok(mut m) = self.old_react_req_last.lock() {
             m.clear();
@@ -521,6 +528,63 @@ impl AppCore {
             }
             Err(_) => Ok(serde_json::json!({"sent": false, "cmd": cmd, "reason": "ws đã đóng"})),
         }
+    }
+
+    /// Ghi nhận các queue OA/ZNS (`512..=529`, vd `513_0`, `516_0`, `518_0`) từ handshake `qCmds`.
+    pub(crate) fn set_oa_ws_queues(&self, queues: Vec<(u16, u8)>) {
+        if let Ok(mut slot) = self.oa_ws_queues.lock() {
+            *slot = queues;
+        }
+    }
+
+    /// Yêu cầu server đẩy lại các hàng đợi OA/ZNS đã đăng ký khi phát hiện tin OA mới hoặc
+    /// người dùng làm mới hội thoại OA (debounce 20s mỗi cmd để tránh spam WS).
+    pub fn request_old_oa_messages(&self) -> Result<Value, String> {
+        let tx = {
+            let slot = Self::lock(&self.ws_out)?;
+            slot.clone()
+        };
+        let Some(tx) = tx else {
+            return Ok(serde_json::json!({"sent": 0}));
+        };
+        let queues: Vec<(u16, u8)> = self
+            .oa_ws_queues
+            .lock()
+            .map(|q| q.clone())
+            .unwrap_or_default();
+        let queues = if queues.is_empty() {
+            vec![(513, 0), (516, 0), (518, 0)]
+        } else {
+            queues
+        };
+        let min_interval = std::time::Duration::from_secs(20);
+        let mut sent = 0u32;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        for (cmd, sub) in queues {
+            if let Ok(m) = Self::lock(&self.old_msg_req_last) {
+                if m.get(&cmd).is_some_and(|t| t.elapsed() < min_interval) {
+                    continue;
+                }
+            }
+            let req_id = format!("old_oa_{cmd}_{now_ms}");
+            let body = serde_json::json!({
+                "first": true,
+                "reqId": req_id,
+                "lastId": "0",
+                "preIds": [],
+            })
+            .to_string();
+            if tx.send((cmd, sub, body)).is_ok() {
+                if let Ok(mut m) = Self::lock(&self.old_msg_req_last) {
+                    m.insert(cmd, std::time::Instant::now());
+                }
+                sent += 1;
+            }
+        }
+        Ok(serde_json::json!({"sent": sent}))
     }
 
     pub(crate) fn http_client(&self) -> Result<HttpClient, String> {

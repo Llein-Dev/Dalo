@@ -997,3 +997,278 @@ fn birthday_ecard_and_zinstant_never_flag_as_new_friend() {
     let g_zin = rich_zin.greeting.expect("birthday zinstant greeting");
     assert!(g_zin.is_birthday && !g_zin.is_new_friend);
 }
+
+#[test]
+fn rich_from_content_extracts_sync_multi_attaches_sub_cards() {
+    let content = json!({
+        "title": "SỐT NHẸ, TƯỞNG CẢM CÚM",
+        "description": "Cứu sống bệnh nhân nguy kịch do sốt xuất huyết",
+        "href": "https://oa.zalo.me/longchau/main",
+        "thumb": "https://cdn.zadn.vn/hero.jpg",
+        "attaches": [
+            {
+                "title": "SỐT NHẸ, TƯỞNG CẢM CÚM",
+                "href": "https://oa.zalo.me/longchau/main",
+                "thumb": "https://cdn.zadn.vn/hero.jpg"
+            },
+            {
+                "title": "LONG CHÂU CÓ ĐẦY ĐỦ VẮC XIN PHÒNG SỐT XUẤT HUYẾT",
+                "href": "https://oa.zalo.me/longchau/sub1",
+                "thumb": "https://cdn.zadn.vn/sub1.jpg"
+            },
+            {
+                "title": "GIẢM ĐẾN 80.2% NGUY CƠ MẮC BỆNH",
+                "href": "https://oa.zalo.me/longchau/sub2",
+                "thumb": "https://cdn.zadn.vn/sub2.jpg"
+            },
+            {
+                "title": "ƯU ĐÃI ĐẶC BIỆT: GIẢM NGAY 100K",
+                "href": "https://oa.zalo.me/longchau/sub3",
+                "thumb": "https://cdn.zadn.vn/sub3.jpg"
+            }
+        ]
+    })
+    .to_string();
+
+    let rich = rich_from_content("chat.list.action", &content).expect("decodable OA multi-item");
+    assert!(rich.cards.len() >= 4, "phải giữ cả header lẫn 3 mục con: {:?}", rich.cards);
+    assert!(rich.cards.iter().any(|c| c.title.contains("ĐẦY ĐỦ VẮC XIN") && c.url == "https://oa.zalo.me/longchau/sub1"));
+    assert!(rich.cards.iter().any(|c| c.title.contains("80.2%") && c.url == "https://oa.zalo.me/longchau/sub2"));
+    assert!(rich.cards.iter().any(|c| c.title.contains("GIẢM NGAY 100K") && c.url == "https://oa.zalo.me/longchau/sub3"));
+}
+
+#[test]
+fn rich_from_content_extracts_zns_table_footer_and_phone_button() {
+    let params = json!({
+        "elements": [
+            { "type": "banner", "image_url": "https://cdn.zadn.vn/lc-logo.png" },
+            { "type": "header", "content": "QUÝ KHÁCH ĐÃ ĐẶT LỊCH HẸN THÀNH CÔNG!" },
+            { "type": "text", "content": "Long Châu xác nhận lịch hẹn tiêm chủng của Quý khách như sau:" },
+            {
+                "type": "table",
+                "content": [
+                    { "key": "Mã tiêm chủng:", "value": "LP5370992" },
+                    { "key": "Ngày tiêm chủng:", "value": "14/12/2026" }
+                ]
+            },
+            { "type": "text", "content": "Quý khách lưu ý: Mang theo sổ tiêm chủng." }
+        ],
+        "buttons": [
+            {
+                "title": "Liên hệ Tổng đài",
+                "type": "oa.open.phone",
+                "payload": { "phone_code": "18006928" }
+            }
+        ]
+    })
+    .to_string();
+    let content = json!({ "params": params }).to_string();
+
+    let rich = rich_from_content("chat.webcontent", &content).expect("decodable ZNS card");
+    assert_eq!(rich.title, "QUÝ KHÁCH ĐÃ ĐẶT LỊCH HẸN THÀNH CÔNG!");
+    assert_eq!(rich.banner, "https://cdn.zadn.vn/lc-logo.png");
+    assert!(rich.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Table(rows) if rows.len() == 2 && rows[0].1 == "LP5370992" && rows[1].1 == "14/12/2026"
+    )));
+    assert!(rich.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Button { label, url, .. } if label == "Liên hệ Tổng đài" && url == "tel:18006928"
+    )));
+}
+
+#[test]
+fn parse_zinstant_html_extracts_table_rows() {
+    let html = "<div><h3>Xác nhận</h3><table><tr><td>Mã</td><td>MB-01</td></tr><tr><td>Ngày</td><td>09/12/2026</td></tr></table></div>";
+    let parsed = parse_zinstant_html(html);
+    assert!(parsed.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Table(rows) if rows.len() == 2 && rows[0] == ("Mã".to_string(), "MB-01".to_string())
+    )));
+}
+
+#[test]
+fn rich_from_content_decodes_gzip_base64_zinstant_v2_bundle_data() {
+    use base64::Engine as _;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+
+    let bundle_json = json!({
+        "logo": {
+            "light": "https://cdn.zadn.vn/lc-light.png",
+            "dark": "https://cdn.zadn.vn/lc-dark.png"
+        },
+        "elements": [
+            { "type": "header", "content": "ĐẶT LỊCH THÀNH CÔNG" },
+            {
+                "type": "table",
+                "content": [
+                    { "key": "Mã lịch hẹn:", "value": "LP5370992" },
+                    { "key": "Ngày:", "value": "14/12/2026" }
+                ]
+            },
+            { "type": "text", "content": "Quý khách vui lòng đến đúng giờ." }
+        ],
+        "buttons": [
+            { "title": "Liên hệ Tổng đài", "type": "oa.open.phone", "phone_number": "18006928" }
+        ]
+    })
+    .to_string();
+    let payload = json!({
+        "item": { "zinstantdata_id": "templateId=17175", "data_type": 2, "data_url": "https://zinst-stc.zadn.vn/static/4e/17175/a" },
+        "pcItem": { "zinstantdata_id": "templateId=17175", "data_type": 4, "data_url": "https://zinst-stc.zadn.vn/static/4e/17175/b" },
+        "bundle_data": bundle_json
+    })
+    .to_string();
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(payload.as_bytes()).unwrap();
+    let gz = enc.finish().unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&gz);
+
+    let content = json!({
+        "zinstantData": { "type": 0, "data": b64 },
+        "zinstantMsg": {
+            "type": 27,
+            "customMsg": { "msg": { "vi": "ĐẶT LỊCH THÀNH CÔNG\nXác nhận như sau:" }, "highLightsV2": [] }
+        }
+    })
+    .to_string();
+
+    let rich = rich_from_content("chat.webcontent.v2", &content).expect("decodable v2 gzip bundle");
+    assert!(rich.renderable());
+    assert_eq!(rich.banner, "https://cdn.zadn.vn/lc-light.png");
+    assert_eq!(rich.banner_dark.as_deref(), Some("https://cdn.zadn.vn/lc-dark.png"));
+    assert!(rich.data_url.is_empty(), "generic template data_url phải được tắt khi bundle_data đã đủ dữ liệu");
+    assert!(rich.blocks.iter().any(|b| matches!(b, RichBlock::Table(r) if r.len() == 2)));
+    assert!(rich.blocks.iter().any(|b| matches!(b, RichBlock::Button { url, .. } if url == "tel:18006928")));
+}
+
+#[test]
+fn rich_from_content_decodes_top_level_array_chat_list_action() {
+    let content = json!([
+        {
+            "title": "Bản tin chính",
+            "description": "Tóm tắt",
+            "href": "https://oa.example.vn/main",
+            "thumb": "https://cdn.zadn.vn/main.jpg"
+        },
+        {
+            "title": "Mục con 1",
+            "href": "https://oa.example.vn/sub1",
+            "thumb": "https://cdn.zadn.vn/s1.jpg"
+        },
+        {
+            "title": "Mục con 2",
+            "href": "https://oa.example.vn/sub2",
+            "thumb": "https://cdn.zadn.vn/s2.jpg"
+        }
+    ])
+    .to_string();
+
+    let rich = rich_from_content("chat.list.action", &content).expect("array chat.list.action");
+    assert_eq!(rich.title, "Bản tin chính");
+    assert_eq!(rich.cards.len(), 3);
+    assert_eq!(rich.cards[1].title, "Mục con 1");
+    assert_eq!(rich.cards[2].title, "Mục con 2");
+}
+
+#[test]
+fn rich_from_content_decodes_zns_sections_long_chau_and_mbbank() {
+    use base64::Engine as _;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+
+    let encode_v2 = |bundle_val: Value, fallback_vi: &str| -> String {
+        let payload = json!({
+            "item": { "zinstantdata_id": "templateId=17175", "data_type": 2, "data_url": "https://zinst-stc.zadn.vn/static/4e/17175/a" },
+            "pcItem": { "zinstantdata_id": "templateId=17175", "data_type": 4, "data_url": "https://zinst-stc.zadn.vn/static/4e/17175/b" },
+            "bundle_data": bundle_val.to_string(),
+        })
+        .to_string();
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(payload.as_bytes()).unwrap();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap());
+        json!({
+            "zinstantData": { "type": 0, "data": b64 },
+            "zinstantMsg": { "type": 27, "customMsg": { "msg": { "vi": fallback_vi }, "highLightsV2": [] } }
+        })
+        .to_string()
+    };
+
+    // 1. Long Châu: logo {l, d} + title + p + table [{k, v}] + p + cta (phone)
+    let lc = encode_v2(
+        json!({
+            "oa_id": "307728113",
+            "sections": [
+                { "logo": { "l": "https://stc-oa.zdn.vn/uploads/lc-light.png", "d": "https://stc-oa.zdn.vn/uploads/lc-dark.png" } },
+                { "title": "QUÝ KHÁCH ĐÃ ĐẶT LỊCH HẸN THÀNH CÔNG!" },
+                { "p": "Long Châu xác nhận lịch hẹn tiêm chủng của Quý khách như sau:" },
+                { "table": [
+                    { "k": "Người tiêm chủng:", "v": "Nguyễn Văn A" },
+                    { "k": "Mã tiêm chủng:", "v": "LP5370992" }
+                ] },
+                { "p": "Quý khách lưu ý:<br/>Mang theo sổ tiêm chủng." },
+                { "cta": [
+                    { "type": "button-primary", "text": "Liên hệ Tổng đài", "action": "oa.open.phone", "data": "18006928" }
+                ] }
+            ]
+        }),
+        "QUÝ KHÁCH ĐÃ ĐẶT LỊCH HẸN THÀNH CÔNG!\nLong Châu xác nhận...",
+    );
+    let r_lc = rich_from_content("chat.webcontent.v2", &lc).expect("Long Chau ZNS");
+    assert_eq!(r_lc.logo, "https://stc-oa.zdn.vn/uploads/lc-light.png");
+    assert_eq!(r_lc.logo_dark.as_deref(), Some("https://stc-oa.zdn.vn/uploads/lc-dark.png"));
+    assert_eq!(r_lc.title, "QUÝ KHÁCH ĐÃ ĐẶT LỊCH HẸN THÀNH CÔNG!");
+    assert!(r_lc.data_url.is_empty());
+    assert!(r_lc.blocks.iter().any(|b| matches!(b, RichBlock::Table(rows) if rows.len() == 2 && rows[1].1 == "LP5370992")));
+    assert!(r_lc.blocks.iter().any(|b| matches!(
+        b,
+        RichBlock::Button { label, url, action }
+            if label == "Liên hệ Tổng đài" && url == "tel:18006928" && action.starts_with("zns.primary")
+    )));
+    // Không giữ đoạn fallback thô trùng lặp từ customMsg
+    assert!(!r_lc.blocks.iter().any(|b| matches!(b, RichBlock::Paragraph(p) if p.plain().contains("QUÝ KHÁCH ĐÃ ĐẶT LỊCH HẸN"))));
+
+    // 2. MBBank: slider + title + p có <span class="param">/<b> + table + p + 2 cta (primary + secondary)
+    let mb = encode_v2(
+        json!({
+            "oa_id": "401122334",
+            "sections": [
+                { "slider": { "duration": 3000, "items": [{ "image": "https://stc-oa.zdn.vn/uploads/mb-banner.jpg" }] } },
+                { "title": "+1 cặp vé Golden Disc Awards 2027" },
+                { "p": "Quý khách <span class=\"param\">NGUYEN VAN A</span> (mã: <b>12345</b>) ơi!" },
+                { "table": [
+                    { "k": "Tổng số lượt quay", "v": "Không giới hạn" }
+                ] },
+                { "cta": [
+                    { "type": "button-primary", "text": "Chương trình tặng vé", "action": "action.open.outapp", "data": "https://mbbank.com.vn/promo" },
+                    { "type": "button-secondary", "text": "Độc quyền mua vé sớm", "action": "action.open.inapp", "data_detail": "{\"url\":\"https://mbbank.com.vn/presale\"}" }
+                ] }
+            ]
+        }),
+        "+1 cặp vé Golden Disc Awards 2027",
+    );
+    let r_mb = rich_from_content("chat.webcontent.v2", &mb).expect("MBBank ZNS");
+    assert_eq!(r_mb.banner, "https://stc-oa.zdn.vn/uploads/mb-banner.jpg");
+    assert!(r_mb.blocks.iter().any(|b| match b {
+        RichBlock::Paragraph(inl) => inl.0.iter().any(|sp| sp.bold && sp.text.contains("NGUYEN VAN A"))
+            && inl.0.iter().any(|sp| sp.bold && sp.text.contains("12345")),
+        _ => false,
+    }));
+    let cta_btns: Vec<(&str, &str, &str)> = r_mb
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            RichBlock::Button { label, url, action } => Some((label.as_str(), url.as_str(), action.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cta_btns.len(), 2);
+    assert_eq!(cta_btns[0].0, "Chương trình tặng vé");
+    assert!(cta_btns[0].2.starts_with("zns.primary"));
+    assert_eq!(cta_btns[1].0, "Độc quyền mua vé sớm");
+    assert_eq!(cta_btns[1].1, "https://mbbank.com.vn/presale");
+    assert!(cta_btns[1].2.starts_with("zns.secondary"));
+}

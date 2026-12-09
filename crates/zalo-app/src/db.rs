@@ -4653,7 +4653,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 avatar = CASE WHEN trim(?3) = '' THEN avatar ELSE ?3 END,
                 conv_type = CASE WHEN conv_type IN ('unknown', 'oa') THEN 'user' ELSE conv_type END,
                 updated_at = ?4
-             WHERE id = ?1",
+             WHERE id = ?1 AND conv_type NOT IN ('group', 'cloud')",
             rusqlite::params![id, name.trim(), avatar_clean, now],
         );
     }
@@ -4703,8 +4703,8 @@ fn merge_call_content(old: &str, new: &str) -> String {
             "INSERT INTO conversations (id, name, avatar, conv_type, updated_at)
              VALUES (?1, ?2, ?3, 'user', ?4)
              ON CONFLICT(id) DO UPDATE SET
-                name = CASE WHEN trim(excluded.name) = '' THEN conversations.name ELSE excluded.name END,
-                avatar = CASE WHEN trim(excluded.avatar) = '' THEN conversations.avatar ELSE excluded.avatar END,
+                name = CASE WHEN conversations.conv_type IN ('group', 'cloud') OR trim(excluded.name) = '' THEN conversations.name ELSE excluded.name END,
+                avatar = CASE WHEN conversations.conv_type IN ('group', 'cloud') OR trim(excluded.avatar) = '' THEN conversations.avatar ELSE excluded.avatar END,
                 conv_type = CASE
                     WHEN conversations.conv_type IN ('unknown', 'oa') THEN 'user'
                     ELSE conversations.conv_type END,
@@ -10630,5 +10630,34 @@ mod tests {
             leftover, 0,
             "wipe_all phải dọn sạch reaction_actions, deleted_tombstones và messages_fts"
         );
+    }
+
+    #[test]
+    fn user_conversation_updates_never_overwrite_group_or_cloud_name() {
+        let dir = TempDir::new("guard_group_name");
+        let db = Db::open(&dir.0).expect("open");
+        db.remember_group(
+            "777000111222",
+            "Nhóm Cư Dân Phú Đông Premier",
+            "https://avt/phudong.jpg",
+            52,
+        );
+        db.remember_conversation("999000111", "Cloud của tôi", "", "cloud");
+
+        // Giả lập va chạm ID số: hồ sơ cá nhân cố cập nhật cùng ID với nhóm hoặc Cloud.
+        db.update_existing_user_conversation("777000111222", "User Lạ", "https://avt/stranger.jpg");
+        db.confirm_user_conversation("777000111222", "User Lạ 2", "https://avt/stranger2.jpg");
+        db.update_existing_user_conversation("999000111", "Tên Giả", "https://avt/fake.jpg");
+        db.confirm_user_conversation("999000111", "Tên Giả 2", "https://avt/fake2.jpg");
+
+        let rows = db.conversations();
+        let grp = rows.iter().find(|r| r.id == "777000111222").expect("group row");
+        assert_eq!(grp.name, "Nhóm Cư Dân Phú Đông Premier");
+        assert_eq!(grp.avatar, "https://avt/phudong.jpg");
+        assert_eq!(grp.conv_type, "group");
+
+        let cld = rows.iter().find(|r| r.id == "999000111").expect("cloud row");
+        assert_eq!(cld.name, "Cloud của tôi");
+        assert_eq!(cld.conv_type, "cloud");
     }
 }

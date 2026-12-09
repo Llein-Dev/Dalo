@@ -941,7 +941,7 @@ impl ChatPaneView {
             && matches!(thread.map(|x| x.presence.as_str()), Some("online" | "1"));
 
         let sub = if is_oa {
-            t(lang, "Tài khoản Zalo", "Zalo Official Account").to_string()
+            t(lang, "Tài khoản OA", "Official Account").to_string()
         } else if is_cloud {
             t(lang, "Lưu trữ cá nhân", "Personal Cloud").to_string()
         } else if is_group {

@@ -323,6 +323,7 @@ impl AppCore {
         let mut group_tip_ts: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
         let mut had_new_1v1 = false;
+        let mut had_new_oa = false;
         if let Ok(p) = preload_res {
             if let Some(arr) = p
                 .get("data")
@@ -367,6 +368,20 @@ impl AppCore {
                         .flatten()
                         .map(|m| (m.clone(), false, true)),
                 )
+                .chain(
+                    p.pointer("/data/oaMsgs")
+                        .and_then(|x| x.as_array())
+                        .into_iter()
+                        .flatten()
+                        .map(|m| (m.clone(), false, true)),
+                )
+                .chain(
+                    p.pointer("/data/znsMsgs")
+                        .and_then(|x| x.as_array())
+                        .into_iter()
+                        .flatten()
+                        .map(|m| (m.clone(), false, true)),
+                )
                 .collect();
             if !preload_msgs.is_empty() {
                 let core_pre = self.clone();
@@ -384,7 +399,8 @@ impl AppCore {
                 })
                 .await
                 .map_err(|e| e.to_string())?;
-                let Some((pre_unread, pre_last, new_gaps, pre_tips, new_1v1)) = ingested else {
+                let Some((pre_unread, pre_last, new_gaps, pre_tips, new_1v1, new_oa)) = ingested
+                else {
                     return Err("phiên đã thay đổi".into());
                 };
                 for tid in pre_unread {
@@ -393,6 +409,7 @@ impl AppCore {
                 last_by_thread.extend(pre_last);
                 group_tip_ts.extend(pre_tips);
                 had_new_1v1 = new_1v1;
+                had_new_oa = new_oa;
                 if !new_gaps.is_empty() {
                     if let Ok(mut map) = self.pending_group_gaps.lock() {
                         for (gid, prev_ts) in new_gaps {
@@ -406,11 +423,15 @@ impl AppCore {
         // Silent catchup:
         // - Nếu 1:1 có tin mới hơn mốc SQLite cục bộ -> kích hoạt kéo hàng đợi WS 510 (debounce 20s)
         //   để lấp mọi tin chưa về qua push mà không cần xác nhận trên điện thoại.
+        // - Nếu OA có tin mới hơn mốc cục bộ -> kích hoạt kéo bổ sung các hàng đợi OA WS (513/516/518).
         // - Nếu nhóm đang có khoảng trống trong `pending_group_gaps` -> kéo ngầm `/api/group/history`
         //   tối đa 5 nhóm mới nhất mỗi chu kỳ; CHỈ xoá khỏi `pending_group_gaps` khi `sync_group_history_catchup`
         //   thực sự hoàn tất, để nhóm #6..N tự động được bù đầy đủ ở chu kỳ kế tiếp mà không bị tin ngọn che lấp!
         if had_new_1v1 {
             let _ = self.request_old_messages(false);
+        }
+        if had_new_oa {
+            let _ = self.request_old_oa_messages();
         }
         let pending_snapshot: Vec<(String, i64)> = self
             .pending_group_gaps
@@ -526,32 +547,55 @@ impl AppCore {
                 }
             }
         }
-        // Giải mã mọi `globalId` 32 ký tự còn sót trong SQLite (OA chưa kết bạn
-        // như Báo Mới, Nạp Điện Thoại; Cloud `My Documents` / `send2me_id`; người
-        // lạ từ sync-v2) qua `GET /api/gid/decrypt` + `getprofiles/v2` rồi di trú
-        // về `uid` số trước khi gộp danh sách hội thoại.
-        let unresolved_gids: Vec<String> = self
-            .db
-            .conversations()
-            .into_iter()
-            .filter(|r| looks_like_global_id(&r.id))
-            .map(|r| r.id)
-            .collect();
+        // Giải mã mọi `globalId` 32 ký tự còn sót trong SQLite (nhóm, OA chưa kết bạn,
+        // Cloud `My Documents`, người lạ từ sync-v2) qua `GET /api/gid/decrypt` rồi di trú
+        // về ID số trước khi gộp danh sách hội thoại.
+        // QUAN TRỌNG: Tách riêng nhóm (`conv_type == "group"`) để gọi `group_infos_bulk`
+        // (getmg-v2), TUYỆT ĐỐI KHÔNG truyền ID nhóm vào `user_profiles_bulk` (getprofiles/v2)
+        // vì không gian ID số nhóm và cá nhân độc lập nhau — gọi nhầm sẽ ghi đè tên nhóm thành tên user lạ!
+        let mut unresolved_group_gids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut unresolved_gids: Vec<String> = Vec::new();
+        for r in self.db.conversations() {
+            if looks_like_global_id(&r.id) {
+                if r.conv_type == "group" {
+                    unresolved_group_gids.insert(r.id.clone());
+                }
+                unresolved_gids.push(r.id);
+            }
+        }
         if !unresolved_gids.is_empty() {
             let dec = self.decrypt_global_ids(&unresolved_gids).await;
             if !self.check_session_guard(&guard) {
                 return Err("phiên đã thay đổi".into());
             }
             if !dec.is_empty() {
-                let dec_pairs: Vec<(String, String, String)> = dec
-                    .iter()
-                    .map(|(gid, uid)| (gid.clone(), uid.clone(), String::new()))
-                    .collect();
+                let mut dec_group_ids: Vec<String> = Vec::new();
+                let mut dec_user_uids: Vec<String> = Vec::new();
+                let mut dec_pairs: Vec<(String, String, String)> = Vec::with_capacity(dec.len());
+                for (gid, uid) in dec {
+                    if unresolved_group_gids.contains(&gid) || self.is_group(&uid) {
+                        if !dec_group_ids.iter().any(|x| x == &uid) {
+                            dec_group_ids.push(uid.clone());
+                        }
+                    } else if !dec_user_uids.iter().any(|x| x == &uid) {
+                        dec_user_uids.push(uid.clone());
+                    }
+                    dec_pairs.push((gid, uid, String::new()));
+                }
                 self.db.migrate_global_ids(&dec_pairs, &me_global);
-                let dec_uids: Vec<String> = dec.into_values().collect();
-                let _ = self.user_profiles_bulk(&dec_uids).await;
-                if !self.check_session_guard(&guard) {
-                    return Err("phiên đã thay đổi".into());
+                if !dec_group_ids.is_empty() {
+                    self.db.merge_group_ids(&dec_group_ids);
+                    let _ = self.group_infos_bulk(&dec_group_ids).await;
+                    if !self.check_session_guard(&guard) {
+                        return Err("phiên đã thay đổi".into());
+                    }
+                }
+                if !dec_user_uids.is_empty() {
+                    let _ = self.user_profiles_bulk(&dec_user_uids).await;
+                    if !self.check_session_guard(&guard) {
+                        return Err("phiên đã thay đổi".into());
+                    }
                 }
             }
         }
@@ -645,11 +689,79 @@ impl AppCore {
             }
         }
         // Backfill tên nhóm còn thiếu ("Nhóm <id>"/fallback id) qua getmg-v2,
-        // và backfill tên người dùng/người lạ ("Người dùng …xxxx") qua
-        // `/api/social/friend/getprofiles/v2` + fallback sender trong DB.
+        // và tự chữa lành đúng 1 lần các nhóm `derived` (ngoài 5 trang getlg/v3) từng bị
+        // `user_profiles_bulk` phiên bản cũ ghi đè tên user lạ lên tên nhóm.
         enrich_missing_group_names(self, &mut out).await;
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
+        }
+        if self.db.setting("group_names_healed_v1").as_deref() != Some("1") {
+            let derived_gids: Vec<String> = out
+                .iter()
+                .filter(|t| {
+                    t.get("group").and_then(Value::as_bool).unwrap_or(false)
+                        && t.get("derived").and_then(Value::as_bool).unwrap_or(false)
+                })
+                .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::trim))
+                .filter(|id| !id.is_empty() && !looks_like_global_id(id))
+                .map(str::to_string)
+                .collect();
+            if !derived_gids.is_empty() {
+                let infos = self.group_infos_bulk(&derived_gids).await;
+                if !self.check_session_guard(&guard) {
+                    return Err("phiên đã thay đổi".into());
+                }
+                let gmap_heal: std::collections::HashMap<&str, &Value> = infos
+                    .iter()
+                    .filter_map(|g| {
+                        let id = g.get("id").and_then(Value::as_str)?;
+                        (!id.is_empty()).then_some((id, g))
+                    })
+                    .collect();
+                if !gmap_heal.is_empty() {
+                    for t in out.iter_mut() {
+                        let id = t.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        let Some(g) = gmap_heal.get(id.as_str()) else {
+                            continue;
+                        };
+                        let name = g.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                        if !name.is_empty() {
+                            t["name"] = json!(name);
+                        }
+                        let avatar = g.get("avatar").and_then(Value::as_str).unwrap_or("");
+                        if !avatar.is_empty()
+                            && t.get("avatar")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .is_empty()
+                        {
+                            t["avatar"] = json!(avatar);
+                        }
+                        if let Some(avs) = g
+                            .get("memberAvatars")
+                            .and_then(Value::as_array)
+                            .filter(|a| !a.is_empty())
+                        {
+                            let has_avs = t
+                                .get("memberAvatars")
+                                .and_then(Value::as_array)
+                                .map(|a| !a.is_empty())
+                                .unwrap_or(false);
+                            if !has_avs {
+                                t["memberAvatars"] = json!(avs);
+                            }
+                        }
+                        let total = g.get("total").and_then(Value::as_i64).unwrap_or(0);
+                        if total > 0 {
+                            t["member"] = json!(total);
+                        }
+                    }
+                    self.db.set_setting("group_names_healed_v1", "1");
+                }
+            } else {
+                self.db.set_setting("group_names_healed_v1", "1");
+            }
         }
         enrich_missing_user_names(self, &mut out).await;
         if !self.check_session_guard(&guard) {
@@ -779,6 +891,15 @@ impl AppCore {
             eprintln!("[chat] requestOldMessages {thread_id}: {e}");
         }
         if !is_group {
+            // Với hội thoại OA / ZNS: đồng thời kéo bổ sung các queue OA WS (513/516/518) có debounce 20s.
+            let is_oa_thread = self
+                .db
+                .conversations()
+                .into_iter()
+                .any(|c| c.id == thread_id && c.conv_type == "oa");
+            if is_oa_thread {
+                let _ = self.request_old_oa_messages();
+            }
             return Ok(false);
         }
         self.sync_group_history_once(thread_id, limit).await
@@ -4818,7 +4939,10 @@ impl AppCore {
                             send2me_id_found = Some(uid.clone());
                         }
                         if !name.is_empty() && name != uid {
-                            let mode = if is_cloud {
+                            let mode = if self.is_group(&uid) {
+                                // Không bao giờ để hồ sơ cá nhân ghi đè lên hội thoại nhóm có ID số trùng.
+                                FriendConvMode::None
+                            } else if is_cloud {
                                 FriendConvMode::Cloud
                             } else if is_oa {
                                 FriendConvMode::Oa
@@ -8003,8 +8127,8 @@ fn batch_persist_friend_identities(
                 "INSERT INTO conversations (id, name, avatar, conv_type, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(id) DO UPDATE SET
-                    name = CASE WHEN trim(excluded.name) = '' THEN conversations.name ELSE excluded.name END,
-                    avatar = CASE WHEN trim(excluded.avatar) = '' THEN conversations.avatar ELSE excluded.avatar END,
+                    name = CASE WHEN conversations.conv_type = 'group' OR trim(excluded.name) = '' THEN conversations.name ELSE excluded.name END,
+                    avatar = CASE WHEN conversations.conv_type = 'group' OR trim(excluded.avatar) = '' THEN conversations.avatar ELSE excluded.avatar END,
                     conv_type = CASE
                         WHEN excluded.conv_type = 'unknown' THEN conversations.conv_type
                         WHEN excluded.conv_type = 'cloud' AND conversations.conv_type IN ('unknown', 'user') THEN 'cloud'
@@ -8022,7 +8146,7 @@ fn batch_persist_friend_identities(
                     avatar = CASE WHEN trim(?3) = '' THEN avatar ELSE ?3 END,
                     conv_type = CASE WHEN conv_type IN ('unknown', 'oa') THEN 'user' ELSE conv_type END,
                     updated_at = ?4
-                 WHERE id = ?1",
+                 WHERE id = ?1 AND conv_type NOT IN ('group', 'cloud')",
             )
             .ok();
         for e in entries {
@@ -8132,6 +8256,7 @@ type PreloadIngestResult = (
     std::collections::HashMap<String, i64>,
     std::collections::HashMap<String, i64>,
     bool,
+    bool,
 );
 
 /// Nạp toàn bộ danh sách tin `preloadconvers/get-last-msgs` trên luồng `spawn_blocking`:
@@ -8158,6 +8283,7 @@ fn ingest_preload_messages_blocking(
     let mut group_tip_ts: std::collections::HashMap<String, i64> =
         std::collections::HashMap::new();
     let mut had_new_1v1 = false;
+    let mut had_new_oa = false;
     let mut discovered_groups: Vec<String> = Vec::new();
     let mut user_ops: Vec<FriendDbEntry> = Vec::new();
     let mut conv_last_ops: Vec<(String, String, String, i64, String, String, bool)> = Vec::new();
@@ -8271,7 +8397,9 @@ fn ingest_preload_messages_blocking(
                         }
                     })
                     .or_insert(ts);
-            } else if !*force_oa {
+            } else if *force_oa {
+                had_new_oa = true;
+            } else {
                 had_new_1v1 = true;
             }
         }
@@ -8478,6 +8606,7 @@ fn ingest_preload_messages_blocking(
         new_group_gaps,
         group_tip_ts,
         had_new_1v1,
+        had_new_oa,
     ))
 }
 

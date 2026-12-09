@@ -109,6 +109,8 @@ pub enum RichBlock {
     Image { url: String, alt: String },
     Button { label: String, url: String, action: String },
     List(Vec<RichInline>),
+    /// Bảng thông tin key-value (thẻ ZNS / OA xác nhận lịch hẹn, giao dịch, ưu đãi).
+    Table(Vec<(String, String)>),
 }
 
 /// Liên kết phụ (không phải nút) thu từ `href`/`<a>`.
@@ -200,7 +202,11 @@ pub fn text_looks_new_friend(s: &str) -> bool {
 pub struct RichMessage {
     pub title: String,
     pub subtitle: String,
-    /// Ảnh banner sáng (CSS `content: url(...)` hoặc bundle_data).
+    /// Logo thương hiệu ngang ở góc trên thẻ ZNS (`sections[].logo.l`).
+    pub logo: String,
+    /// Biến thể tối của logo thương hiệu (`sections[].logo.d`).
+    pub logo_dark: Option<String>,
+    /// Ảnh banner sáng (CSS `content: url(...)` hoặc bundle_data/slider).
     pub banner: String,
     /// Biến thể dark của banner (`--theme-dark`), nếu template khai báo.
     pub banner_dark: Option<String>,
@@ -220,6 +226,7 @@ impl RichMessage {
     pub fn is_empty(&self) -> bool {
         self.title.is_empty()
             && self.subtitle.is_empty()
+            && self.logo.is_empty()
             && self.banner.is_empty()
             && self.blocks.is_empty()
             && self.links.is_empty()
@@ -237,6 +244,7 @@ impl RichMessage {
     pub fn renderable(&self) -> bool {
         !(self.title.is_empty()
             && self.subtitle.is_empty()
+            && self.logo.is_empty()
             && self.banner.is_empty()
             && self.blocks.is_empty()
             && self.links.is_empty()
@@ -328,16 +336,75 @@ fn deep_decode_at(value: &Value, depth: usize) -> Value {
     }
 }
 
-/// Parse `content` thô (string JSON/escape) rồi deep decode; `None` nếu kết
-/// quả không phải object.
+/// Parse `content` thô (string JSON/escape) rồi deep decode.
+/// Hỗ trợ cả gốc là Object lẫn gốc là Array (`chat.list.action` dạng `[header, item1, item2...]`).
 pub fn decode_content(content: &str) -> Option<Value> {
     let root = parse_jsonish(content)?;
     let root = deep_decode(&root);
-    if root.is_object() {
-        Some(root)
-    } else {
-        None
+    match root {
+        Value::Object(_) => Some(root),
+        Value::Array(items) if !items.is_empty() => {
+            let mut map = items
+                .first()
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            map.insert("attaches".to_string(), Value::Array(items));
+            Some(Value::Object(map))
+        }
+        _ => None,
     }
+}
+
+/// Giải mã trường `zinstantData.data` dạng `base64(gzip/zlib(JSON))` của `chat.webcontent.v2`
+/// (chứa `item`, `pcItem`, và `bundle_data` cho các thẻ ZNS như Long Châu, MBBank...).
+fn decode_zinstant_data_blob(zin_data: &Value) -> Value {
+    let raw_str = match zin_data {
+        Value::Object(m) => m.get("data").and_then(Value::as_str),
+        Value::String(s) => Some(s.as_str()),
+        _ => None,
+    };
+    let Some(s) = raw_str.map(str::trim).filter(|s| s.len() >= 12) else {
+        return Value::Null;
+    };
+    use base64::Engine as _;
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD
+        .decode(s)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(s))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(s))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s))
+    else {
+        return Value::Null;
+    };
+    let unpacked: Vec<u8> = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        if flate2::read::GzDecoder::new(bytes.as_slice())
+            .read_to_end(&mut out)
+            .is_ok()
+        {
+            out
+        } else {
+            return Value::Null;
+        }
+    } else if bytes.len() >= 2 && bytes[0] == 0x78 && matches!(bytes[1], 0x01 | 0x9c | 0xda) {
+        use std::io::Read as _;
+        let mut out = Vec::new();
+        if flate2::read::ZlibDecoder::new(bytes.as_slice())
+            .read_to_end(&mut out)
+            .is_ok()
+        {
+            out
+        } else {
+            return Value::Null;
+        }
+    } else {
+        bytes
+    };
+    serde_json::from_slice::<Value>(&unpacked)
+        .ok()
+        .map(|v| deep_decode(&v))
+        .unwrap_or(Value::Null)
 }
 
 fn as_str(v: Option<&Value>) -> Option<&str> {
@@ -437,7 +504,28 @@ pub fn sanitize_url(raw: &str) -> Option<String> {
     Some(String::from(parsed))
 }
 
-/// `data-click-data` có thể là URL trần hoặc JSON escape chứa url/href.
+/// Chuẩn hoá số điện thoại thành `tel:<digits>` an toàn cho nút `oa.open.phone`.
+pub fn sanitize_tel_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let body = trimmed
+        .strip_prefix("tel:")
+        .or_else(|| trimmed.strip_prefix("TEL:"))
+        .unwrap_or(trimmed)
+        .trim();
+    let cleaned: String = body
+        .chars()
+        .filter(|c| c.is_ascii_digit() || *c == '+')
+        .collect();
+    if cleaned.chars().filter(|c| c.is_ascii_digit()).count() < 4 {
+        return None;
+    }
+    Some(format!("tel:{cleaned}"))
+}
+
+/// `data-click-data` có thể là URL trần hoặc JSON escape chứa url/href/phone.
 fn click_data_url(raw: &str) -> Option<String> {
     if starts_like_json(raw) {
         let v = deep_decode(&Value::String(raw.to_string()));
@@ -446,17 +534,33 @@ fn click_data_url(raw: &str) -> Option<String> {
                 return Some(s);
             }
         }
+        if let Some(ph) = find_key_string(&v, &["phone_code", "phone", "phoneNumber", "tel"], 0) {
+            if let Some(tel) = sanitize_tel_url(&ph) {
+                return Some(tel);
+            }
+        }
+    }
+    if raw.trim().to_ascii_lowercase().starts_with("tel:") {
+        return sanitize_tel_url(raw);
     }
     sanitize_url(raw)
 }
 
 /// URL từ value JSON của key click: sau deep_decode, `data-click-data` có thể
-/// đã trở thành object `{url:...}` thay vì chuỗi escape.
+/// đã trở thành object `{url:...}` hoặc `{phone_code:...}` thay vì chuỗi escape.
 fn extract_url_candidate(v: Option<&Value>) -> Option<String> {
     match v? {
         Value::String(s) => click_data_url(s),
-        Value::Object(_) => find_key_string(v?, &["url", "href", "link", "targetUrl", "dataUrl"], 0)
-            .and_then(|s| sanitize_url(&s)),
+        Value::Object(_) => {
+            if let Some(u) =
+                find_key_string(v?, &["url", "href", "link", "targetUrl", "dataUrl"], 0)
+                    .and_then(|s| sanitize_url(&s))
+            {
+                return Some(u);
+            }
+            find_key_string(v?, &["phone_code", "phone", "phoneNumber", "tel"], 0)
+                .and_then(|s| sanitize_tel_url(&s))
+        }
         _ => None,
     }
 }
@@ -667,24 +771,34 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
     let msg_type = msg_type.trim().to_lowercase();
 
     // Layer lookup (sau deep decode, mọi string lồng đã là object):
-    // gốc → params → customMsg → item → bundle_data → zinstantMsg → zinstantData.
+    // gốc → params → zinstantMsg → zinstantData (giải mã base64+gzip nếu có) → customMsg → item → bundle_data.
     let params = field_val(&[&root], "params")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let custom = field_val(&[&root, &params], "customMsg")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let item = field_val(&[&root, &params, &custom], "item")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let bundle = field_val(&[&root, &params, &item], "bundle_data")
-        .or_else(|| field_val(&[&root, &params], "bundleData"))
         .cloned()
         .unwrap_or(Value::Null);
     let zin_msg = field_val(&[&root, &params], "zinstantMsg")
         .cloned()
         .unwrap_or(Value::Null);
     let zin_data = field_val(&[&root, &params], "zinstantData")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let zin_unpacked = decode_zinstant_data_blob(&zin_data);
+    let custom = field_val(&[&root, &params, &zin_msg, &zin_unpacked], "customMsg")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let item = field_val(&[&root, &params, &custom, &zin_unpacked], "item")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let bundle = field_val(&[&root, &params, &item, &zin_unpacked, &zin_data], "bundle_data")
+        .or_else(|| field_val(&[&root, &params, &zin_unpacked, &zin_data], "bundleData"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let ext_info = field_val(&[&root, &params], "extInfo")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let remains = field_val(&[&root, &params], "remains")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let extra_val = field_val(&[&root, &params], "extra")
         .cloned()
         .unwrap_or(Value::Null);
 
@@ -796,16 +910,28 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
     .and_then(|v| sanitize_url(&v));
 
     // ZInstant: ưu tiên `pcItem.data_url` (HTML cho PC, `data_type: 4`) trước `item.data_url` (FlatBuffers mobile).
-    let pc_item = field_val(&[&root, &params, &custom], "pcItem")
+    let pc_item = field_val(&[&root, &params, &custom, &zin_unpacked], "pcItem")
         .cloned()
         .unwrap_or(Value::Null);
-    rich.data_url = find_key_string(&pc_item, &["data_url", "dataUrl"], 0)
-        .or_else(|| find_key_string(&root, &["data_url", "dataUrl"], 0))
+    rich.data_url = find_key_string(&pc_item, &["data_url", "dataUrl", "zinstantUrl", "htmlUrl"], 0)
+        .or_else(|| find_key_string(&zin_unpacked, &["data_url", "dataUrl", "zinstantUrl", "htmlUrl"], 0))
+        .or_else(|| find_key_string(&root, &["data_url", "dataUrl", "zinstantUrl", "htmlUrl"], 0))
         .unwrap_or_default();
+    let zinstant_id = field(
+        &[&pc_item, &item, &zin_unpacked, &root, &params],
+        &["zinstantdata_id", "zinstantDataId"],
+    )
+    .unwrap_or_default();
     let template_id = find_key_string(&root, &["templateId", "template_id"], 0)
-        .or_else(|| field(&[&zin_data], &["templateId"]))
-        .unwrap_or_default();
-    let zinstant_id = field(&[&item, &root, &params], &["zinstantdata_id", "zinstantDataId"])
+        .or_else(|| find_key_string(&zin_unpacked, &["templateId", "template_id"], 0))
+        .or_else(|| field(&[&zin_data, &bundle], &["templateId", "template_id"]))
+        .or_else(|| {
+            zinstant_id
+                .strip_prefix("templateId=")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .unwrap_or_default();
     let bundle_friend_uid = field(&[&bundle], &["friend_uid", "friendUid"]).unwrap_or_default();
 
@@ -912,17 +1038,107 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
         rich.oa = Some(oa);
     }
 
-    // Danh sách action → Button blocks. `cta` của bundle_data (object/array/
+    // Thẻ OA / ZNS v2 (`bundle_data.sections[]` gồm logo/slider/title/p/p_effect/table/cta/otp):
+    // khi `sections[]` dựng được nội dung có cấu trúc thật, bỏ đoạn preview rút gọn từ
+    // `zinstantMsg.customMsg` để không lặp lại 2 dòng đầu trước tiêu đề/bảng thật.
+    let mut parsed_zns_sections = false;
+    if !is_action_list {
+        let zns_sections = field_val(&[&bundle, &zin_unpacked, &params, &root], "sections")
+            .and_then(Value::as_array)
+            .filter(|arr| {
+                arr.iter().any(|item| {
+                    item.as_object().is_some_and(|m| {
+                        m.contains_key("logo")
+                            || m.contains_key("slider")
+                            || m.contains_key("p")
+                            || m.contains_key("p_effect")
+                            || m.contains_key("table")
+                            || m.contains_key("cta")
+                            || m.contains_key("otp")
+                            || m.contains_key("rating")
+                    })
+                })
+            });
+        if let Some(secs) = zns_sections {
+            let mut zns_rich = RichMessage::default();
+            collect_zns_sections(secs, &mut zns_rich);
+            if !zns_rich.title.is_empty()
+                || !zns_rich.logo.is_empty()
+                || !zns_rich.banner.is_empty()
+                || !zns_rich.blocks.is_empty()
+            {
+                parsed_zns_sections = true;
+                rich.blocks = zns_rich.blocks;
+                if !zns_rich.title.is_empty() {
+                    rich.title = zns_rich.title;
+                }
+                if !zns_rich.logo.is_empty() {
+                    rich.logo = zns_rich.logo;
+                }
+                if zns_rich.logo_dark.is_some() {
+                    rich.logo_dark = zns_rich.logo_dark;
+                }
+                if !zns_rich.banner.is_empty() {
+                    rich.banner = zns_rich.banner;
+                }
+                if zns_rich.banner_dark.is_some() {
+                    rich.banner_dark = zns_rich.banner_dark;
+                }
+                for l in zns_rich.links {
+                    if !rich.links.iter().any(|x| x.url == l.url) {
+                        rich.links.push(l);
+                    }
+                }
+                // Vỏ template `17175`/`17230` dùng chung cho mọi OA — đã render đủ từ `bundle_data.sections[]`.
+                rich.data_url.clear();
+            }
+        }
+    }
+
+    // Thẻ OA / ZNS có cấu trúc `elements[]`, `components[]`, `table` / `rows` / `fields` (xác nhận lịch hẹn,
+    // giao dịch, khuyến mãi như Long Châu, MBBank...): đọc trước các nút hành động để giữ thứ tự tự nhiên.
+    if !is_action_list && !parsed_zns_sections {
+        for layer in [
+            &params,
+            &bundle,
+            &zin_unpacked,
+            &item,
+            &custom,
+            &zin_msg,
+            &zin_data,
+            &ext_info,
+            &remains,
+            &extra_val,
+            &root,
+        ] {
+            collect_oa_structured_elements(layer, &mut rich);
+        }
+    }
+
+    // Danh sách action → Button blocks. `cta`/`ctas` của bundle_data (object/array/
     // URL trần) cũng là nút bấm của thẻ.
     for key in [
         "actions",
         "actionList",
         "actionlist",
         "buttons",
+        "ctas",
         "suggestedActions",
         "cta",
     ] {
-        for layer in [&params, &bundle, &item, &custom, &zin_msg, &zin_data, &root] {
+        for layer in [
+            &params,
+            &bundle,
+            &zin_unpacked,
+            &item,
+            &custom,
+            &zin_msg,
+            &zin_data,
+            &ext_info,
+            &remains,
+            &extra_val,
+            &root,
+        ] {
             match field_val(&[layer], key) {
                 Some(Value::Array(arr)) => {
                     for entry in arr {
@@ -948,7 +1164,6 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
     let thumb = ["thumb", "image", "imageUrl"]
         .iter()
         .find_map(|k| field(&[&root, &item, &bundle, &params], &[*k]).and_then(|v| sanitize_url(&v)));
-    let has_text = !rich.blocks.is_empty() || !rich.title.is_empty() || !rich.subtitle.is_empty();
     if !is_action_list {
         if let Some(url) = href.clone() {
             if !rich.title.is_empty() || !rich.subtitle.is_empty() || thumb.is_some() {
@@ -969,26 +1184,52 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
     // `items` kiểu danh sách thẻ (OA multi-card).
     if let Some(arr) = field_val(&[&params, &bundle, &root], "items").and_then(Value::as_array) {
         for it in arr {
-            let t = field(&[it], &["title", "name"]).unwrap_or_default();
-            let d = field(&[it], &["description", "desc"]).unwrap_or_default();
-            let u = ["href", "url", "link"]
-                .iter()
-                .find_map(|k| field(&[it], &[*k]).and_then(|v| sanitize_url(&v)))
-                .unwrap_or_default();
-            let img = ["thumb", "image", "imageUrl", "iconUrl"]
-                .iter()
-                .find_map(|k| field(&[it], &[*k]).and_then(|v| sanitize_url(&v)))
-                .unwrap_or_default();
-            if t.is_empty() && d.is_empty() && u.is_empty() {
-                continue;
-            }
-            rich.cards.push(RichCard {
-                title: t,
-                description: d,
-                url: u,
-                image: img,
-            });
+            push_oa_card_or_button(it, &mut rich);
         }
+    }
+
+    // `attaches[]` từ `sync-v2` (OA broadcast nhiều bài như 1 bài chính + 3 dòng con bên dưới,
+    // hoặc thẻ ZNS có nhiều thành phần đính kèm): `attaches[0]` đã nằm ở top-level nên chỉ bỏ
+    // qua phần tử trùng hoàn toàn với header chính, giữ đủ các mục con `attaches[1..]`.
+    if !is_action_list {
+        if let Some(arr) = field_val(&[&root, &params], "attaches").and_then(Value::as_array) {
+            for (idx, att) in arr.iter().enumerate() {
+                if let Some(att_params) = att.get("params") {
+                    collect_oa_structured_elements(att_params, &mut rich);
+                }
+                for sub_key in ["extInfo", "remains", "extra", "zinstantData", "zinstantMsg"] {
+                    if let Some(sub_v) = att.get(sub_key) {
+                        collect_oa_structured_elements(sub_v, &mut rich);
+                    }
+                }
+                if idx == 0 {
+                    // `attaches[0]` đã được ánh xạ vào title/subtitle/banner/href ở top-level;
+                    // chỉ kiểm tra thêm nút hành động nếu có trong `attaches[0]`.
+                    if let Some(btns) = att.get("buttons").and_then(Value::as_array) {
+                        for b in btns {
+                            push_action_button(b, &mut rich.blocks);
+                        }
+                    }
+                    continue;
+                }
+                push_oa_card_or_button(att, &mut rich);
+            }
+        }
+    }
+
+    let has_text = !rich.blocks.is_empty() || !rich.title.is_empty() || !rich.subtitle.is_empty();
+
+    // Với ZNS `chat.webcontent.v2` có `bundle_data` giải mã từ `zinstantData.data`,
+    // `pcItem.data_url` (vd `templateId=17175`/`17230`) là vỏ template dùng chung cho nhiều OA khác nhau.
+    // Khi `bundle_data` đã trích đủ nội dung có cấu trúc (bảng, nút, thẻ con), không hydrate vỏ chung đó
+    // để tránh ghi đè dữ liệu thật bằng khung template rỗng.
+    let has_structured_bundle = !zin_unpacked.is_null()
+        && rich
+            .blocks
+            .iter()
+            .any(|b| matches!(b, RichBlock::Table(_) | RichBlock::Button { .. }));
+    if has_structured_bundle {
+        rich.data_url.clear();
     }
 
     // Không decodable gì → None (giữ fallback text hiện hữu của caller).
@@ -1049,9 +1290,18 @@ fn push_action_button(entry: &Value, blocks: &mut Vec<RichBlock>) {
         "data-click-data",
         "dataClickData",
         "clickData",
+        "payload",
+        "default_action",
+        "data",
+        "content",
     ]
     .iter()
     .find_map(|k| extract_url_candidate(obj.get(*k)).filter(|u| !is_static_asset_url(u)))
+    .or_else(|| {
+        ["phone_code", "phone_number", "phoneNumber", "phone", "tel", "hotline"]
+            .iter()
+            .find_map(|k| as_scalar(obj.get(*k)).and_then(|s| sanitize_tel_url(&s)))
+    })
     .unwrap_or_default();
     let action = [
         "action",
@@ -1091,6 +1341,656 @@ fn push_action_button(entry: &Value, blocks: &mut Vec<RichBlock>) {
         return;
     }
     blocks.push(RichBlock::Button { label, url, action });
+}
+
+/// Đọc 1 mục con trong `items[]` / `attaches[1..]` thành `RichCard` hoặc `RichBlock::Button`
+/// (chống trùng tiêu đề + URL).
+fn push_oa_card_or_button(it: &Value, rich: &mut RichMessage) {
+    let t = collapse_ws(
+        &field(&[it], &["title", "name", "label", "text", "content"]).unwrap_or_default(),
+    );
+    let d = collapse_ws(&field(&[it], &["description", "desc", "subtitle"]).unwrap_or_default());
+    let u = [
+        "href",
+        "url",
+        "link",
+        "targetUrl",
+        "default_action",
+        "clickData",
+        "payload",
+        "params",
+    ]
+    .iter()
+    .find_map(|k| extract_url_candidate(it.get(*k)).filter(|u| !is_static_asset_url(u)))
+    .unwrap_or_default();
+    let img = ["thumb", "image", "image_url", "imageUrl", "iconUrl", "icon"]
+        .iter()
+        .find_map(|k| field(&[it], &[*k]).and_then(|v| sanitize_url(&v)))
+        .unwrap_or_default();
+    let act = field(&[it], &["action", "type", "actionType"]).unwrap_or_default();
+    let act_low = act.to_ascii_lowercase();
+    let looks_btn = img.is_empty()
+        && d.is_empty()
+        && (u.starts_with("tel:")
+            || act_low.contains("open.phone")
+            || act_low.contains("query.")
+            || act_low.contains("open.sms")
+            || act_low == "button");
+    if looks_btn {
+        if !t.is_empty() || !u.is_empty() {
+            push_action_button(
+                &Value::Object({
+                    let mut m = Map::new();
+                    m.insert("label".into(), Value::String(t));
+                    if !u.is_empty() {
+                        m.insert("url".into(), Value::String(u));
+                    }
+                    if !act.is_empty() {
+                        m.insert("action".into(), Value::String(act));
+                    }
+                    m
+                }),
+                &mut rich.blocks,
+            );
+        }
+        return;
+    }
+    if t.is_empty() && d.is_empty() && u.is_empty() && img.is_empty() {
+        return;
+    }
+    if rich
+        .cards
+        .iter()
+        .any(|c| c.title == t && c.url == u && c.image == img && c.description == d)
+    {
+        return;
+    }
+    rich.cards.push(RichCard {
+        title: t,
+        description: d,
+        url: u,
+        image: img,
+    });
+}
+
+/// Rút một bảng key-value (`[{key, value}]` / `[{label, value}]` / `[{title, value}]`) thành `Vec<(String, String)>`.
+fn parse_kv_rows(arr: &[Value]) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for entry in arr {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        let k = ["key", "label", "name", "title", "k", "field"]
+            .iter()
+            .find_map(|f| as_scalar(obj.get(*f)))
+            .map(|s| collapse_ws(&s))
+            .unwrap_or_default();
+        let v = ["value", "val", "text", "content", "v", "desc", "description"]
+            .iter()
+            .find_map(|f| as_scalar(obj.get(*f)))
+            .map(|s| collapse_ws(&s))
+            .unwrap_or_default();
+        if k.is_empty() && v.is_empty() {
+            continue;
+        }
+        rows.push((k, v));
+    }
+    rows
+}
+
+/// Giải mã văn bản ZNS chứa `<span class="param">...</span>`, `<b>...</b>`, `<br/>` và `\n`
+/// thành danh sách đoạn `RichInline` giữ nguyên phần in đậm.
+fn parse_zns_inline_markup(raw: &str) -> Vec<RichInline> {
+    let mut lines: Vec<RichInline> = Vec::new();
+    let mut cur: Vec<RichSpan> = Vec::new();
+    let mut bold = false;
+    let mut buf = String::new();
+
+    let flush_buf = |buf: &mut String, bold: bool, cur: &mut Vec<RichSpan>| {
+        if buf.is_empty() {
+            return;
+        }
+        let decoded = decode_entities(buf);
+        buf.clear();
+        if decoded.is_empty() {
+            return;
+        }
+        cur.push(RichSpan {
+            text: decoded,
+            bold,
+            italic: false,
+            href: None,
+        });
+    };
+    let flush_line = |cur: &mut Vec<RichSpan>, lines: &mut Vec<RichInline>| {
+        let merged = merge_adjacent(std::mem::take(cur));
+        if !merged.is_empty() {
+            lines.push(RichInline(merged));
+        }
+    };
+
+    let mut i = 0usize;
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            flush_buf(&mut buf, bold, &mut cur);
+            flush_line(&mut cur, &mut lines);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\r' {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = raw[i..].find('>') {
+                let tag = &raw[i + 1..i + rel_end];
+                let tag_low = tag.trim().to_ascii_lowercase();
+                if tag_low == "b"
+                    || tag_low.starts_with("b ")
+                    || tag_low == "strong"
+                    || tag_low.starts_with("strong ")
+                    || (tag_low.starts_with("span") && tag_low.contains("param"))
+                {
+                    flush_buf(&mut buf, bold, &mut cur);
+                    bold = true;
+                    i += rel_end + 1;
+                    continue;
+                } else if tag_low == "/b" || tag_low == "/strong" || tag_low == "/span" {
+                    flush_buf(&mut buf, bold, &mut cur);
+                    bold = false;
+                    i += rel_end + 1;
+                    continue;
+                } else if tag_low == "br" || tag_low == "br/" || tag_low.starts_with("br ") {
+                    flush_buf(&mut buf, bold, &mut cur);
+                    flush_line(&mut cur, &mut lines);
+                    i += rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    flush_buf(&mut buf, bold, &mut cur);
+    flush_line(&mut cur, &mut lines);
+    lines
+}
+
+/// Rút URL hoặc `tel:` từ một nút CTA trong `bundle_data.sections[].cta[]`.
+fn push_zns_cta_button(entry: &Value, blocks: &mut Vec<RichBlock>) {
+    let Some(obj) = entry.as_object() else {
+        return;
+    };
+    let label = ["text", "title", "label", "name"]
+        .iter()
+        .find_map(|k| as_str(obj.get(*k)))
+        .map(collapse_ws)
+        .unwrap_or_default();
+    let action = ["action", "actionType", "cmd"]
+        .iter()
+        .find_map(|k| as_str(obj.get(*k)))
+        .unwrap_or("")
+        .to_string();
+    let act_low = action.to_ascii_lowercase();
+    let mut url = ["data", "data_detail", "url", "href", "link", "payload"]
+        .iter()
+        .find_map(|k| extract_url_candidate(obj.get(*k)).filter(|u| !is_static_asset_url(u)))
+        .unwrap_or_default();
+    if url.is_empty() {
+        // Trường `data` hoặc `data_detail` có thể là số tổng đài trần (`"18006928"` hoặc `{"phone":"18006928"}`).
+        let phone_candidate = obj
+            .get("data")
+            .and_then(|v| match v {
+                Value::String(s) => sanitize_tel_url(s),
+                Value::Object(_) => find_key_string(
+                    v,
+                    &["phone", "phone_code", "phone_number", "phoneNumber", "tel", "hotline"],
+                    0,
+                )
+                .and_then(|s| sanitize_tel_url(&s)),
+                _ => None,
+            })
+            .or_else(|| {
+                obj.get("data_detail").and_then(|v| {
+                    find_key_string(
+                        v,
+                        &["phone", "phone_code", "phone_number", "phoneNumber", "tel", "hotline"],
+                        0,
+                    )
+                    .and_then(|s| sanitize_tel_url(&s))
+                })
+            });
+        if let Some(tel) = phone_candidate {
+            if act_low.contains("phone") || act_low.contains("call") || act_low.is_empty() || label.to_lowercase().contains("tổng đài") || label.to_lowercase().contains("gọi") {
+                url = tel;
+            }
+        }
+    }
+    if label.is_empty() && url.is_empty() && action.is_empty() {
+        return;
+    }
+    let btn_type = obj
+        .get("type")
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim().to_ascii_lowercase()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let tagged_action = if btn_type.contains("primary") || btn_type == "1" {
+        if action.is_empty() {
+            "zns.primary".to_string()
+        } else {
+            format!("zns.primary|{action}")
+        }
+    } else if btn_type.contains("secondary") || btn_type.contains("neutral") || btn_type == "2" || btn_type == "3" {
+        if action.is_empty() {
+            "zns.secondary".to_string()
+        } else {
+            format!("zns.secondary|{action}")
+        }
+    } else {
+        action
+    };
+    push_unique_block(
+        blocks,
+        RichBlock::Button {
+            label: if label.is_empty() { url.clone() } else { label },
+            url,
+            action: tagged_action,
+        },
+    );
+}
+
+/// Giải mã mảng `bundle_data.sections[]` chuẩn ZNS v2 (mỗi phần tử là object 1 key:
+/// `logo`, `slider`, `title`, `p`, `p_effect`, `table`, `cta`, `otp`, `rating`, `divider`).
+fn collect_zns_sections(sections: &[Value], rich: &mut RichMessage) {
+    for sec in sections {
+        let Some(obj) = sec.as_object() else {
+            continue;
+        };
+        for (kind, val) in obj {
+            match kind.as_str() {
+                "logo" => {
+                    if let Some(lo) = val.as_object() {
+                        if let Some(l) = as_str(lo.get("l").or_else(|| lo.get("light")).or_else(|| lo.get("url")))
+                            .and_then(sanitize_url)
+                        {
+                            if rich.logo.is_empty() {
+                                rich.logo = l;
+                            }
+                        }
+                        if let Some(d) = as_str(lo.get("d").or_else(|| lo.get("dark")))
+                            .and_then(sanitize_url)
+                        {
+                            if rich.logo_dark.is_none() {
+                                rich.logo_dark = Some(d);
+                            }
+                        }
+                    } else if let Some(u) = as_str(Some(val)).and_then(sanitize_url) {
+                        if rich.logo.is_empty() {
+                            rich.logo = u;
+                        }
+                    }
+                }
+                "slider" => {
+                    if let Some(items) = val
+                        .as_object()
+                        .and_then(|so| so.get("items"))
+                        .and_then(Value::as_array)
+                    {
+                        for item in items {
+                            let Some(io) = item.as_object() else { continue };
+                            if let Some(u) = ["image", "image_url", "imageUrl", "url", "thumb"]
+                                .iter()
+                                .find_map(|k| as_str(io.get(*k)).and_then(sanitize_url))
+                            {
+                                if rich.banner.is_empty() {
+                                    rich.banner = u;
+                                    if let Some(click_u) = io
+                                        .get("click")
+                                        .and_then(|c| extract_url_candidate(c.get("data")).or_else(|| extract_url_candidate(c.get("data_detail"))))
+                                        .filter(|u| !is_static_asset_url(u))
+                                    {
+                                        rich.links.push(RichLink {
+                                            label: String::new(),
+                                            url: click_u,
+                                        });
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                "title" => {
+                    if let Some(txt) = localized_text(val) {
+                        let parsed = parse_zns_inline_markup(&txt);
+                        let joined = parsed
+                            .iter()
+                            .map(RichInline::plain)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !joined.is_empty() {
+                            if rich.title.is_empty() {
+                                rich.title = joined;
+                            } else {
+                                push_unique_block(
+                                    &mut rich.blocks,
+                                    RichBlock::Heading(RichInline::from_text(joined)),
+                                );
+                            }
+                        }
+                    }
+                }
+                "p" => {
+                    if let Some(txt) = localized_text(val) {
+                        for line in parse_zns_inline_markup(&txt) {
+                            if !line.is_empty() {
+                                push_unique_block(&mut rich.blocks, RichBlock::Paragraph(line));
+                            }
+                        }
+                    }
+                }
+                "p_effect" => {
+                    let raw = val
+                        .as_object()
+                        .and_then(|o| o.get("text").or_else(|| o.get("content")))
+                        .and_then(localized_text)
+                        .or_else(|| localized_text(val));
+                    if let Some(txt) = raw {
+                        for line in parse_zns_inline_markup(&txt) {
+                            if !line.is_empty() {
+                                push_unique_block(&mut rich.blocks, RichBlock::Paragraph(line));
+                            }
+                        }
+                    }
+                }
+                "table" => {
+                    if let Some(arr) = val.as_array() {
+                        let rows = parse_kv_rows(arr);
+                        if !rows.is_empty() {
+                            push_unique_block(&mut rich.blocks, RichBlock::Table(rows));
+                        }
+                    }
+                }
+                "cta" => {
+                    if let Some(arr) = val.as_array() {
+                        for btn in arr {
+                            push_zns_cta_button(btn, &mut rich.blocks);
+                        }
+                    } else if val.is_object() {
+                        push_zns_cta_button(val, &mut rich.blocks);
+                    }
+                }
+                "otp" => {
+                    let code = as_scalar(Some(val)).or_else(|| {
+                        val.as_object().and_then(|o| {
+                            ["code", "otp", "value", "text"]
+                                .iter()
+                                .find_map(|k| as_scalar(o.get(*k)))
+                        })
+                    });
+                    if let Some(c) = code.filter(|s| !s.trim().is_empty()) {
+                        push_unique_block(
+                            &mut rich.blocks,
+                            RichBlock::Table(vec![("Mã xác thực:".to_string(), c)]),
+                        );
+                    }
+                }
+                "rating" => {
+                    if let Some(txt) = val
+                        .as_object()
+                        .and_then(|o| o.get("title").or_else(|| o.get("text")).or_else(|| o.get("label")))
+                        .and_then(localized_text)
+                    {
+                        for line in parse_zns_inline_markup(&txt) {
+                            if !line.is_empty() {
+                                push_unique_block(&mut rich.blocks, RichBlock::Paragraph(line));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Đọc cấu trúc thẻ OA Transaction / Promotion / ZNS (banner, header, text, table key-value,
+/// list, buttons) ở nhiều độ sâu (`elements`, `payload.elements`, `attachment.payload.elements`,
+/// `template`, `zns`, `table`, `rows`, `fields`).
+fn collect_oa_structured_elements(val: &Value, rich: &mut RichMessage) {
+    collect_oa_structured_at(val, rich, 0);
+}
+
+fn collect_oa_structured_at(val: &Value, rich: &mut RichMessage, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    // Đi sâu vào các wrapper phổ biến của OA/ZNS (`attachment`, `payload`, `template`, `zns`, `data`, `message`, `body`, `header`, `detail`).
+    for wrap in [
+        "attachment",
+        "payload",
+        "template",
+        "zns",
+        "data",
+        "message",
+        "body",
+        "content",
+        "detail",
+        "info",
+    ] {
+        if let Some(sub) = obj.get(wrap) {
+            if sub.is_object() {
+                collect_oa_structured_at(sub, rich, depth + 1);
+            }
+        }
+    }
+    // Logo / Banner dạng object `{light, dark, url}` hoặc chuỗi URL (thẻ ZNS `logo`, `banner`, `header`).
+    for img_key in ["logo", "banner", "header_image", "headerImage", "cover"] {
+        match obj.get(img_key) {
+            Some(Value::String(s)) => {
+                if let Some(u) = sanitize_url(s) {
+                    if rich.banner.is_empty() {
+                        rich.banner = u;
+                    }
+                }
+            }
+            Some(Value::Object(lo)) => {
+                if let Some(u) = ["light", "image_url", "imageUrl", "url", "src", "light_url", "lightUrl"]
+                    .iter()
+                    .find_map(|k| as_str(lo.get(*k)).and_then(sanitize_url))
+                {
+                    if rich.banner.is_empty() {
+                        rich.banner = u;
+                    }
+                }
+                if let Some(du) = ["dark", "dark_image_url", "darkImageUrl", "dark_url", "darkUrl"]
+                    .iter()
+                    .find_map(|k| as_str(lo.get(*k)).and_then(sanitize_url))
+                {
+                    if rich.banner_dark.is_none() {
+                        rich.banner_dark = Some(du);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // 1) Mảng phần tử theo chuẩn Zalo OA Transaction / Promotion / List / ZNS (`elements`, `components`, `sections`, `blocks`).
+    for list_key in ["elements", "components", "sections", "blocks", "contents"] {
+    if let Some(elems) = obj.get(list_key).and_then(Value::as_array) {
+        for el in elems {
+            let Some(eo) = el.as_object() else { continue };
+            let etype = as_str(eo.get("type")).unwrap_or("").to_ascii_lowercase();
+            match etype.as_str() {
+                "banner" | "image" | "photo" | "logo" => {
+                    if let Some(u) = ["image_url", "imageUrl", "light", "url", "thumb", "src"]
+                        .iter()
+                        .find_map(|k| as_str(eo.get(*k)).and_then(sanitize_url))
+                    {
+                        if rich.banner.is_empty() {
+                            rich.banner = u;
+                        } else {
+                            push_unique_block(
+                                &mut rich.blocks,
+                                RichBlock::Image {
+                                    url: u,
+                                    alt: String::new(),
+                                },
+                            );
+                        }
+                    }
+                    if let Some(dark_u) = ["dark_image_url", "darkImageUrl", "dark", "bannerDarkUrl"]
+                        .iter()
+                        .find_map(|k| as_str(eo.get(*k)).and_then(sanitize_url))
+                    {
+                        if rich.banner_dark.is_none() {
+                            rich.banner_dark = Some(dark_u);
+                        }
+                    }
+                }
+                "header" | "title" | "heading" => {
+                    if let Some(txt) = ["content", "title", "text", "value"]
+                        .iter()
+                        .find_map(|k| eo.get(*k).and_then(localized_text))
+                    {
+                        let clean = collapse_ws(&txt);
+                        if !clean.is_empty() {
+                            if rich.title.is_empty() {
+                                rich.title = clean;
+                            } else {
+                                push_unique_block(
+                                    &mut rich.blocks,
+                                    RichBlock::Heading(RichInline::from_text(clean)),
+                                );
+                            }
+                        }
+                    }
+                }
+                "text" | "paragraph" | "note" | "footer" | "subtitle" | "sub_title" => {
+                    if let Some(txt) = ["content", "text", "title", "value"]
+                        .iter()
+                        .find_map(|k| eo.get(*k).and_then(localized_text))
+                    {
+                        for line in txt.split('\n') {
+                            let inl = RichInline::from_text(line);
+                            if !inl.is_empty() {
+                                push_unique_block(&mut rich.blocks, RichBlock::Paragraph(inl));
+                            }
+                        }
+                    }
+                }
+                "table" | "kv" | "key_value" => {
+                    let rows_arr = eo
+                        .get("content")
+                        .or_else(|| eo.get("rows"))
+                        .or_else(|| eo.get("items"))
+                        .or_else(|| eo.get("fields"))
+                        .and_then(Value::as_array);
+                    if let Some(arr) = rows_arr {
+                        let rows = parse_kv_rows(arr);
+                        if !rows.is_empty() {
+                            push_unique_block(&mut rich.blocks, RichBlock::Table(rows));
+                        }
+                    }
+                }
+                "button" | "buttons" | "cta" | "ctas" => {
+                    if let Some(arr) = eo
+                        .get("buttons")
+                        .or_else(|| eo.get("ctas"))
+                        .or_else(|| eo.get("items"))
+                        .and_then(Value::as_array)
+                    {
+                        for b in arr {
+                            push_action_button(b, &mut rich.blocks);
+                        }
+                    } else {
+                        push_action_button(el, &mut rich.blocks);
+                    }
+                }
+                _ => {
+                    // Phần tử danh sách kiểu OA List (`title` + `subtitle` + `image_url` + `default_action`).
+                    if eo.contains_key("key") && eo.contains_key("value") {
+                        let rows = parse_kv_rows(std::slice::from_ref(el));
+                        if !rows.is_empty() {
+                            push_unique_block(&mut rich.blocks, RichBlock::Table(rows));
+                        }
+                    } else if eo.contains_key("title")
+                        || eo.contains_key("image_url")
+                        || eo.contains_key("default_action")
+                    {
+                        push_oa_card_or_button(el, rich);
+                    }
+                }
+            }
+        }
+    }
+    }
+    // 2) Bảng key-value trực tiếp (`table` / `tables` / `rows` / `fields` / `kvList` / `attributes` / `details`).
+    for tkey in ["table", "tables", "rows", "fields", "kvList", "attributes", "details"] {
+        if let Some(arr) = obj.get(tkey).and_then(Value::as_array) {
+            let rows = parse_kv_rows(arr);
+            if !rows.is_empty() {
+                push_unique_block(&mut rich.blocks, RichBlock::Table(rows));
+            } else {
+                for sub in arr {
+                    if let Some(sub_rows) = sub
+                        .as_object()
+                        .and_then(|so| so.get("rows").or_else(|| so.get("items")).or_else(|| so.get("content")))
+                        .and_then(Value::as_array)
+                    {
+                        let r = parse_kv_rows(sub_rows);
+                        if !r.is_empty() {
+                            push_unique_block(&mut rich.blocks, RichBlock::Table(r));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 3) Ghi chú / đoạn văn (`paragraphs` / `notes` / `footer` / `note` / `bottomText` / `subText`).
+    for pkey in ["paragraphs", "notes"] {
+        if let Some(arr) = obj.get(pkey).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(txt) = localized_text(item)
+                    .or_else(|| item.as_object().and_then(|o| o.get("content").or_else(|| o.get("text"))).and_then(localized_text))
+                {
+                    for line in txt.split('\n') {
+                        let inl = RichInline::from_text(line);
+                        if !inl.is_empty() {
+                            push_unique_block(&mut rich.blocks, RichBlock::Paragraph(inl));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for fkey in ["footer", "note", "bottomText", "bottom_text", "subText", "sub_text"] {
+        if let Some(txt) = obj.get(fkey).and_then(localized_text) {
+            for line in txt.split('\n') {
+                let inl = RichInline::from_text(line);
+                if !inl.is_empty() {
+                    push_unique_block(&mut rich.blocks, RichBlock::Paragraph(inl));
+                }
+            }
+        }
+    }
+    // 4) Nút trong các tầng wrapper (`payload.buttons`, `template.buttons`, `ctas`).
+    for bkey in ["buttons", "ctas"] {
+        if let Some(btns) = obj.get(bkey).and_then(Value::as_array) {
+            for b in btns {
+                push_action_button(b, &mut rich.blocks);
+            }
+        }
+    }
 }
 
 fn upgrade_https_url(raw: &str) -> Option<String> {
@@ -2255,6 +3155,14 @@ fn walk_el(el: &HEl, acc: &mut HtmlAcc) {
         walk_nodes(&el.kids, acc);
         return;
     }
+    if el.tag == "table" {
+        let mut rows: Vec<(String, String)> = Vec::new();
+        collect_html_table_rows(&el.kids, &mut rows);
+        if !rows.is_empty() {
+            acc.blocks.push(RichBlock::Table(rows));
+            return;
+        }
+    }
     if matches!(el.tag.as_str(), "ul" | "ol") {
         let mut items = Vec::new();
         for kid in &el.kids {
@@ -2982,10 +3890,49 @@ fn push_unique_block(list: &mut Vec<RichBlock>, block: RichBlock) {
         RichBlock::Paragraph(inline) => list
             .iter()
             .any(|b| matches!(b, RichBlock::Paragraph(i) if i.plain() == inline.plain())),
+        RichBlock::Heading(inline) => list
+            .iter()
+            .any(|b| matches!(b, RichBlock::Heading(i) if i.plain() == inline.plain())),
+        RichBlock::Table(rows) => list
+            .iter()
+            .any(|b| matches!(b, RichBlock::Table(r) if r == rows)),
         _ => false,
     };
     if !dup {
         list.push(block);
+    }
+}
+
+/// Rút các hàng 2 cột (`<tr><td>nhãn</td><td>giá trị</td></tr>`) từ HTML `<table>`
+/// phục vụ thẻ ZInstant/ZNS dạng bảng thông tin.
+fn collect_html_table_rows(nodes: &[HN], out: &mut Vec<(String, String)>) {
+    for n in nodes {
+        let HN::El(el) = n else { continue };
+        if el.tag == "tr" {
+            let mut cells: Vec<String> = Vec::new();
+            for kid in &el.kids {
+                if let HN::El(cell) = kid {
+                    if matches!(cell.tag.as_str(), "td" | "th") {
+                        let txt = inline_pieces(&cell.kids)
+                            .into_iter()
+                            .map(|p| p.plain())
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        if !txt.is_empty() {
+                            cells.push(txt);
+                        }
+                    }
+                }
+            }
+            if cells.len() >= 2 {
+                let key = cells[0].clone();
+                let val = cells[1..].join(" · ");
+                out.push((key, val));
+            }
+        } else {
+            collect_html_table_rows(&el.kids, out);
+        }
     }
 }
 
