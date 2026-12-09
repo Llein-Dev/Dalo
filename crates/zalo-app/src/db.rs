@@ -164,13 +164,154 @@ fn prepare_account_db_path(data_dir: &Path, uid: &str) -> Result<PathBuf, String
     Ok(target)
 }
 
-fn open_connection_at(path: &Path) -> Result<rusqlite::Connection, String> {
+fn is_plaintext_sqlite_file(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 16];
+    f.read_exact(&mut hdr).is_ok() && &hdr == b"SQLite format 3\0"
+}
+
+fn remove_sqlite_sidecars(path: &Path) {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let s = PathBuf::from(format!("{}{suffix}", path.display()));
+        if s.exists() {
+            let _ = std::fs::remove_file(&s);
+        }
+    }
+}
+
+fn apply_sqlcipher_key(conn: &rusqlite::Connection, key_hex: &str) -> Result<(), String> {
+    let k = key_hex.trim();
+    if k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("khoá SQLCipher không hợp lệ (cần đúng 64 ký tự hex)".to_string());
+    }
+    conn.execute_batch(&format!("PRAGMA key = \"x'{k}'\";"))
+        .map_err(|e| format!("áp khoá SQLCipher: {e}"))
+}
+
+/// Di trú an toàn, nguyên tử từ SQLite thường -> SQLCipher AES-256 (`sqlcipher_export`).
+/// Chỉ thay file gốc sau khi kiểm tra `PRAGMA quick_check = ok` trên bản mã hoá tạm.
+fn migrate_plaintext_to_sqlcipher(path: &Path, key_hex: &str) -> Result<(), String> {
+    let k = key_hex.trim();
+    if k.len() != 64 || !k.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("khoá SQLCipher không hợp lệ".to_string());
+    }
+    let tmp_path = PathBuf::from(format!("{}.enc.tmp", path.display()));
+    let _ = std::fs::remove_file(&tmp_path);
+    remove_sqlite_sidecars(&tmp_path);
+
+    let escaped_tmp = tmp_path.to_string_lossy().replace('\'', "''");
+    {
+        let plain = rusqlite::Connection::open(path)
+            .map_err(|e| format!("mở DB thường để mã hoá {}: {e}", path.display()))?;
+        let _ = plain.execute_batch("PRAGMA busy_timeout = 5000; PRAGMA wal_checkpoint(TRUNCATE);");
+        let attach_sql = format!(
+            "ATTACH DATABASE '{escaped_tmp}' AS encrypted KEY \"x'{k}'\";"
+        );
+        plain
+            .execute_batch(&attach_sql)
+            .map_err(|e| format!("attach DB mã hoá tạm: {e}"))?;
+        let export_res = plain.query_row("SELECT sqlcipher_export('encrypted');", [], |_| Ok(()));
+        let _ = plain.execute_batch("DETACH DATABASE encrypted;");
+        if let Err(e) = export_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            remove_sqlite_sidecars(&tmp_path);
+            return Err(format!("sqlcipher_export thất bại: {e}"));
+        }
+    }
+
+    // Xác minh toàn vẹn bản mã hoá tạm trước khi thay thế file gốc.
+    {
+        let check_conn = rusqlite::Connection::open(&tmp_path)
+            .map_err(|e| format!("mở lại DB mã hoá tạm: {e}"))?;
+        apply_sqlcipher_key(&check_conn, k)?;
+        let qc: String = check_conn
+            .query_row("PRAGMA quick_check;", [], |r| r.get(0))
+            .map_err(|e| format!("quick_check DB mã hoá: {e}"))?;
+        if !qc.eq_ignore_ascii_case("ok") {
+            let _ = std::fs::remove_file(&tmp_path);
+            remove_sqlite_sidecars(&tmp_path);
+            return Err(format!("quick_check DB mã hoá không đạt: {qc}"));
+        }
+    }
+    crate::vault::set_file_mode_0600(&tmp_path);
+    remove_sqlite_sidecars(&tmp_path);
+
+    let bak_path = PathBuf::from(format!("{}.plain.bak", path.display()));
+    let _ = std::fs::remove_file(&bak_path);
+    remove_sqlite_sidecars(path);
+    std::fs::rename(path, &bak_path)
+        .map_err(|e| format!("tạo backup trước khi đổi sang DB mã hoá: {e}"))?;
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::rename(&bak_path, path);
+        return Err(format!("đổi tên DB mã hoá sang vị trí chính: {e}"));
+    }
+    let _ = std::fs::remove_file(&bak_path);
+    crate::vault::set_file_mode_0600(path);
+    eprintln!(
+        "[db] đã di trú & mã hoá SQLCipher AES-256 thành công: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn open_connection_at(
+    path: &Path,
+    db_key_hex: Option<&str>,
+) -> Result<rusqlite::Connection, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("tạo thư mục dữ liệu {}: {e}", parent.display()))?;
     }
-    let conn = rusqlite::Connection::open(path)
+
+    let existed_nonempty = std::fs::metadata(path).map(|m| m.len() >= 16).unwrap_or(false);
+    let was_plaintext = existed_nonempty && is_plaintext_sqlite_file(path);
+
+    if let Some(key_hex) = db_key_hex {
+        if was_plaintext {
+            if let Err(e) = migrate_plaintext_to_sqlcipher(path, key_hex) {
+                eprintln!("[db] cảnh báo: chưa di trú sang SQLCipher ({e}), tạm giữ DB cũ");
+                return open_connection_at(path, None);
+            }
+        }
+    } else if existed_nonempty && !was_plaintext {
+        return Err(
+            "CSDL đã được mã hoá SQLCipher nhưng OS Keyring chưa sẵn sàng — hãy bật gnome-keyring/KWallet rồi thử lại."
+                .to_string(),
+        );
+    }
+
+    let mut conn = rusqlite::Connection::open(path)
         .map_err(|e| format!("mở {}: {e}", path.display()))?;
+    if let Some(key_hex) = db_key_hex {
+        apply_sqlcipher_key(&conn, key_hex)?;
+        // Kiểm tra mở khoá được DB; nếu user từng xoá sạch OS Keyring khiến khoá mới không khớp
+        // DB cũ, dời DB cũ sang `.locked-*.db.bak` và tạo DB sạch để app không bao giờ crash.
+        if existed_nonempty
+            && conn
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+                .is_err()
+        {
+            drop(conn);
+            let locked_bak = PathBuf::from(format!(
+                "{}.locked-{}.bak",
+                path.display(),
+                now_seconds()
+            ));
+            move_sqlite_bundle(path, &locked_bak);
+            eprintln!(
+                "[db] không mở khoá được DB mã hoá cũ (có thể Keyring đã bị đặt lại); \
+                 đã cất bản cũ sang {} và khởi tạo DB mới",
+                locked_bak.display()
+            );
+            conn = rusqlite::Connection::open(path)
+                .map_err(|e| format!("tạo lại DB mã hoá {}: {e}", path.display()))?;
+            apply_sqlcipher_key(&conn, key_hex)?;
+        }
+    }
+
     // Tối ưu tốc độ đọc/ghi đồng thời + Low-RAM (cache 8 MiB, tắt mmap):
     let _ = conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -180,25 +321,22 @@ fn open_connection_at(path: &Path) -> Result<rusqlite::Connection, String> {
          PRAGMA mmap_size = 0;
          PRAGMA busy_timeout = 5000;",
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(md) = std::fs::metadata(path) {
-            let mut p = md.permissions();
-            p.set_mode(0o600);
-            let _ = std::fs::set_permissions(path, p);
-        }
-    }
+    crate::vault::set_file_mode_0600(path);
     init_schema(&conn)?;
     Ok(conn)
 }
 
-fn open_read_connection_at(path: &Path) -> Option<rusqlite::Connection> {
+fn open_read_connection_at(path: &Path, db_key_hex: Option<&str>) -> Option<rusqlite::Connection> {
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .ok()?;
+    if let Some(key_hex) = db_key_hex {
+        if apply_sqlcipher_key(&conn, key_hex).is_err() {
+            return None;
+        }
+    }
     let _ = conn.execute_batch(
         "PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;
@@ -206,6 +344,9 @@ fn open_read_connection_at(path: &Path) -> Option<rusqlite::Connection> {
          PRAGMA mmap_size = 0;
          PRAGMA busy_timeout = 5000;",
     );
+    // Đảm bảo kết nối đọc giải mã được bảng trước khi trả về.
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+        .ok()?;
     Some(conn)
 }
 
@@ -915,10 +1056,15 @@ impl Db {
     }
 
     pub fn open(data_dir: &Path) -> Result<Self, String> {
+        Self::open_with_key(data_dir, None)
+    }
+
+    /// Mở DB tại `<data_dir>/zalo-lite.db` với khoá SQLCipher tuỳ chọn (64 ký tự hex).
+    pub fn open_with_key(data_dir: &Path, db_key_hex: Option<&str>) -> Result<Self, String> {
         let path = data_dir.join("zalo-lite.db");
-        let conn = open_connection_at(&path)?;
+        let conn = open_connection_at(&path, db_key_hex)?;
         let deleted = load_deleted_ids_from_conn(&conn);
-        let rc = open_read_connection_at(&path);
+        let rc = open_read_connection_at(&path, db_key_hex);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(rc)),
@@ -927,17 +1073,19 @@ impl Db {
         })
     }
 
-    /// Mở DB tách riêng cho tài khoản `uid` tại `<data_dir>/accounts/<uid>/zalo-lite.db`.
+    /// Mở DB tách riêng cho tài khoản `uid` tại `<data_dir>/accounts/<uid>/zalo-lite.db`
+    /// (tự mã hoá SQLCipher AES-256 khi OS Keyring khả dụng).
     pub fn open_for_account(data_dir: &Path, uid: &str) -> Result<Self, String> {
         let path = prepare_account_db_path(data_dir, uid)?;
-        let conn = open_connection_at(&path)?;
+        let db_key = crate::vault::current_db_key_hex(uid);
+        let conn = open_connection_at(&path, db_key.as_deref())?;
         let _ = conn.execute(
             "INSERT INTO settings (key, value) VALUES ('account_uid', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![uid.trim()],
         );
         let deleted = load_deleted_ids_from_conn(&conn);
-        let rc = open_read_connection_at(&path);
+        let rc = open_read_connection_at(&path, db_key.as_deref());
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(rc)),
@@ -983,7 +1131,8 @@ impl Db {
                 return Err(e);
             }
         };
-        let new_conn = match open_connection_at(&path) {
+        let db_key = crate::vault::current_db_key_hex(uid);
+        let new_conn = match open_connection_at(&path, db_key.as_deref()) {
             Ok(c) => c,
             Err(e) => {
                 let _ = init_schema(&guard);
@@ -996,7 +1145,7 @@ impl Db {
             rusqlite::params![uid.trim()],
         );
         let deleted = load_deleted_ids_from_conn(&new_conn);
-        let new_rc = open_read_connection_at(&path);
+        let new_rc = open_read_connection_at(&path, db_key.as_deref());
         *guard = new_conn;
         *rg = new_rc;
         *pg = Some(path);
@@ -3244,7 +3393,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
     }
 
     /// Đặt/xoá mật mã ẩn hội thoại (cục bộ). `pin = Some("1234")` → lưu
-    /// salt + MD5(salt+pin); `None`/rỗng → xoá (hội thoại ẩn mất khỏi search).
+    /// salt CSPRNG 16B + Argon2id; `None`/rỗng → xoá (hội thoại ẩn mất khỏi search).
     pub fn set_conversation_pin(&self, id: &str, pin: Option<&str>) {
         let id = id.trim();
         if id.is_empty() || id == "0" {
@@ -3259,11 +3408,10 @@ fn merge_call_content(old: &str, new: &str) -> String {
             rusqlite::params![id, now],
         );
         let (salt, hash) = match pin {
-            Some(p) => {
-                let salt = format!("{:x}", md5::compute(format!("{p}-{now}-{id}").as_bytes()));
-                let hash = format!("{:x}", md5::compute(format!("{salt}{p}").as_bytes()));
-                (salt, hash)
-            }
+            Some(p) => match crate::vault::hash_pin_argon2id(p) {
+                Ok(pair) => pair,
+                Err(_) => return,
+            },
             None => (String::new(), String::new()),
         };
         let _ = conn.execute(
@@ -7169,5 +7317,72 @@ mod tests {
         let hist = db2.history("cloud1", None, None, 10).unwrap();
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0]["text"], "file.txt");
+    }
+
+    #[test]
+    fn sqlcipher_migrates_plaintext_db_and_encrypts_at_rest() {
+        let dir = TempDir::new("db-sqlcipher-migrate");
+        let db_file = dir.0.join("zalo-lite.db");
+        let secret_msg = "Tin nhan bi mat phai ma hoa AES256 SQLCipher 998877";
+        // 1) Tạo DB thường (plaintext) như phiên bản cũ.
+        {
+            let plain_db = Db::open(&dir.0).unwrap();
+            assert!(plain_db.cache_message(
+                "u1",
+                "me",
+                "Tuấn",
+                secret_msg,
+                1796800000000,
+                Some("m_sec_1"),
+                Some("c_sec_1"),
+                "webchat",
+                ""
+            ));
+            plain_db.set_conversation_pin("u1", Some("2468"));
+        }
+        assert!(
+            is_plaintext_sqlite_file(&db_file),
+            "DB ban đầu phải có header SQLite format 3"
+        );
+
+        // 2) Mở lại với khoá SQLCipher -> tự di trú nguyên tử sang DB mã hoá AES-256.
+        let key_hex = crate::vault::derive_db_key_hex(&[0x55u8; 32], "u1");
+        {
+            let enc_db = Db::open_with_key(&dir.0, Some(&key_hex)).unwrap();
+            let hist = enc_db.history("u1", None, None, 10).unwrap();
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0]["text"], secret_msg);
+            // Xác minh kết nối đọc WAL cũng mở giải mã được.
+            let previews = enc_db.latest_previews_batch(&["u1".to_string()]);
+            assert_eq!(
+                previews.get("u1").map(|p| p.1.as_str()),
+                Some(secret_msg)
+            );
+            // Xác minh PIN đã lưu bằng Argon2id.
+            let (salt, hash) = enc_db.conversation_pin("u1").expect("pin tồn tại");
+            assert!(hash.starts_with("argon2id$"));
+            assert_eq!(crate::vault::verify_pin_hash(&salt, &hash, "2468"), (true, false));
+        }
+
+        // 3) Kiểm tra file trên đĩa thực sự đã mã hoá (không còn header SQLite và không chứa chữ thường).
+        assert!(
+            !is_plaintext_sqlite_file(&db_file),
+            "DB sau di trú không được còn header SQLite format 3"
+        );
+        let raw_bytes = std::fs::read(&db_file).unwrap();
+        assert!(
+            !raw_bytes
+                .windows(secret_msg.len())
+                .any(|w| w == secret_msg.as_bytes()),
+            "nội dung tin nhắn không được xuất hiện dạng chữ thường trong file DB"
+        );
+        // Không thể mở DB mã hoá khi thiếu khoá (OS Keyring tắt).
+        assert!(Db::open_with_key(&dir.0, None).is_err());
+
+        // 4) Mở lại lần 2 với đúng khoá SQLCipher -> đọc bình thường không migrate lại.
+        let enc_db2 = Db::open_with_key(&dir.0, Some(&key_hex)).unwrap();
+        let hist2 = enc_db2.history("u1", None, None, 10).unwrap();
+        assert_eq!(hist2.len(), 1);
+        assert_eq!(hist2[0]["text"], secret_msg);
     }
 }

@@ -3038,14 +3038,17 @@ impl AppCore {
         self.db.conversation_pin_ids()
     }
 
-    /// Kiểm tra PIN nhập vào có khớp mật mã đã đặt của hội thoại.
-    /// Hội thoại chưa đặt mã → luôn true (không khoá).
+    /// Kiểm tra PIN nhập vào có khớp mật mã đã đặt của hội thoại (Argon2id, tương thích ngược MD5).
+    /// Hội thoại chưa đặt mã → luôn true (không khoá). Nếu khớp bản MD5 cũ → tự nâng cấp lên Argon2id.
     pub fn verify_thread_pin(&self, thread_id: &str, pin: &str) -> bool {
         let Some((salt, hash)) = self.db.conversation_pin(thread_id) else {
             return true;
         };
-        let given = format!("{:x}", md5::compute(format!("{salt}{}", pin.trim()).as_bytes()));
-        given == hash
+        let (matched, needs_upgrade) = crate::vault::verify_pin_hash(&salt, &hash, pin);
+        if matched && needs_upgrade {
+            self.db.set_conversation_pin(thread_id, Some(pin.trim()));
+        }
+        matched
     }
 
     /// Đọc danh sách cấu hình tin nhắn tự xóa (`/api/conv/autodelete/getConvers`, opcode 12022).

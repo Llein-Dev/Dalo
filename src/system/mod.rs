@@ -126,7 +126,12 @@ pub fn startup_window_plan() -> StartupWindowPlan {
                 .and_then(|x| x.as_str())
                 .unwrap_or("")
                 .trim();
-            !uid.is_empty() && !cookies.is_empty()
+            let enc = v
+                .get("encrypted_secrets")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim();
+            !uid.is_empty() && (!cookies.is_empty() || !enc.is_empty())
         })
         .unwrap_or(false);
 

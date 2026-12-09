@@ -17,22 +17,26 @@ use zalo_core::qr::{self, HttpClient};
 
 use crate::core::AppCore;
 
+#[cfg(not(test))]
 const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
+#[cfg(not(test))]
 const KEYRING_USER: &str = "session";
 const SESSION_FILE: &str = "session.json";
-
-static WARNED_KEYRING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionFile {
     #[serde(default)]
     uid: String,
-    /// Chỉ còn khi Secret Service không khả dụng (fallback plaintext).
+    /// Bó `{secret_key, cookies}` đã mã hoá AES-256-GCM bằng `HKDF(master_key, "session-v1")` (AAD = `uid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    encrypted_secrets: Option<String>,
+    /// Chỉ còn khi OS Keyring không khả dụng (fallback plaintext hoặc phiên cũ trước khi migrate).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     secret_key: Option<String>,
     #[serde(default)]
     imei: Option<String>,
-    #[serde(default)]
+    /// Rỗng khi đã mã hoá trong `encrypted_secrets`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     cookies: String,
     #[serde(default)]
     service_map: Value,
@@ -44,58 +48,33 @@ pub fn session_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SESSION_FILE)
 }
 
+#[cfg(not(test))]
 fn keyring_entry() -> Result<keyring::Entry, keyring::Error> {
     keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
 }
 
-fn warn_keyring(err: &keyring::Error) {
-    if !WARNED_KEYRING.swap(true, Ordering::Relaxed) {
-        eprintln!(
-            "[session] Secret Service không khả dụng ({err}); tạm lưu secret trong \
-             session.json (plaintext). Cài/khởi động gnome-keyring hoặc KWallet để bật \
-             lưu trữ an toàn."
-        );
+/// Đọc secret bản cũ (`user="session"`) từ keyring để migrate mượt sang `master_key_v1`.
+fn load_legacy_secret() -> Option<String> {
+    #[cfg(test)]
+    {
+        return None;
     }
-}
-
-/// Lưu secret vào keyring; `Err` = keyring không dùng được, caller fallback plaintext.
-fn save_secret(secret: &str) -> Result<(), String> {
-    match keyring_entry().and_then(|e| e.set_password(secret)) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            warn_keyring(&e);
-            Err(e.to_string())
+    #[cfg(not(test))]
+    {
+        let entry = keyring_entry().ok()?;
+        match entry.get_password() {
+            Ok(s) if !s.is_empty() => Some(s),
+            _ => None,
         }
     }
 }
 
-/// Đọc secret từ keyring. `None` = chưa có entry hoặc keyring không khả dụng.
-fn load_secret() -> Option<String> {
-    let entry = match keyring_entry() {
-        Ok(e) => e,
-        Err(e) => {
-            warn_keyring(&e);
-            return None;
+fn clear_legacy_secret() {
+    #[cfg(not(test))]
+    {
+        if let Ok(e) = keyring_entry() {
+            let _ = e.delete_credential();
         }
-    };
-    match entry.get_password() {
-        Ok(s) if !s.is_empty() => Some(s),
-        Ok(_) => None,
-        Err(keyring::Error::NoEntry) => None,
-        Err(e) => {
-            warn_keyring(&e);
-            None
-        }
-    }
-}
-
-fn clear_secret() {
-    match keyring_entry() {
-        Ok(e) => match e.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(e) => eprintln!("[session] không xoá được credential: {e}"),
-        },
-        Err(e) => warn_keyring(&e),
     }
 }
 
@@ -334,11 +313,18 @@ impl AppCore {
                 if let Ok(mut ctx) = Self::lock(&self.ctx) {
                     *ctx = work_ctx.clone();
                 }
-                let secret_in_keyring = save_secret(&sess.secret_key).is_ok();
+                let encrypted_secrets = crate::vault::load_or_create_master_key().and_then(|mk| {
+                    crate::vault::encrypt_session_secrets(&mk, &sess.uid, &sess.secret_key, &cookies)
+                        .ok()
+                });
+                let sealed = encrypted_secrets.is_some();
+                if sealed {
+                    clear_legacy_secret();
+                }
                 eprintln!(
-                    "[session] lưu phiên uid={} secret_in_keyring={} cookies_len={} services={}",
+                    "[session] lưu phiên uid_len={} sealed_in_vault={} cookies_len={} services={}",
                     sess.uid.len(),
-                    secret_in_keyring,
+                    sealed,
                     cookies.len(),
                     sess.service_map
                         .as_object()
@@ -348,7 +334,8 @@ impl AppCore {
 
                 let file = SessionFile {
                     uid: sess.uid.clone(),
-                    secret_key: if secret_in_keyring {
+                    encrypted_secrets,
+                    secret_key: if sealed {
                         None
                     } else {
                         Some(sess.secret_key.clone())
@@ -358,7 +345,11 @@ impl AppCore {
                     } else {
                         sess.imei.clone()
                     }),
-                    cookies: cookies.clone(),
+                    cookies: if sealed {
+                        String::new()
+                    } else {
+                        cookies.clone()
+                    },
                     service_map: sess.service_map.clone(),
                     zpw_ws: sess.zpw_ws.clone(),
                 };
@@ -463,34 +454,58 @@ impl AppCore {
         let db = self.db.clone();
         let loaded = tokio::task::spawn_blocking(move || {
             let mut sess = read_session(&data_dir)?;
-            let mut secret = load_secret();
-            let mut secret_in_keyring = secret.is_some();
-            if secret.is_none() {
-                if let Some(old) = sess.secret_key.clone().filter(|s| !s.is_empty()) {
-                    secret_in_keyring = save_secret(&old).is_ok();
-                    secret = Some(old);
+            let master_key = crate::vault::load_or_create_master_key();
+
+            let (secret, cookies) = if let Some(ref enc) = sess.encrypted_secrets {
+                let mk = master_key?;
+                match crate::vault::decrypt_session_secrets(&mk, &sess.uid, enc) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("[session] {e}");
+                        return None;
+                    }
                 }
-            }
-            if secret_in_keyring && sess.secret_key.take().is_some() {
-                if let Err(e) = write_session(&data_dir, &sess) {
-                    eprintln!("[session] không ghi được migrate session.json: {e}");
+            } else {
+                // Phiên bản cũ (secret trong entry keyring `session` hoặc plaintext + cookies plaintext):
+                // tự động migrate nguyên tử sang `encrypted_secrets` (AES-256-GCM) không cần quét QR lại.
+                let secret = load_legacy_secret()
+                    .or_else(|| sess.secret_key.clone().filter(|s| !s.is_empty()))?;
+                let cookies = sess.cookies.clone();
+                if cookies.is_empty() {
+                    return None;
                 }
-            }
-            let secret = secret?;
-            if sess.cookies.is_empty() {
+                if let Some(mk) = master_key {
+                    if let Ok(enc) =
+                        crate::vault::encrypt_session_secrets(&mk, &sess.uid, &secret, &cookies)
+                    {
+                        sess.encrypted_secrets = Some(enc);
+                        sess.secret_key = None;
+                        sess.cookies.clear();
+                        if let Err(e) = write_session(&data_dir, &sess) {
+                            eprintln!("[session] không ghi được migrate session.json: {e}");
+                        } else {
+                            clear_legacy_secret();
+                            eprintln!("[session] đã nâng cấp session.json sang mã hoá AES-256-GCM (OS Keyring)");
+                        }
+                    }
+                }
+                (secret, cookies)
+            };
+
+            if secret.is_empty() || cookies.is_empty() {
                 return None;
             }
             if let Err(e) = db.switch_account(&data_dir, &sess.uid) {
                 eprintln!("[session] không mở được DB riêng cho phiên: {e}");
                 return None;
             }
-            Some((sess, secret))
+            Some((sess, secret, cookies))
         })
         .await
         .ok()
         .flatten();
 
-        let Some((sess, secret)) = loaded else {
+        let Some((sess, secret, cookies)) = loaded else {
             return json!({"logged_in": false});
         };
 
@@ -504,7 +519,7 @@ impl AppCore {
             ctx.imei = sess.imei.clone();
         }
         if let Ok(mut c) = Self::lock(&self.cookies) {
-            *c = sess.cookies.clone();
+            *c = cookies.clone();
         }
         if let Ok(mut sm) = Self::lock(&self.service_map) {
             *sm = sess.service_map.clone();
@@ -512,7 +527,7 @@ impl AppCore {
         if let Ok(mut ws) = Self::lock(&self.zpw_ws) {
             *ws = sess.zpw_ws.clone();
         }
-        zalo_core::webqr::seed_cookie_string(&sess.cookies);
+        zalo_core::webqr::seed_cookie_string(&cookies);
 
         // Khởi động lạc quan (optimistic startup): trả logged_in ngay lập tức để UI hiện Tầng 1
         // từ SQLite trong < 50ms mà không bị treo chờ HTTP `validate_session()` tới 6 giây.
@@ -578,7 +593,7 @@ impl AppCore {
                 eprintln!("[session] không xoá được session.json: {e}");
             }
         }
-        clear_secret();
+        clear_legacy_secret();
         self.emit("session-expired", json!({}));
     }
 
@@ -607,7 +622,7 @@ impl AppCore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("xoá session.json: {e}")),
         }
-        clear_secret();
+        clear_legacy_secret();
         if wipe {
             self.emit("data-wiped", json!({}));
         }
@@ -643,6 +658,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let sess = SessionFile {
             uid: "123".into(),
+            encrypted_secrets: None,
             secret_key: Some("plain-fallback".into()),
             imei: Some("imei".into()),
             cookies: "a=b".into(),

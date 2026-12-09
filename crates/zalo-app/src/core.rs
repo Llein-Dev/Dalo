@@ -82,6 +82,8 @@ impl AppCore {
         std::fs::create_dir_all(&data_dir).map_err(|e| {
             format!("tạo thư mục dữ liệu {}: {e}", data_dir.display())
         })?;
+        // Siết quyền 0700/0600 cho thư mục dữ liệu, tệp log & dọn tệp WebKit di sản cũ.
+        crate::vault::harden_data_dir(&data_dir);
         // Nếu đã có `session.json` kèm `uid`, mở thẳng DB riêng `<data_dir>/accounts/<uid>/zalo-lite.db`
         // ngay khi khởi động để tuyệt đối không lẫn dữ liệu tài khoản cũ.
         let db = if let Some(uid) = crate::session::peek_session_uid(&data_dir) {

@@ -227,13 +227,18 @@ fn configure_safe_stdio_log() {
         .ok()
         .and_then(|dir| {
             let _ = std::fs::create_dir_all(&dir);
+            zalo_app::vault::set_dir_mode_0700(&dir);
             let log_path = dir.join("app.log");
             rotate_log_if_oversized(&log_path, 2 * 1024 * 1024);
-            std::fs::OpenOptions::new()
+            let opened = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&log_path)
-                .ok()
+                .ok();
+            if opened.is_some() {
+                zalo_app::vault::set_file_mode_0600(&log_path);
+            }
+            opened
         })
         .or_else(|| {
             std::fs::OpenOptions::new()
