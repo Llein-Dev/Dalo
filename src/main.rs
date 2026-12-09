@@ -1,4 +1,8 @@
 //! Zalux Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -464,9 +468,10 @@ fn main() {
             .detach();
         }
 
-        // Khởi chạy event pump WS/Sync/Call/System + refresh định kỳ + khôi phục phiên.
+        // Khởi chạy event pump WS/Sync/Call/System + refresh định kỳ + kiểm tra cập nhật nền + khôi phục phiên.
         app::events::start_event_pump(store.clone(), cx);
         app::events::start_periodic_refresh(store.clone(), cx);
+        app::updater_actions::start_background_update_check(store.clone(), cx);
         app::events::boot_session(store.clone(), cx);
 
         // Mặc định đóng cửa sổ (nút X) luôn thu gọn xuống khay hệ thống; chỉ thoát hẳn khi người dùng

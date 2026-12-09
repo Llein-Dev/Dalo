@@ -13,11 +13,11 @@ use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use serde_json::json;
 
-use crate::app::{AppStore, call_actions, media_cache, social_actions};
+use crate::app::{AppStore, call_actions, media_cache, open_external, social_actions, updater_actions};
 use crate::i18n::{Lang, t};
+use crate::system::updater::{self, UpdatePhase, UpdateState};
 use crate::system::{SystemManager, sound, window_state};
 use crate::ui::common::{action_btn, modal_backdrop, modal_header, pill_badge};
-use crate::ui::features::{FeatStatus, FeatureCtx, feature_groups_lang};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette, sync_gpui_component_theme};
 
@@ -31,6 +31,16 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
+    fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Privacy,
+            2 => Self::Sound,
+            3 => Self::QuickReply,
+            4 => Self::System,
+            _ => Self::General,
+        }
+    }
+
     fn all() -> [Self; 5] {
         [
             Self::General,
@@ -77,33 +87,140 @@ fn apply_shell_patch(
     sync_gpui_component_theme(&theme_now, window, cx);
 }
 
-fn feature_icon(name: &str) -> IconKind {
-    match name {
-        "message" => IconKind::Chat,
-        "refresh" => IconKind::Sync,
-        "phone" => IconKind::Phone,
-        "info" => IconKind::Info,
-        "bell" => IconKind::Bell,
-        "smile" => IconKind::Smile,
-        "mic" => IconKind::Mic,
-        _ => IconKind::Sparkles,
+#[allow(clippy::too_many_arguments)]
+fn grouped_toggle_row(
+    id: &'static str,
+    kind: IconKind,
+    title: impl Into<SharedString>,
+    desc: impl Into<SharedString>,
+    checked: bool,
+    disabled: bool,
+    with_top_divider: bool,
+    pal: Palette,
+    on_toggle: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let switch_id = format!("{id}-sw");
+    let cb = std::rc::Rc::new(on_toggle);
+    let cb_sw = cb.clone();
+    let mut row = div()
+        .id(id)
+        .w_full()
+        .px(px(12.0))
+        .py(px(10.0))
+        .when(with_top_divider, |d| {
+            d.border_t_1().border_color(pal.line_soft)
+        })
+        .flex()
+        .items_center()
+        .gap(px(11.0))
+        .when(disabled, |d| d.opacity(0.55))
+        .when(!disabled, |d| {
+            d.cursor_pointer().hover(move |s| s.bg(pal.surface2))
+        })
+        .child(
+            div()
+                .size(px(30.0))
+                .rounded(px(8.0))
+                .bg(pal.accent_soft)
+                .border_1()
+                .border_color(hexa(0x3f9bff, 0.24))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(icon(kind, 15.0, pal.accent_fg)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .whitespace_normal()
+                        .child(title.into()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .whitespace_normal()
+                        .child(desc.into()),
+                ),
+        )
+        .child(studio_switch(
+            ElementId::Name(SharedString::from(switch_id)),
+            checked,
+            disabled,
+            pal,
+            move |next, window, cx| cb_sw(next, window, cx),
+        ));
+    if !disabled {
+        row = row.on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            cb(!checked, window, cx);
+        });
     }
+    row.into_any_element()
 }
 
-fn status_badge(status: FeatStatus, lang: Lang, pal: Palette) -> AnyElement {
-    let (bg, fg) = match status {
-        FeatStatus::Ready => (
-            hexa(0x22c55e, if pal.is_dark { 0.16 } else { 0.13 }),
-            pal.green,
-        ),
-        FeatStatus::Partial => (
-            hexa(0xf59e0b, if pal.is_dark { 0.16 } else { 0.13 }),
-            pal.amber,
-        ),
-        FeatStatus::Off => (pal.surface3, pal.muted),
-        FeatStatus::Missing => (pal.surface3, pal.faint),
-    };
-    pill_badge(status.label_lang(lang), bg, fg).into_any_element()
+fn kbd_chip(keys: &'static str, label: &'static str, pal: Palette) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .child(
+            div()
+                .px(px(6.5))
+                .py(px(2.5))
+                .rounded(px(5.0))
+                .bg(pal.surface3)
+                .border_1()
+                .border_color(pal.border_strong)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text2)
+                .whitespace_nowrap()
+                .child(keys),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(pal.muted)
+                .whitespace_nowrap()
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn footer_link(
+    id: &'static str,
+    label: &'static str,
+    url: &'static str,
+    pal: Palette,
+) -> AnyElement {
+    div()
+        .id(id)
+        .px(px(4.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(pal.muted)
+        .cursor_pointer()
+        .hover(move |s| s.text_color(pal.text))
+        .active(move |s| s.opacity(0.75))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            open_external(url);
+        })
+        .child(label)
+        .into_any_element()
 }
 
 fn studio_switch(
@@ -402,6 +519,7 @@ fn section_title(label: impl Into<SharedString>, pal: Palette) -> AnyElement {
 pub struct SettingsModalView {
     store: Entity<AppStore>,
     tab: SettingsTab,
+    was_open: bool,
     sound_sub: usize, // 0 = Nhạc chuông, 1 = Thông báo
     playing_file: Option<String>,
     playing_seq: u64,
@@ -477,6 +595,7 @@ impl SettingsModalView {
         Self {
             store,
             tab: SettingsTab::General,
+            was_open: false,
             sound_sub: 0,
             playing_file: None,
             playing_seq: 0,
@@ -495,6 +614,7 @@ impl SettingsModalView {
         self.editing_qr_idx = None;
         self.store.update(cx, |s, cx| {
             s.settings_open = false;
+            s.settings_target_tab = None;
             cx.notify();
         });
     }
@@ -1917,155 +2037,324 @@ impl SettingsModalView {
         &self,
         lang: Lang,
         cfg: &window_state::ShellSettings,
-        me_name: &str,
-        tray_ok: bool,
+        upd: &UpdateState,
         pal: Palette,
     ) -> AnyElement {
-        let disp = crate::app::display_info();
-        let disp_text = if disp.model.is_empty() {
-            format!("{}Hz · @{}x", disp.hz, disp.scale)
-        } else {
-            format!("{} · {}Hz", disp.model, disp.hz)
-        };
-        let account_label = if me_name.trim().is_empty() {
-            t(lang, "Đã kết nối Zalo", "Connected to Zalo").to_string()
-        } else {
-            me_name.to_string()
-        };
-
-        let groups = feature_groups_lang(
-            FeatureCtx {
-                tray_ok,
-                notifications: cfg.notifications,
-                sound: cfg.sound,
-                minimize_to_tray: true,
-            },
-            lang,
-        );
-        let total_feats: usize = groups.iter().map(|g| g.rows.len()).sum();
-        let ready_feats: usize = groups
-            .iter()
-            .flat_map(|g| g.rows.iter())
-            .filter(|r| r.status == FeatStatus::Ready)
-            .count();
-        let feat_summary = if lang.is_en() {
-            format!("{ready_feats}/{total_feats} ready")
-        } else {
-            format!("{ready_feats}/{total_feats} hoạt động")
-        };
-
         let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
             div()
-                .size(px(36.0))
-                .rounded(px(9.0))
+                .size(px(40.0))
+                .rounded(px(10.0))
                 .overflow_hidden()
                 .flex_shrink_0()
                 .child(
                     img(ImageSource::Render(logo))
-                        .size(px(36.0))
-                        .rounded(px(9.0))
+                        .size(px(40.0))
+                        .rounded(px(10.0))
                         .object_fit(ObjectFit::Cover),
                 )
                 .into_any_element()
         } else {
             div()
-                .size(px(36.0))
-                .rounded(px(9.0))
+                .size(px(40.0))
+                .rounded(px(10.0))
                 .bg(pal.accent)
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .child(icon(IconKind::Chat, 19.0, pal.accent_ink))
+                .child(icon(IconKind::Chat, 20.0, pal.accent_ink))
                 .into_any_element()
         };
 
-        let st_auto = self.store.clone();
+        let cur_ver = format!("v{}", updater::CURRENT_VERSION);
+        let has_notice = upd.has_update_notice();
+        let can_self_replace = upd.install_kind.can_self_replace();
 
-        let mut feat_col = div().w_full().flex().flex_col().gap(px(8.0));
-        for g in groups {
-            let mut card = div()
-                .w_full()
-                .rounded(px(12.0))
-                .bg(pal.surface)
+        let (status_text, status_color, progress_ratio, notes_line, release_url_opt): (
+            String,
+            gpui::Hsla,
+            Option<f32>,
+            Option<String>,
+            Option<String>,
+        ) = match &upd.phase {
+            UpdatePhase::Idle => (
+                t(
+                    lang,
+                    "Sẵn sàng kiểm tra phiên bản mới",
+                    "Ready to check for updates",
+                )
+                .to_string(),
+                pal.muted,
+                None,
+                None,
+                None,
+            ),
+            UpdatePhase::Checking => (
+                t(
+                    lang,
+                    "Đang kiểm tra phiên bản mới…",
+                    "Checking for updates…",
+                )
+                .to_string(),
+                pal.muted,
+                None,
+                None,
+                None,
+            ),
+            UpdatePhase::UpToDate => {
+                let text = match upd.last_checked_hm.as_deref().filter(|s| !s.is_empty()) {
+                    Some(hm) => {
+                        if lang.is_en() {
+                            format!("You're up to date · Checked at {hm}")
+                        } else {
+                            format!("Bạn đang dùng phiên bản mới nhất · {hm}")
+                        }
+                    }
+                    None => t(
+                        lang,
+                        "Bạn đang dùng phiên bản mới nhất",
+                        "You're on the latest version",
+                    )
+                    .to_string(),
+                };
+                (text, pal.green, None, None, None)
+            }
+            UpdatePhase::Available(rel) => {
+                let text = if !can_self_replace || rel.asset_url.is_none() {
+                    if lang.is_en() {
+                        format!("v{} available · Install via package manager or release page", rel.version)
+                    } else {
+                        format!("Có bản mới v{} · Tải từ trang phát hành hoặc trình quản lý gói", rel.version)
+                    }
+                } else if lang.is_en() {
+                    format!("Version v{} is available", rel.version)
+                } else {
+                    format!("Có phiên bản mới v{}", rel.version)
+                };
+                let notes = if rel.notes.trim().is_empty() {
+                    None
+                } else {
+                    Some(rel.notes.clone())
+                };
+                (
+                    text,
+                    pal.accent_fg,
+                    None,
+                    notes,
+                    Some(rel.release_url.clone()),
+                )
+            }
+            UpdatePhase::Downloading {
+                release,
+                downloaded,
+                total,
+            } => {
+                let (pct, ratio, meta) = if *total > 0 {
+                    let r = (*downloaded as f64 / *total as f64).clamp(0.0, 1.0);
+                    let p = (r * 100.0).round() as u32;
+                    (
+                        p,
+                        r as f32,
+                        format!(
+                            "{} / {}",
+                            updater::format_mb(*downloaded),
+                            updater::format_mb(*total)
+                        ),
+                    )
+                } else {
+                    (0, 0.15, updater::format_mb(*downloaded))
+                };
+                let text = if *total > 0 {
+                    if lang.is_en() {
+                        format!("Downloading v{}… {pct}% ({meta})", release.version)
+                    } else {
+                        format!("Đang tải v{}… {pct}% ({meta})", release.version)
+                    }
+                } else if lang.is_en() {
+                    format!("Downloading v{}… {meta}", release.version)
+                } else {
+                    format!("Đang tải v{}… {meta}", release.version)
+                };
+                (text, pal.accent_fg, Some(ratio), None, None)
+            }
+            UpdatePhase::ReadyToRestart { release, .. } => {
+                let text = if lang.is_en() {
+                    format!("v{} downloaded — restart to apply", release.version)
+                } else {
+                    format!("Đã tải xong v{} — khởi động lại để áp dụng", release.version)
+                };
+                (text, pal.green, Some(1.0), None, None)
+            }
+            UpdatePhase::Applying(release) => {
+                let text = if lang.is_en() {
+                    format!("Applying v{}…", release.version)
+                } else {
+                    format!("Đang áp dụng v{}…", release.version)
+                };
+                (text, pal.accent_fg, Some(1.0), None, None)
+            }
+            UpdatePhase::Error(err) => (err.clone(), pal.danger, None, None, None),
+        };
+
+        let st_check = self.store.clone();
+        let st_dl = self.store.clone();
+        let st_apply = self.store.clone();
+
+        let action_el: AnyElement = match &upd.phase {
+            UpdatePhase::Checking => div()
+                .px(px(11.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(pal.surface2)
                 .border_1()
                 .border_color(pal.border)
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(11.0))
-                        .py(px(7.0))
-                        .bg(pal.surface2)
-                        .border_b_1()
-                        .border_color(pal.line_soft)
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .child(icon(feature_icon(g.icon), 13.0, pal.accent_fg))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.text)
-                                .child(g.title),
-                        ),
-                );
-
-            for (r_idx, r) in g.rows.iter().enumerate() {
-                card = card.child(
-                    div()
-                        .w_full()
-                        .px(px(11.0))
-                        .py(px(7.0))
-                        .when(r_idx > 0, |d| d.border_t_1().border_color(pal.line_soft))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(pal.text)
-                                        .child(r.label),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(pal.muted)
-                                        .whitespace_normal()
-                                        .child(r.detail),
-                                ),
-                        )
-                        .child(status_badge(r.status, lang, pal)),
-                );
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.muted)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .child(t(lang, "Đang kiểm tra…", "Checking…"))
+                .into_any_element(),
+            UpdatePhase::Downloading { .. } => div()
+                .px(px(11.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(pal.accent_soft)
+                .border_1()
+                .border_color(hexa(0x3f9bff, 0.30))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.accent_fg)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .child(t(lang, "Đang tải…", "Downloading…"))
+                .into_any_element(),
+            UpdatePhase::Applying(_) => div()
+                .px(px(11.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(pal.accent_soft)
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.accent_fg)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .child(t(lang, "Đang cài…", "Applying…"))
+                .into_any_element(),
+            UpdatePhase::Available(rel) => {
+                let direct = can_self_replace && rel.asset_url.is_some();
+                let btn_label = if direct {
+                    t(lang, "Cập nhật", "Update")
+                } else {
+                    t(lang, "Tải về", "Download")
+                };
+                let btn_icon = if direct {
+                    IconKind::Download
+                } else {
+                    IconKind::ExternalLink
+                };
+                div()
+                    .id("set-sys-update-go")
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(pal.accent)
+                    .text_color(pal.accent_ink)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.accent2))
+                    .active(move |s| s.opacity(0.86))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        updater_actions::start_download_update(st_dl.clone(), cx);
+                    })
+                    .child(icon(btn_icon, 13.5, pal.accent_ink))
+                    .child(btn_label)
+                    .into_any_element()
             }
-            feat_col = feat_col.child(card);
-        }
+            UpdatePhase::ReadyToRestart { .. } => div()
+                .id("set-sys-update-restart")
+                .px(px(12.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .bg(pal.green)
+                .text_color(hex(0xffffff))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .flex_shrink_0()
+                .cursor_pointer()
+                .hover(move |s| s.opacity(0.92))
+                .active(move |s| s.opacity(0.84))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    updater_actions::apply_staged_update_and_restart(st_apply.clone(), cx);
+                })
+                .child(icon(IconKind::RotateCw, 13.5, hex(0xffffff)))
+                .child(t(lang, "Khởi động lại", "Restart"))
+                .into_any_element(),
+            UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error(_) => {
+                let label = if matches!(upd.phase, UpdatePhase::Error(_)) {
+                    t(lang, "Thử lại", "Retry")
+                } else {
+                    t(lang, "Kiểm tra", "Check")
+                };
+                div()
+                    .id("set-sys-update-check")
+                    .px(px(11.0))
+                    .py(px(7.0))
+                    .rounded(px(9.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .text_color(pal.text)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .whitespace_nowrap()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .active(move |s| s.opacity(0.84))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        updater_actions::check_for_updates_now(st_check.clone(), true, cx);
+                    })
+                    .child(icon(IconKind::RotateCw, 13.0, pal.text2))
+                    .child(label)
+                    .into_any_element()
+            }
+        };
 
-        div()
+        // Tầng 1: Hero Card Phiên bản & Cập nhật
+        let mut version_card = div()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(if has_notice {
+                hexa(0x3f9bff, if pal.is_dark { 0.42 } else { 0.36 })
+            } else {
+                pal.border
+            })
             .flex()
             .flex_col()
             .gap(px(10.0))
-            // Account & version card — 1:1 với main:src/ui/settings.rs::SystemPanel
             .child(
                 div()
                     .w_full()
-                    .p(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(pal.surface)
-                    .border_1()
-                    .border_color(pal.border)
                     .flex()
                     .items_center()
                     .gap(px(12.0))
@@ -2076,30 +2365,121 @@ impl SettingsModalView {
                             .min_w(px(0.0))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(3.0))
                             .child(
                                 div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.text)
-                                    .child("Zalux"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.5))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.text)
+                                            .child("Zalux"),
+                                    )
+                                    .child(pill_badge(
+                                        cur_ver,
+                                        if has_notice {
+                                            pal.accent_soft
+                                        } else {
+                                            pal.surface3
+                                        },
+                                        if has_notice {
+                                            pal.accent_fg
+                                        } else {
+                                            pal.text2
+                                        },
+                                    )),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(pal.muted)
-                                    .truncate()
-                                    .child(format!("{account_label} · {disp_text}")),
+                                    .text_size(px(12.0))
+                                    .text_color(status_color)
+                                    .whitespace_normal()
+                                    .child(status_text),
                             ),
                     )
-                    .child(pill_badge(
-                        format!("v{}", env!("CARGO_PKG_VERSION")),
-                        pal.accent_soft,
-                        pal.accent_fg,
-                    )),
-            )
-            // Tự khởi động cùng hệ thống — 1:1 với main:src/ui/settings.rs:820
-            .child(toggle_row(
+                    .child(action_el),
+            );
+
+        if let Some(ratio) = progress_ratio {
+            let fill_color = if matches!(upd.phase, UpdatePhase::ReadyToRestart { .. }) {
+                pal.green
+            } else {
+                pal.accent
+            };
+            version_card = version_card.child(
+                div()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded_full()
+                    .bg(pal.surface3)
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(ratio.clamp(0.0, 1.0)))
+                            .rounded_full()
+                            .bg(fill_color),
+                    ),
+            );
+        }
+
+        if let Some(notes) = notes_line {
+            let mut notes_row = div()
+                .w_full()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .whitespace_normal()
+                        .child(notes),
+                );
+            if let Some(rel_url) = release_url_opt {
+                notes_row = notes_row.child(
+                    div()
+                        .id("set-sys-release-notes")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.accent_fg)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(move |s| s.underline())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            open_external(&rel_url);
+                        })
+                        .child(t(lang, "Chi tiết", "Details")),
+                );
+            }
+            version_card = version_card.child(notes_row);
+        }
+
+        let st_auto = self.store.clone();
+        let st_upd = self.store.clone();
+
+        // Tầng 2: Khối gộp công tắc Hệ thống (1 khung, kẻ mảnh line_soft)
+        let system_group = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(grouped_toggle_row(
                 "set-sys-autostart",
                 IconKind::Sparkles,
                 t(
@@ -2114,63 +2494,156 @@ impl SettingsModalView {
                 ),
                 cfg.autostart,
                 false,
+                false,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(&st_auto, json!({ "autostart": v }), Some(window), cx);
                 },
             ))
-            // Feature status (matching main:src/ui/settings.rs SystemPanel)
+            .child(grouped_toggle_row(
+                "set-sys-autocheck",
+                IconKind::RotateCw,
+                t(
+                    lang,
+                    "Tự động kiểm tra cập nhật",
+                    "Check for updates automatically",
+                ),
+                t(
+                    lang,
+                    "Kiểm tra phiên bản mới ở nền từ GitHub Releases",
+                    "Silently check for new releases in the background",
+                ),
+                cfg.auto_check_updates,
+                false,
+                true,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(
+                        &st_upd,
+                        json!({ "auto_check_updates": v }),
+                        Some(window),
+                        cx,
+                    );
+                },
+            ));
+
+        // Tầng 2b: Phím tắt gọn dạng kbd chips
+        let shortcuts_card = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(16.0))
+            .gap_y(px(8.0))
+            .child(kbd_chip(
+                "Ctrl+Shift+P",
+                t(lang, "Thiết lập", "Settings"),
+                pal,
+            ))
+            .child(kbd_chip("Ctrl+K", t(lang, "Tìm hội thoại", "Search chats"), pal))
+            .child(kbd_chip(
+                "Ctrl+V",
+                t(lang, "Dán ảnh / tệp", "Paste media"),
+                pal,
+            ));
+
+        // Tầng 3: Footer gọn — hàng link (3) nằm trên dòng disclaimer (4)
+        let footer = div()
+            .w_full()
+            .pt(px(12.0))
+            .border_t_1()
+            .border_color(pal.line_soft)
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(5.0))
             .child(
                 div()
-                    .w_full()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(section_title(
-                        t(lang, "Trạng thái tính năng", "Feature status"),
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(footer_link("set-sys-link-gh", "GitHub", updater::GITHUB_URL, pal))
+                    .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
+                    .child(footer_link(
+                        "set-sys-link-rel",
+                        t(lang, "Ghi chú phát hành", "Release notes"),
+                        updater::RELEASES_URL,
                         pal,
                     ))
-                    .child(pill_badge(
-                        feat_summary,
-                        hexa(0x22c55e, if pal.is_dark { 0.16 } else { 0.13 }),
-                        pal.green,
+                    .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
+                    .child(footer_link(
+                        "set-sys-link-issues",
+                        t(lang, "Báo lỗi", "Report issue"),
+                        updater::ISSUES_URL,
+                        pal,
                     )),
             )
-            .child(feat_col)
-            // Shortcuts hint — khớp nguyên văn main:src/ui/settings.rs:861
             .child(
                 div()
-                    .w_full()
-                    .pt(px(8.0))
-                    .border_t_1()
-                    .border_color(pal.line_soft)
                     .text_size(px(11.0))
-                    .text_color(pal.muted)
+                    .text_color(pal.faint)
                     .text_center()
                     .child(t(
                         lang,
-                        "Phím tắt: Ctrl+Shift+P Cài đặt · Ctrl+K Tìm hội thoại · Ctrl+V Dán ảnh/tệp",
-                        "Shortcuts: Ctrl+Shift+P Settings · Ctrl+K Search chats · Ctrl+V Paste media",
+                        "Zalux là dự án độc lập, không liên kết với VNG / Zalo.",
+                        "Zalux is an independent project, not affiliated with VNG / Zalo.",
                     )),
+            );
+
+        div()
+            .w_full()
+            .min_h(px(456.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(version_card)
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(section_title(t(lang, "Hệ thống", "System"), pal)),
             )
+            .child(system_group)
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(section_title(t(lang, "Phím tắt", "Shortcuts"), pal)),
+            )
+            .child(shortcuts_card)
+            .child(div().flex_1().min_h(px(16.0)))
+            .child(footer)
             .into_any_element()
     }
 }
 
 impl Render for SettingsModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_open, lang, cfg, me_name, hidden_pin_count) = {
+        let (is_open, target_tab, lang, cfg, hidden_pin_count, update_state) = {
             let s = self.store.read(cx);
             (
                 s.settings_open,
+                s.settings_target_tab,
                 s.lang(),
                 s.shell_settings.clone(),
-                s.me.name.clone(),
                 s.hidden_pin_count(),
+                s.update_state.clone(),
             )
         };
         if !is_open {
+            self.was_open = false;
             return div().into_any_element();
+        }
+        if !self.was_open {
+            self.was_open = true;
+            if let Some(idx) = target_tab {
+                self.tab = SettingsTab::from_index(idx);
+            }
         }
         if self.last_lang != lang {
             self.last_lang = lang;
@@ -2206,7 +2679,8 @@ impl Render for SettingsModalView {
         }
 
         let pal = palette(&cfg.theme);
-        let tray_ok = SystemManager::tray_available();
+        let has_update_notice = update_state.has_update_notice();
+        let update_ready = matches!(update_state.phase, UpdatePhase::ReadyToRestart { .. });
 
         let view_close = cx.entity();
         let on_close_header = cx.listener(|this, _, _, cx| {
@@ -2259,16 +2733,7 @@ impl Render for SettingsModalView {
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
                             .child(t(lang, "Thiết lập Zalux", "Zalux Settings")),
-                    )
-                    .child(pill_badge(
-                        format!("v{}", env!("CARGO_PKG_VERSION")),
-                        if pal.is_dark {
-                            hexa(0xffffff, 0.06)
-                        } else {
-                            pal.surface2
-                        },
-                        pal.text2,
-                    )),
+                    ),
             )
             .child(
                 div()
@@ -2334,40 +2799,49 @@ impl Render for SettingsModalView {
                     pal.muted,
                 )
             };
-            tab_bar = tab_bar.child(
-                div()
-                    .id(tab_item.id())
-                    .flex_1()
-                    .min_w_0()
-                    .py(px(6.5))
-                    .px(px(4.0))
-                    .rounded(px(8.5))
-                    .bg(pill_bg)
-                    .border_1()
-                    .border_color(pill_border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .font_weight(if is_active {
-                        FontWeight::SEMIBOLD
+            let mut tab_el = div()
+                .id(tab_item.id())
+                .flex_1()
+                .min_w_0()
+                .py(px(6.5))
+                .px(px(4.0))
+                .rounded(px(8.5))
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .text_size(px(12.0))
+                .font_weight(if is_active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(pill_fg)
+                .whitespace_nowrap()
+                .truncate()
+                .cursor_pointer()
+                .hover(move |s| {
+                    if is_active {
+                        s
                     } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(pill_fg)
-                    .whitespace_nowrap()
-                    .truncate()
-                    .cursor_pointer()
-                    .hover(move |s| {
-                        if is_active {
-                            s
-                        } else {
-                            s.text_color(pal.text)
-                        }
-                    })
-                    .on_click(on_tab)
-                    .child(tab_item.label(lang)),
-            );
+                        s.text_color(pal.text)
+                    }
+                })
+                .on_click(on_tab)
+                .child(tab_item.label(lang));
+            if tab_item == SettingsTab::System && has_update_notice {
+                tab_el = tab_el.child(
+                    div()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(if update_ready { pal.green } else { pal.accent }),
+                );
+            }
+            tab_bar = tab_bar.child(tab_el);
         }
 
         let body: AnyElement = match self.tab {
@@ -2377,7 +2851,7 @@ impl Render for SettingsModalView {
             }
             SettingsTab::Sound => self.render_sound_tab(lang, &cfg, pal, cx),
             SettingsTab::QuickReply => self.render_quick_reply_tab(lang, &cfg, pal, cx),
-            SettingsTab::System => self.render_system_tab(lang, &cfg, &me_name, tray_ok, pal),
+            SettingsTab::System => self.render_system_tab(lang, &cfg, &update_state, pal),
         };
 
         let card = div()

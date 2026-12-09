@@ -392,6 +392,11 @@ fn spawn_player(file: &Path) -> Option<std::process::Child> {
         .unwrap_or(false);
     let player = choose_player(which, is_wav)?;
     let mut cmd = std::process::Command::new(player);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.args(player_args(player, file))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -559,6 +564,11 @@ pub fn play(file: &Path) {
         return;
     };
     let mut cmd = std::process::Command::new(player);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.args(player_args(player, file))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

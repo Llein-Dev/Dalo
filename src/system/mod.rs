@@ -1,12 +1,13 @@
 //! Tích hợp desktop shell (Linux / đa nền tảng): tray (pure DBus SNI),
 //! notification (DBus), dock badge (Unity LauncherEntry), âm thanh, và
-//! persist hình học cửa sổ cho frontend GPUI — không phụ thuộc GTK hay Dioxus.
+//! lưu trữ hình học cửa sổ cho giao diện GPUI thuần Rust.
 
 pub mod appicon;
 pub mod dock_badge;
 pub mod notification;
 pub mod sound;
 pub mod tray;
+pub mod updater;
 pub mod window_state;
 pub mod zalo_emoji_font;
 

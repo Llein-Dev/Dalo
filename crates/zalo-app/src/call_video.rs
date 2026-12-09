@@ -244,10 +244,133 @@ pub struct VideoDeviceInfo {
     pub is_ir: bool,
 }
 
-/// Quét danh sách camera thật (`/sys/class/video4linux/video*`), bỏ node metadata (`index != 0`),
-/// tự gắn cờ & đẩy camera hồng ngoại (IR) xuống cuối danh sách (camera màu luôn ưu tiên trước).
+/// Phân tích danh sách camera từ đầu ra `ffmpeg -list_devices true -f dshow -i dummy` (Windows).
+#[allow(dead_code)]
+pub(crate) fn parse_dshow_video_devices(stderr_text: &str) -> Vec<VideoDeviceInfo> {
+    let mut list = Vec::new();
+    let mut in_video_section = true;
+    for line in stderr_text.lines() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("directshow audio devices") {
+            in_video_section = false;
+            continue;
+        }
+        if low.contains("directshow video devices") {
+            in_video_section = true;
+            continue;
+        }
+        if low.contains("alternative name") {
+            continue;
+        }
+        if line.contains("(audio)") {
+            continue;
+        }
+        if !in_video_section && !line.contains("(video)") {
+            continue;
+        }
+        if let Some(first_q) = line.find('"') {
+            let rest = &line[first_q + 1..];
+            if let Some(end_q) = rest.find('"') {
+                let raw_name = rest[..end_q].trim();
+                if !raw_name.is_empty() {
+                    let is_ir = is_ir_camera_label(raw_name);
+                    list.push(VideoDeviceInfo {
+                        path: format!("video={raw_name}"),
+                        label: raw_name.to_string(),
+                        is_ir,
+                    });
+                }
+            }
+        }
+    }
+    list.sort_by_key(|d| d.is_ir);
+    list
+}
+
+/// Phân tích danh sách camera từ đầu ra `ffmpeg -f avfoundation -list_devices true -i ""` (macOS).
+#[allow(dead_code)]
+pub(crate) fn parse_avfoundation_video_devices(stderr_text: &str) -> Vec<VideoDeviceInfo> {
+    let mut list = Vec::new();
+    let mut in_video = false;
+    for line in stderr_text.lines() {
+        if line.contains("AVFoundation video devices") {
+            in_video = true;
+            continue;
+        }
+        if line.contains("AVFoundation audio devices") {
+            break;
+        }
+        if !in_video {
+            continue;
+        }
+        if let Some(after) = line.split("] [").nth(1) {
+            if let Some((idx_raw, name_raw)) = after.split_once(']') {
+                let idx = idx_raw.trim();
+                let name = name_raw.trim();
+                if idx.is_empty()
+                    || !idx.chars().all(|c| c.is_ascii_digit())
+                    || name.is_empty()
+                    || name.to_ascii_lowercase().contains("capture screen")
+                {
+                    continue;
+                }
+                let is_ir = is_ir_camera_label(name);
+                list.push(VideoDeviceInfo {
+                    path: format!("{idx}:none"),
+                    label: name.to_string(),
+                    is_ir,
+                });
+            }
+        }
+    }
+    list.sort_by_key(|d| d.is_ir);
+    list
+}
+
+/// Quét danh sách camera thật theo từng OS:
+/// - Linux: `/sys/class/video4linux/video*` (bỏ node metadata `index != 0`).
+/// - Windows: `ffmpeg -list_devices true -f dshow -i dummy`.
+/// - macOS: `ffmpeg -f avfoundation -list_devices true -i ""`.
+/// Tự gắn cờ & đẩy camera hồng ngoại (IR) xuống cuối danh sách (camera màu luôn ưu tiên trước).
 pub fn list_video_devices() -> Vec<VideoDeviceInfo> {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let mut cmd = Command::new("ffmpeg");
+        cmd.creation_flags(0x0800_0000)
+            .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Ok(out) = cmd.output() {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return parse_dshow_video_devices(&text);
+        }
+        return Vec::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("ffmpeg")
+            .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+        {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return parse_avfoundation_video_devices(&text);
+        }
+        return Vec::new();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         return Vec::new();
     }
@@ -330,7 +453,18 @@ pub fn camera_device() -> String {
     if let Some(first) = devs.first() {
         return first.path.clone();
     }
-    "/dev/video0".to_string()
+    #[cfg(target_os = "windows")]
+    {
+        return "video=Integrated Camera".to_string();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return "0:none".to_string();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        "/dev/video0".to_string()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -851,7 +985,13 @@ fn video_pipe_with_id(
     }
 
     // Fallback: `ffmpeg` với cờ độ trễ thấp (`-fflags nobuffer -flags low_delay -probesize 32`).
-    let mut child = Command::new("ffmpeg")
+    let mut ff_cmd = Command::new("ffmpeg");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        ff_cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = ff_cmd
         .args([
             "-hide_banner",
             "-loglevel",
@@ -1584,5 +1724,31 @@ mod tests {
             out2[0].annexb,
             vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0xaa, 0xbb]
         );
+    }
+
+    #[test]
+    fn parses_windows_dshow_and_macos_avfoundation_cameras_and_sorts_ir_last() {
+        let dshow_sample = "\
+[dshow @ 000001] \"Integrated IR Camera\" (video)\n\
+[dshow @ 000001]   Alternative name \"@device_pnp_\\\\?\\usb#vid_1\"\n\
+[dshow @ 000001] \"HD Pro Webcam C920\" (video)\n\
+[dshow @ 000001] \"Microphone Array\" (audio)\n";
+        let win_cams = parse_dshow_video_devices(dshow_sample);
+        assert_eq!(win_cams.len(), 2);
+        assert_eq!(win_cams[0].path, "video=HD Pro Webcam C920");
+        assert!(!win_cams[0].is_ir);
+        assert_eq!(win_cams[1].path, "video=Integrated IR Camera");
+        assert!(win_cams[1].is_ir);
+
+        let avf_sample = "\
+[AVFoundation indev @ 0x1] AVFoundation video devices:\n\
+[AVFoundation indev @ 0x1] [0] FaceTime HD Camera\n\
+[AVFoundation indev @ 0x1] [1] Capture screen 0\n\
+[AVFoundation indev @ 0x1] AVFoundation audio devices:\n\
+[AVFoundation indev @ 0x1] [0] MacBook Pro Microphone\n";
+        let mac_cams = parse_avfoundation_video_devices(avf_sample);
+        assert_eq!(mac_cams.len(), 1);
+        assert_eq!(mac_cams[0].path, "0:none");
+        assert_eq!(mac_cams[0].label, "FaceTime HD Camera");
     }
 }

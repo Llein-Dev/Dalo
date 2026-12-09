@@ -262,6 +262,37 @@ pub fn bake_badge(rgba: &mut [u8], size: usize, label: &str) {
     }
 }
 
+pub const TRAY_ICON_SIZE: usize = 32;
+pub const WINDOW_ICON_SIZE: usize = 64;
+
+pub fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
+    let img = image::load_from_memory(include_bytes!("../../assets/zalux.png"))
+        .ok()?
+        .to_rgba8();
+    let resized = image::imageops::resize(
+        &img,
+        size as u32,
+        size as u32,
+        image::imageops::FilterType::Triangle,
+    );
+    Some((resized.into_raw(), size))
+}
+
+/// Chuyển RGBA sang BGRA premultiplied alpha cho `CreateDIBSection` 32bpp trên Win32.
+#[allow(dead_code)]
+pub fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for px in rgba.chunks_exact(4) {
+        let a = px[3] as u32;
+        let pm = |c: u8| ((c as u32 * a + 127) / 255) as u8;
+        bgra.push(pm(px[2]));
+        bgra.push(pm(px[1]));
+        bgra.push(pm(px[0]));
+        bgra.push(px[3]);
+    }
+    bgra
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use ksni::TrayMethods;
@@ -269,27 +300,12 @@ mod platform {
     use tracing::warn;
 
     use super::{
-        badge_label, bake_badge, menu_event_is_echo, note_installed, tray_notify, unread_total,
-        window_title, BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE,
+        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, TRAY_ICON_SIZE, badge_label,
+        bake_badge, base_icon_rgba, menu_event_is_echo, note_installed, tray_notify, unread_total,
+        window_title,
     };
-    use crate::i18n::{t, Lang};
-    use crate::system::{window_state, EventTx};
-
-    pub(super) const TRAY_ICON_SIZE: usize = 32;
-    pub(super) const WINDOW_ICON_SIZE: usize = 64;
-
-    pub(super) fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
-        let img = image::load_from_memory(include_bytes!("../../assets/zalux.png"))
-            .ok()?
-            .to_rgba8();
-        let resized = image::imageops::resize(
-            &img,
-            size as u32,
-            size as u32,
-            image::imageops::FilterType::Triangle,
-        );
-        Some((resized.into_raw(), size))
-    }
+    use crate::i18n::{Lang, t};
+    use crate::system::{EventTx, window_state};
 
     fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
         let mut argb = Vec::with_capacity(rgba.len());
@@ -435,7 +451,300 @@ mod platform {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::ptr;
+
+    use serde_json::json;
+    use tracing::warn;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteObject,
+    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
+        HWND_MESSAGE, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_DESTROY,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
+    };
+
+    use super::{
+        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE, TRAY_ICON_SIZE, badge_label,
+        bake_badge, base_icon_rgba, menu_event_is_echo, note_installed,
+        rgba_to_premultiplied_bgra, unread_total, window_title,
+    };
+    use crate::i18n::{Lang, t};
+    use crate::system::{EventTx, window_state};
+
+    const WM_TRAYICON: u32 = WM_USER + 1;
+    const TRAY_UID: u32 = 1;
+    const TIMER_SYNC_ID: usize = 1;
+    const CMD_SHOW_MAIN: usize = 1001;
+    const CMD_SETTINGS: usize = 1002;
+    const CMD_QUIT: usize = 1003;
+
+    fn wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn write_tip(dst: &mut [u16; 128], text: &str) {
+        dst.fill(0);
+        for (i, u) in text.encode_utf16().take(127).enumerate() {
+            dst[i] = u;
+        }
+    }
+
+    fn emit_action(payload: serde_json::Value) {
+        if menu_event_is_echo(crate::system::unix_ms()) {
+            return;
+        }
+        if let Some(tx) = EVENT_TX.get() {
+            let _ = tx.send(("system-event".to_string(), payload));
+        }
+    }
+
+    unsafe fn create_hicon_32(base_rgba: &[u8], unread: i64) -> HICON {
+        let mut rgba = base_rgba.to_vec();
+        let lbl = badge_label(unread);
+        if !lbl.is_empty() {
+            bake_badge(&mut rgba, TRAY_ICON_SIZE, &lbl);
+        }
+        let bgra = rgba_to_premultiplied_bgra(&rgba);
+
+        let mut bmi: BITMAPINFO = core::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: TRAY_ICON_SIZE as i32,
+            biHeight: -(TRAY_ICON_SIZE as i32), // top-down DIB
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: bgra.len() as u32,
+            ..Default::default()
+        };
+
+        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+        let hbm_color = CreateDIBSection(
+            ptr::null_mut(),
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits,
+            ptr::null_mut(),
+            0,
+        );
+        if hbm_color.is_null() || bits.is_null() {
+            if !hbm_color.is_null() {
+                DeleteObject(hbm_color);
+            }
+            return ptr::null_mut();
+        }
+        ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+
+        let mask_bytes = vec![0u8; (TRAY_ICON_SIZE * TRAY_ICON_SIZE) / 8];
+        let hbm_mask = CreateBitmap(
+            TRAY_ICON_SIZE as i32,
+            TRAY_ICON_SIZE as i32,
+            1,
+            1,
+            mask_bytes.as_ptr() as *const core::ffi::c_void,
+        );
+        if hbm_mask.is_null() {
+            DeleteObject(hbm_color);
+            return ptr::null_mut();
+        }
+
+        let info = ICONINFO {
+            fIcon: 1,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&info);
+        DeleteObject(hbm_mask);
+        DeleteObject(hbm_color);
+        hicon
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND) {
+        let settings = window_state::settings();
+        let lang = Lang::from_code(&settings.lang);
+        let hmenu = CreatePopupMenu();
+        if hmenu.is_null() {
+            return;
+        }
+        let lbl_open = wide_nul(t(lang, "Mở Zalux", "Open Zalux"));
+        let lbl_settings = wide_nul(t(lang, "Cài đặt", "Settings"));
+        let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
+
+        AppendMenuW(hmenu, MF_STRING, CMD_SHOW_MAIN, lbl_open.as_ptr());
+        AppendMenuW(hmenu, MF_STRING, CMD_SETTINGS, lbl_settings.as_ptr());
+        AppendMenuW(hmenu, MF_SEPARATOR, 0, ptr::null());
+        AppendMenuW(hmenu, MF_STRING, CMD_QUIT, lbl_quit.as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            hmenu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            ptr::null(),
+        ) as usize;
+        DestroyMenu(hmenu);
+        PostMessageW(hwnd, 0, 0, 0);
+
+        match cmd {
+            CMD_SHOW_MAIN => emit_action(json!({ "action": "show-main" })),
+            CMD_SETTINGS => emit_action(json!({ "action": "open-settings" })),
+            CMD_QUIT => {
+                crate::system::mark_quitting();
+                emit_action(json!({ "action": "quit" }));
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                    std::process::exit(0);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_TRAYICON => {
+                let ev = (lparam as u32) & 0xffff;
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    emit_action(json!({ "action": "show-main" }));
+                } else if ev == WM_RBUTTONUP {
+                    show_context_menu(hwnd);
+                }
+                0
+            }
+            WM_DESTROY => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    pub fn install(event_tx: EventTx) {
+        let _ = EVENT_TX.set(event_tx);
+        let Some((base_rgba, _)) = base_icon_rgba(TRAY_ICON_SIZE) else {
+            return;
+        };
+        let _ = std::thread::Builder::new()
+            .name("zalux-win32-tray".into())
+            .spawn(move || unsafe {
+                let hinst = GetModuleHandleW(ptr::null());
+                let class_name = wide_nul("ZaluxTrayMessageWindow");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(wnd_proc),
+                    hInstance: hinst,
+                    lpszClassName: class_name.as_ptr(),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+
+                let hwnd = CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    class_name.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    HWND_MESSAGE,
+                    ptr::null_mut(),
+                    hinst,
+                    ptr::null(),
+                );
+                if hwnd.is_null() {
+                    warn!("[shell] không tạo được cửa sổ ẩn Win32 tray");
+                    return;
+                }
+
+                let mut current_unread = unread_total();
+                let mut current_icon = create_hicon_32(&base_rgba, current_unread);
+                let mut nid: NOTIFYICONDATAW = core::mem::zeroed();
+                nid.cbSize = core::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                nid.hWnd = hwnd;
+                nid.uID = TRAY_UID;
+                nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                nid.uCallbackMessage = WM_TRAYICON;
+                nid.hIcon = current_icon;
+                write_tip(&mut nid.szTip, &window_title(current_unread));
+
+                if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+                    if !current_icon.is_null() {
+                        DestroyIcon(current_icon);
+                    }
+                    warn!("[shell] không thể đăng ký Win32 Shell_NotifyIconW");
+                    return;
+                }
+
+                BADGE_DIRTY.store(false, ORDERING);
+                TRAY_ALIVE.store(true, ORDERING);
+                note_installed();
+                SetTimer(hwnd, TIMER_SYNC_ID, 350, None);
+
+                let mut msg: MSG = core::mem::zeroed();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_TIMER && msg.wParam == TIMER_SYNC_ID {
+                        if crate::system::is_quitting() {
+                            break;
+                        }
+                        let badge_dirty = BADGE_DIRTY.swap(false, ORDERING);
+                        let _ = MENU_DIRTY.swap(false, ORDERING);
+                        if badge_dirty {
+                            let next_unread = unread_total();
+                            if next_unread != current_unread {
+                                current_unread = next_unread;
+                                let next_icon = create_hicon_32(&base_rgba, current_unread);
+                                if !next_icon.is_null() {
+                                    let prev_icon = current_icon;
+                                    current_icon = next_icon;
+                                    nid.hIcon = current_icon;
+                                    write_tip(&mut nid.szTip, &window_title(current_unread));
+                                    Shell_NotifyIconW(NIM_MODIFY, &nid);
+                                    if !prev_icon.is_null() {
+                                        DestroyIcon(prev_icon);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                TRAY_ALIVE.store(false, ORDERING);
+                Shell_NotifyIconW(NIM_DELETE, &nid);
+                if !current_icon.is_null() {
+                    DestroyIcon(current_icon);
+                }
+            });
+    }
+}
+
+#[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 mod platform {
     use super::EVENT_TX;
     use crate::system::EventTx;
@@ -593,11 +902,10 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn base_icon_sizes_and_badge_bake() {
-        for size in [platform::TRAY_ICON_SIZE, platform::WINDOW_ICON_SIZE, 128] {
-            let (rgba, s) = platform::base_icon_rgba(size).expect("decode zalux.png");
+        for size in [TRAY_ICON_SIZE, WINDOW_ICON_SIZE, 128] {
+            let (rgba, s) = base_icon_rgba(size).expect("decode zalux.png");
             assert_eq!(s, size);
             assert_eq!(rgba.len(), size * size * 4);
             assert!(rgba.chunks_exact(4).any(|p| p[3] > 0));
@@ -608,6 +916,8 @@ mod tests {
                 .filter(|p| p[3] == 255 && p[0] > 180 && p[1] < 120 && p[2] < 120)
                 .count();
             assert!(red > 0);
+            let bgra = rgba_to_premultiplied_bgra(&baked);
+            assert_eq!(bgra.len(), size * size * 4);
         }
     }
 

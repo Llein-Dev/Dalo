@@ -9,6 +9,7 @@ pub mod media_cache;
 pub mod social_actions;
 pub mod store;
 pub mod types;
+pub mod updater_actions;
 pub mod video_player;
 
 use std::future::Future;

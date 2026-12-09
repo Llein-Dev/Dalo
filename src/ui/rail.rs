@@ -210,6 +210,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         unseen_notifs,
         trash_count,
         settings_open,
+        has_update_notice,
+        update_ready,
+        update_version,
     ) = {
         let s = store.read(cx);
         let pal = palette(&s.shell_settings.theme);
@@ -223,6 +226,12 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             .iter()
             .filter(|item| item.trashed)
             .count() as i64;
+        let has_update_notice = s.update_state.has_update_notice();
+        let update_ready = matches!(
+            s.update_state.phase,
+            crate::system::updater::UpdatePhase::ReadyToRestart { .. }
+        );
+        let update_version = s.update_state.available_version().map(str::to_string);
         (
             s.lang(),
             pal,
@@ -234,6 +243,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             s.unread_notifications_count() as i64,
             trash_count,
             s.settings_open,
+            has_update_notice,
+            update_ready,
+            update_version,
         )
     };
 
@@ -456,26 +468,112 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     );
 
     // Dưới cùng: duy nhất nút Thiết lập Zalux (42×42 bo 11px)
+    // Khi có phiên bản mới: hiện chấm tròn tinh tế 8px góc trên-phải (viền cắt trùng nền rail),
+    // bấm vào sẽ nhảy thẳng tới tab Hệ thống để cập nhật ngay.
     let st_settings = store.clone();
-    let btn_settings = rail_nav_btn(
-        "rail-btn-settings",
-        t(lang, "Thiết lập", "Settings"),
-        IconKind::Settings,
-        19.0,
-        11.0,
-        settings_open,
-        true,
-        None,
-        false,
-        pal,
-        move |_, cx| {
+    let settings_tooltip: SharedString = match update_version.as_deref() {
+        Some(ver) if has_update_notice => {
+            if lang.is_en() {
+                format!("Settings · Update v{ver} available").into()
+            } else {
+                format!("Thiết lập · Có bản cập nhật v{ver}").into()
+            }
+        }
+        _ => t(lang, "Thiết lập", "Settings").into(),
+    };
+    let (set_bg, set_border, set_icon_color, set_hover_bg) = if settings_open {
+        (
+            if pal.is_dark {
+                pal.accent_soft
+            } else {
+                pal.rail_active
+            },
+            if pal.is_dark {
+                hexa(0x3f9bff, 0.42)
+            } else {
+                hexa(0xffffff, 0.34)
+            },
+            hex(0xffffff),
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.24)
+            } else {
+                pal.rail_active
+            },
+        )
+    } else {
+        (
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.09)
+            } else {
+                hexa(0xffffff, 0.14)
+            },
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.18)
+            } else {
+                hexa(0xffffff, 0.24)
+            },
+            if pal.is_dark {
+                pal.accent_fg
+            } else {
+                hex(0xffffff)
+            },
+            if pal.is_dark {
+                hexa(0x0b7cff, 0.22)
+            } else {
+                hexa(0xffffff, 0.22)
+            },
+        )
+    };
+    let mut btn_settings = div()
+        .id("rail-btn-settings")
+        .relative()
+        .size(px(42.0))
+        .rounded(px(11.0))
+        .bg(set_bg)
+        .border_1()
+        .border_color(set_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |s| s.bg(set_hover_bg))
+        .tooltip(move |window, cx| Tooltip::new(settings_tooltip.clone()).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
             st_settings.update(cx, |s, cx| {
                 s.close_popovers();
+                if s.update_state.has_update_notice() {
+                    s.settings_target_tab = Some(4);
+                } else {
+                    s.settings_target_tab = None;
+                }
                 s.settings_open = true;
                 cx.notify();
             });
-        },
-    );
+        })
+        .child(icon(IconKind::Settings, 19.0, set_icon_color));
+
+    if has_update_notice {
+        let dot_color = if update_ready {
+            pal.green
+        } else if pal.is_dark {
+            pal.accent
+        } else {
+            hex(0x34d399)
+        };
+        btn_settings = btn_settings.child(
+            div()
+                .absolute()
+                .top(px(5.0))
+                .right(px(5.0))
+                .size(px(9.0))
+                .rounded_full()
+                .bg(dot_color)
+                .border_2()
+                .border_color(pal.rail),
+        );
+    }
 
     let _ = rail_tab_label(current_tab, lang);
 

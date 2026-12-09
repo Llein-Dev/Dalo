@@ -112,6 +112,8 @@ pub struct ShellSettings {
     pub minimize_to_tray: bool,
     /// Tự khởi động Zalux cùng phiên đăng nhập Linux (XDG autostart).
     pub autostart: bool,
+    /// Tự động kiểm tra bản cập nhật mới từ GitHub Releases ở nền.
+    pub auto_check_updates: bool,
     /// Giới hạn render về 60Hz (`false` = mở khoá Full Hz theo màn hình).
     pub cap_60fps: bool,
     /// Phát âm thanh cho notification mới.
@@ -161,6 +163,7 @@ impl Default for ShellSettings {
             notify_when_focused: false,
             minimize_to_tray: true,
             autostart: false,
+            auto_check_updates: true,
             cap_60fps: false,
             sound: true,
             noti_sound: String::new(),
@@ -201,6 +204,7 @@ impl ShellSettings {
                 | "notify_when_focused"
                 | "minimize_to_tray"
                 | "autostart"
+                | "auto_check_updates"
                 | "cap_60fps"
                 | "sound"
                 | "hide_typing"
@@ -215,6 +219,7 @@ impl ShellSettings {
                         "notify_when_focused" => out.notify_when_focused = b,
                         "minimize_to_tray" => out.minimize_to_tray = b,
                         "autostart" => out.autostart = b,
+                        "auto_check_updates" => out.auto_check_updates = b,
                         "cap_60fps" => out.cap_60fps = b,
                         "sound" => out.sound = b,
                         "hide_typing" => out.hide_typing = b,
@@ -450,8 +455,75 @@ pub fn sync_autostart(enabled: bool) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Đồng bộ tự khởi động trên Windows qua Registry user-scope (`HKCU\...\Run`, không cần UAC).
+#[cfg(target_os = "windows")]
+pub fn sync_autostart(enabled: bool) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+    let mut cmd = std::process::Command::new("reg");
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    if enabled {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let quoted = format!("\"{}\"", exe.to_string_lossy());
+        cmd.args(["add", RUN_KEY, "/v", "Zalux", "/t", "REG_SZ", "/d", &quoted, "/f"]);
+    } else {
+        cmd.args(["delete", RUN_KEY, "/v", "Zalux", "/f"]);
+    }
+    let _ = cmd.status();
+}
+
+/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/io.zalux.ZaluxR.plist`.
+#[cfg(target_os = "macos")]
+pub fn sync_autostart(enabled: bool) {
+    let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) else {
+        return;
+    };
+    let dir = home.join("Library").join("LaunchAgents");
+    let plist_path = dir.join("io.zalux.ZaluxR.plist");
+    if !enabled {
+        let _ = fs::remove_file(&plist_path);
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_escaped = xml_escape_plist(&exe.to_string_lossy());
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+<plist version=\"1.0\">\n\
+<dict>\n\
+  <key>Label</key><string>io.zalux.ZaluxR</string>\n\
+  <key>ProgramArguments</key>\n\
+  <array><string>{exe_escaped}</string></array>\n\
+  <key>RunAtLoad</key><true/>\n\
+</dict>\n\
+</plist>\n"
+    );
+    if fs::create_dir_all(&dir).is_ok() {
+        let _ = fs::write(&plist_path, plist);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 pub fn sync_autostart(_enabled: bool) {}
+
+#[allow(dead_code)]
+fn xml_escape_plist(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
 
 /// Áp patch JSON (`{"notifications": false, ...}`), persist; trả về settings
 /// sau merge.
@@ -723,6 +795,7 @@ mod tests {
             notify_when_focused: true,
             minimize_to_tray: true,
             autostart: true,
+            auto_check_updates: false,
             cap_60fps: true,
             sound: false,
             noti_sound: "noti-pop.mp3".into(),
@@ -739,7 +812,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 21);
+        assert_eq!(obj.len(), 22);
         assert_eq!(v["theme"], "light");
         assert_eq!(v["lang"], "en");
         assert_eq!(v["font_size"], "lg");

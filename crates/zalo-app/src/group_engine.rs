@@ -1908,14 +1908,37 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
             }
         };
 
-        #[cfg(not(target_os = "linux"))]
-        {
-            drop(pending_guard);
-            emit(core);
-            return Err("Chia sẻ màn hình hiện hỗ trợ trên Linux (Portal/PipeWire & X11)".into());
-        }
+        #[cfg(target_os = "windows")]
+        let open_result: Result<
+            (
+                zalo_media::video::VideoCapture,
+                Option<crate::screen_portal::PortalCastSession>,
+            ),
+            String,
+        > = zalo_media::video::VideoCapture::start_screen_windows(1280, 15)
+            .map(|cap| (cap, None))
+            .map_err(|e| format!("Không khởi chạy được chia sẻ màn hình Windows: {e}"));
 
-        #[cfg(target_os = "linux")]
+        #[cfg(target_os = "macos")]
+        let open_result: Result<
+            (
+                zalo_media::video::VideoCapture,
+                Option<crate::screen_portal::PortalCastSession>,
+            ),
+            String,
+        > = zalo_media::video::VideoCapture::start_screen_macos(1280, 15)
+            .map(|cap| (cap, None))
+            .map_err(|e| format!("Không khởi chạy được chia sẻ màn hình macOS: {e}"));
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+        let open_result: Result<
+            (
+                zalo_media::video::VideoCapture,
+                Option<crate::screen_portal::PortalCastSession>,
+            ),
+            String,
+        > = Err("Hệ điều hành này chưa hỗ trợ chia sẻ màn hình".into());
+
         {
             let (capture, portal_opt) = match open_result {
                 Ok(pair) => pair,

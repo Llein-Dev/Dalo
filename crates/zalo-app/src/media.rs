@@ -1878,7 +1878,13 @@ fn decode_any_image(path: &std::path::Path) -> Result<image::DynamicImage, Strin
     }
 
     // Fallback cuối cho AVIF/HEIF nếu hệ thống có `ffmpeg`.
-    if let Ok(out) = std::process::Command::new("ffmpeg")
+    let mut ff_cmd = std::process::Command::new("ffmpeg");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt as _;
+        ff_cmd.creation_flags(0x0800_0000);
+    }
+    if let Ok(out) = ff_cmd
         .args(["-y", "-v", "error", "-i"])
         .arg(path)
         .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"])

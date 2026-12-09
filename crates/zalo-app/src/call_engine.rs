@@ -45,7 +45,6 @@ enum Cmd {
     Mute(bool),
     SpeakerOff(bool),
     Camera(bool),
-    #[cfg(target_os = "linux")]
     ScreenShareStart {
         capture: zalo_media::video::VideoCapture,
         portal: Option<crate::screen_portal::PortalCastSession>,
@@ -165,7 +164,6 @@ impl CallManager {
         }
     }
 
-    #[cfg(target_os = "linux")]
     fn start_screen_share_cmd(
         &self,
         expected_call_id: u64,
@@ -1375,73 +1373,95 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
     };
 
     #[cfg(target_os = "linux")]
-    {
-        let open_result: Result<
-            (
-                zalo_media::video::VideoCapture,
-                Option<crate::screen_portal::PortalCastSession>,
-            ),
-            String,
-        > = match crate::screen_portal::open_portal_stream().await {
-            Ok(mut sess) => match sess.take_fd() {
-                Some(fd) => {
-                    let node_id = sess.node_id;
-                    match zalo_media::video::VideoCapture::start_screen_pipewire(
-                        fd, node_id, 1280, 15,
-                    ) {
-                        Ok(cap) => Ok((cap, Some(sess))),
-                        Err(e) => {
-                            sess.close().await;
-                            Err(format!("Không khởi chạy được luồng chia sẻ màn hình: {e}"))
-                        }
+    let open_result: Result<
+        (
+            zalo_media::video::VideoCapture,
+            Option<crate::screen_portal::PortalCastSession>,
+        ),
+        String,
+    > = match crate::screen_portal::open_portal_stream().await {
+        Ok(mut sess) => match sess.take_fd() {
+            Some(fd) => {
+                let node_id = sess.node_id;
+                match zalo_media::video::VideoCapture::start_screen_pipewire(
+                    fd, node_id, 1280, 15,
+                ) {
+                    Ok(cap) => Ok((cap, Some(sess))),
+                    Err(e) => {
+                        sess.close().await;
+                        Err(format!("Không khởi chạy được luồng chia sẻ màn hình: {e}"))
                     }
                 }
-                None => {
-                    sess.close().await;
-                    Err("portal không cấp PipeWire fd".to_string())
-                }
-            },
-            Err(portal_err) => {
-                if portal_err.contains("huỷ") || portal_err.contains("Huỷ") {
-                    Err(portal_err)
-                } else if std::env::var_os("WAYLAND_DISPLAY").is_none()
-                    && std::env::var_os("DISPLAY").is_some()
-                {
-                    zalo_media::video::VideoCapture::start_screen_x11(1280, 15)
-                        .map(|cap| (cap, None))
-                        .map_err(|e| format!("Portal lỗi ({portal_err}); X11 lỗi: {e}"))
-                } else {
-                    Err(portal_err)
-                }
             }
-        };
-
-        let (capture, portal_opt) = open_result?;
-        guard.armed = false;
-        core.call
-            .screen_share_pending
-            .store(false, Ordering::SeqCst);
-
-        match core
-            .call
-            .start_screen_share_cmd(call_id, capture, portal_opt)
-        {
-            Ok(()) => Ok(json!({"ok": true, "sharing_screen": true})),
-            Err((cap, portal)) => {
-                cap.stop();
-                if let Some(p) = portal {
-                    p.close().await;
-                }
-                Err("Cuộc gọi 1:1 đã kết thúc".into())
+            None => {
+                sess.close().await;
+                Err("portal không cấp PipeWire fd".to_string())
+            }
+        },
+        Err(portal_err) => {
+            if portal_err.contains("huỷ") || portal_err.contains("Huỷ") {
+                Err(portal_err)
+            } else if std::env::var_os("WAYLAND_DISPLAY").is_none()
+                && std::env::var_os("DISPLAY").is_some()
+            {
+                zalo_media::video::VideoCapture::start_screen_x11(1280, 15)
+                    .map(|cap| (cap, None))
+                    .map_err(|e| format!("Portal lỗi ({portal_err}); X11 lỗi: {e}"))
+            } else {
+                Err(portal_err)
             }
         }
-    }
+    };
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    let open_result: Result<
+        (
+            zalo_media::video::VideoCapture,
+            Option<crate::screen_portal::PortalCastSession>,
+        ),
+        String,
+    > = zalo_media::video::VideoCapture::start_screen_windows(1280, 15)
+        .map(|cap| (cap, None))
+        .map_err(|e| format!("Không khởi chạy được chia sẻ màn hình Windows: {e}"));
+
+    #[cfg(target_os = "macos")]
+    let open_result: Result<
+        (
+            zalo_media::video::VideoCapture,
+            Option<crate::screen_portal::PortalCastSession>,
+        ),
+        String,
+    > = zalo_media::video::VideoCapture::start_screen_macos(1280, 15)
+        .map(|cap| (cap, None))
+        .map_err(|e| format!("Không khởi chạy được chia sẻ màn hình macOS: {e}"));
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let open_result: Result<
+        (
+            zalo_media::video::VideoCapture,
+            Option<crate::screen_portal::PortalCastSession>,
+        ),
+        String,
+    > = Err("Hệ điều hành này chưa hỗ trợ chia sẻ màn hình".into());
+
+    let (capture, portal_opt) = open_result?;
+    guard.armed = false;
+    core.call
+        .screen_share_pending
+        .store(false, Ordering::SeqCst);
+
+    match core
+        .call
+        .start_screen_share_cmd(call_id, capture, portal_opt)
     {
-        drop(guard);
-        let _ = call_id;
-        Err("Chia sẻ màn hình hiện hỗ trợ trên Linux (Portal/PipeWire & X11)".into())
+        Ok(()) => Ok(json!({"ok": true, "sharing_screen": true})),
+        Err((cap, portal)) => {
+            cap.stop();
+            if let Some(p) = portal {
+                p.close().await;
+            }
+            Err("Cuộc gọi 1:1 đã kết thúc".into())
+        }
     }
 }
 
@@ -2936,7 +2956,6 @@ async fn media_loop(
     let mut sharing_screen = false;
     let mut cam_before_screen = false;
     let mut screen_stop: Option<Arc<AtomicBool>> = None;
-    #[cfg(target_os = "linux")]
     let mut screen_portal: Option<crate::screen_portal::PortalCastSession> = None;
     let mut last_peer_rx = 0u64;
     let mut silent_secs = 0u32;
@@ -3030,7 +3049,6 @@ async fn media_loop(
                             if let Some(ss) = screen_stop.take() {
                                 ss.store(true, Ordering::Relaxed);
                             }
-                            #[cfg(target_os = "linux")]
                             if let Some(p) = screen_portal.take() {
                                 p.close().await;
                             }
@@ -3076,7 +3094,6 @@ async fn media_loop(
                             "speaker_off": speaker_off,
                         }));
                     }
-                    #[cfg(target_os = "linux")]
                     Some(Cmd::ScreenShareStart { capture, portal }) => {
                         if !sharing_screen {
                             cam_before_screen = cam_on;
@@ -3129,7 +3146,6 @@ async fn media_loop(
                             if let Some(ss) = screen_stop.take() {
                                 ss.store(true, Ordering::Relaxed);
                             }
-                            #[cfg(target_os = "linux")]
                             if let Some(p) = screen_portal.take() {
                                 p.close().await;
                             }
@@ -3214,7 +3230,6 @@ async fn media_loop(
                         if let Some(ss) = screen_stop.take() {
                             ss.store(true, Ordering::Relaxed);
                         }
-                        #[cfg(target_os = "linux")]
                         if let Some(p) = screen_portal.take() {
                             p.close().await;
                         }
@@ -3357,7 +3372,6 @@ async fn media_loop(
     if let Some(ss) = screen_stop.take() {
         ss.store(true, Ordering::Relaxed);
     }
-    #[cfg(target_os = "linux")]
     if let Some(p) = screen_portal.take() {
         p.close().await;
     }
