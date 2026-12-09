@@ -870,8 +870,13 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
         if s.notifs_loading {
             return;
         }
+        let my_name = if !s.me.name.trim().is_empty() {
+            s.me.name.clone()
+        } else {
+            s.account.clone()
+        };
         (
-            s.me.name.clone(),
+            my_name,
             s.threads.clone(),
             s.incoming_reqs.clone(),
             !s.notifs_state_loaded,

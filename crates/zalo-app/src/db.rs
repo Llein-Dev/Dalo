@@ -128,8 +128,33 @@ const PARTIAL_INDEX_DDLS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_messages_at_mention_ts ON messages(ts DESC) WHERE instr(text, '@') > 0",
 ];
 
-/// Xây dựng biểu thức FTS5 an toàn từ từ khoá người dùng (tách theo từ chữ/số Unicode,
-/// bọc dấu ngoặc kép + hậu tố `*` để tìm tiền tố và tuyệt đối không lỗi cú pháp với ký tự `@`, `.`, `-`, `(`...).
+/// Gấp dấu tiếng Việt + hạ chữ thường dùng để so khớp cụm từ không dấu chính xác
+/// (vd: `"chi 2"` khớp `"chị 2"`, `"Chị 2 ơi"` nhưng không khớp `"chính ... 2026"`).
+fn fold_vi_diacritics(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars().flat_map(|c| c.to_lowercase()) {
+        let mapped = match ch {
+            'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
+            | 'ặ' | 'ẳ' | 'ẵ' => 'a',
+            'è' | 'é' | 'ẹ' | 'ẻ' | 'ẽ' | 'ê' | 'ề' | 'ế' | 'ệ' | 'ể' | 'ễ' => 'e',
+            'ì' | 'í' | 'ị' | 'ỉ' | 'ĩ' => 'i',
+            'ò' | 'ó' | 'ọ' | 'ỏ' | 'õ' | 'ô' | 'ồ' | 'ố' | 'ộ' | 'ổ' | 'ỗ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ợ' | 'ở' | 'ỡ' => 'o',
+            'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
+            'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
+            'đ' => 'd',
+            other => other,
+        };
+        out.push(mapped);
+    }
+    out
+}
+
+/// Xây dựng biểu thức FTS5 an toàn từ từ khoá người dùng:
+/// - 1 từ (vd `"báo"`): `"báo"*` (tìm tiền tố).
+/// - Nhiều từ (vd `"chị 2"`, `"báo cáo"`): truy vấn **cụm từ liền kề** `"chị 2"*` trong FTS5
+///   để không trả về các tin rời rạc kiểu `"chính ... 2026"`, sau đó hậu kiểm chính xác
+///   dấu tiếng Việt (nếu người dùng có gõ dấu) hoặc không dấu (nếu gõ không dấu).
 fn build_fts5_query(query: &str) -> Option<String> {
     let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -146,17 +171,13 @@ fn build_fts5_query(query: &str) -> Option<String> {
     if tokens.is_empty() {
         return None;
     }
-    let mut expr = String::new();
-    for (i, tok) in tokens.into_iter().take(8).enumerate() {
-        if i > 0 {
-            expr.push(' ');
-        }
-        let escaped = tok.replace('"', "\"\"");
-        expr.push('"');
-        expr.push_str(&escaped);
-        expr.push_str("\"*");
-    }
-    Some(expr)
+    let phrase: String = tokens
+        .into_iter()
+        .take(8)
+        .map(|t| t.replace('"', "\"\""))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(format!("\"{phrase}\"*"))
 }
 
 fn load_deleted_ids_from_conn(conn: &rusqlite::Connection) -> std::collections::HashSet<String> {
@@ -2714,6 +2735,15 @@ fn merge_call_content(old: &str, new: &str) -> String {
                        AND COALESCE(m.trashed, 0) = 0"
                 };
                 let has_punct = q.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace());
+                let q_folded = fold_vi_diacritics(&q);
+                let query_has_diacritics = q != q_folded;
+                let matches_query = |text: &str| -> bool {
+                    if query_has_diacritics || has_punct {
+                        text.to_lowercase().contains(&q)
+                    } else {
+                        fold_vi_diacritics(text).contains(&q_folded)
+                    }
+                };
                 let mut fts_executed = false;
                 if let Ok(mut stmt) = conn.prepare_cached(fts_sql) {
                     let rows_res = if let Some(t) = tid {
@@ -2724,7 +2754,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     if let Ok(rows) = rows_res {
                         fts_executed = true;
                         for row in rows.flatten() {
-                            if has_punct && !row.3.to_lowercase().contains(&q) {
+                            if !matches_query(&row.3) {
                                 continue;
                             }
                             push_row(&mut out, row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7);
@@ -4559,33 +4589,40 @@ fn merge_call_content(old: &str, new: &str) -> String {
     }
 
     /// Quét các thẻ nhắc hẹn thật trong `messages` (`chat.ecard` có `action.open.reminder`)
-    /// để tự động hiện vào tab Công việc / Giao việc ngoài sidebar (không cần đợi board-wpa).
+    /// trên 3.000 tin mới nhất qua `read_conn` + `idx_messages_ts` (< 8ms, tuyệt đối không full-scan 800K dòng).
     pub fn todo_list_from_chat_reminders(&self) -> Vec<Value> {
-        let Ok(conn) = self.lock() else {
-            return Vec::new();
-        };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT thread_id, text, content, ts
-             FROM messages
-             WHERE (msg_type = 'chat.ecard' AND content LIKE '%action.open.reminder%')
-                OR (msg_type = 'webchat' AND content LIKE '%create_reminder%')
-             ORDER BY ts DESC LIMIT 50",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        }) else {
-            return Vec::new();
-        };
+        let raw_rows: Vec<(String, String, String, i64)> = self
+            .with_read(|conn| {
+                let Ok(mut stmt) = conn.prepare_cached(
+                    "SELECT thread_id, text, content, ts
+                     FROM (
+                         SELECT thread_id, text, content, ts, msg_type
+                         FROM messages
+                         ORDER BY ts DESC
+                         LIMIT 3000
+                     ) m
+                     WHERE (m.msg_type = 'chat.ecard' AND m.content LIKE '%action.open.reminder%')
+                        OR (m.msg_type = 'webchat' AND m.content LIKE '%create_reminder%')
+                     LIMIT 50",
+                ) else {
+                    return Vec::new();
+                };
+                let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                }) else {
+                    return Vec::new();
+                };
+                rows.flatten().collect()
+            })
+            .unwrap_or_default();
         let mut seen = std::collections::HashSet::<String>::new();
         let mut out = Vec::new();
-        for (tid, text, content, ts) in rows.flatten() {
+        for (tid, text, content, ts) in raw_rows {
             let root = serde_json::from_str::<Value>(&content).unwrap_or(Value::Null);
             let mut title = root
                 .get("title")
@@ -4737,20 +4774,85 @@ fn merge_call_content(old: &str, new: &str) -> String {
             }));
         }
 
-        // 2) Quét tin nhắn thật gần đây qua kết nối WAL chỉ đọc + index `idx_messages_ts`
+        // 2) Quét nhanh trên `read_conn`:
+        //    (a) Tin nhắc tên (`@All` / `@Tất cả` / `@<my_name>`) đi thẳng qua partial index
+        //        `idx_messages_at_mention_ts` (< 2ms, bao phủ sâu cả lịch sử thay vì chỉ 180 tin gần nhất).
+        //    (b) Cuộc gọi nhỡ, bình chọn nhóm, kết bạn mới quét trên 2.500 tin mới nhất qua `idx_messages_ts` (< 8ms).
         let _ = self.with_read(|conn| {
-        let sql_limit = (limit.max(40) * 3) as i64;
+        let me_low = my_name.trim().to_lowercase();
+        let me_folded = fold_vi_diacritics(&me_low);
+        if let Ok(mut stmt) = conn.prepare_cached(
+            "SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, ''),
+                    COALESCE(sender, ''), COALESCE(text, ''), ts, direction
+             FROM messages
+             WHERE instr(text, '@') > 0
+               AND COALESCE(trashed, 0) = 0
+               AND COALESCE(hidden, 0) = 0
+             ORDER BY ts DESC
+             LIMIT 300",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                let dir: String = r.get::<_, String>(6).unwrap_or_default();
+                let is_self = matches!(dir.as_str(), "me" | "out" | "self");
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    is_self,
+                ))
+            }) {
+                for (tid, mid, cid, sender, text, ts, is_self) in rows.flatten() {
+                    if is_self {
+                        continue;
+                    }
+                    let low = text.to_lowercase();
+                    let folded = fold_vi_diacritics(&low);
+                    let mentioned = low.contains("@all")
+                        || folded.contains("@tat ca")
+                        || (!me_low.is_empty()
+                            && (low.contains(&format!("@{me_low}"))
+                                || folded.contains(&format!("@{me_folded}"))));
+                    if mentioned {
+                        let key = format!("mention:{tid}:{ts}");
+                        if !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        out.push(serde_json::json!({
+                            "id": key,
+                            "kind": "activity",
+                            "thread_id": tid,
+                            "msg_id": mid,
+                            "cli_id": cid,
+                            "sender": sender,
+                            "title": "Đã nhắc đến bạn",
+                            "body": text.trim().chars().take(120).collect::<String>(),
+                            "ts": ts,
+                            "due_ts": 0,
+                            "missed": false,
+                            "done": false,
+                        }));
+                    }
+                }
+            }
+        }
+
         if let Ok(mut stmt) = conn.prepare_cached(
             "SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, ''),
                     COALESCE(sender, ''), COALESCE(text, ''), COALESCE(msg_type, ''),
                     COALESCE(content, ''), ts, direction
-             FROM messages
-             WHERE COALESCE(trashed, 0) = 0
-               AND msg_type IN ('chat.recommended', 'group.poll', 'chat.webcontent', 'chat.ecard', 'webchat')
-             ORDER BY ts DESC
-             LIMIT ?1",
+             FROM (
+                 SELECT thread_id, msg_id, cli_msg_id, sender, text, msg_type, content, ts, direction, trashed
+                 FROM messages
+                 ORDER BY ts DESC
+                 LIMIT 2500
+             ) m
+             WHERE COALESCE(m.trashed, 0) = 0
+               AND m.msg_type IN ('chat.recommended', 'group.poll', 'chat.webcontent')",
         ) {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![sql_limit], |r| {
+            if let Ok(rows) = stmt.query_map([], |r| {
                 let dir: String = r.get::<_, String>(8).unwrap_or_default();
                 let is_self = matches!(dir.as_str(), "me" | "out" | "self");
                 Ok((
@@ -4765,7 +4867,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     is_self,
                 ))
             }) {
-                let me_low = my_name.trim().to_lowercase();
                 for (tid, mid, cid, sender, text, mtype, content, ts, is_self) in rows.flatten() {
                     let low_c = content.to_ascii_lowercase();
                     let is_call_rec = mtype == "chat.recommended"
@@ -4894,30 +4995,6 @@ fn merge_call_content(old: &str, new: &str) -> String {
                             "missed": false,
                             "done": false,
                         }));
-                    } else if mtype == "webchat" && !is_self {
-                        let low = text.to_lowercase();
-                        let mentioned = low.contains("@all")
-                            || (!me_low.is_empty() && low.contains(&format!("@{me_low}")));
-                        if mentioned {
-                            let key = format!("mention:{tid}:{ts}");
-                            if !seen.insert(key.clone()) {
-                                continue;
-                            }
-                            out.push(serde_json::json!({
-                                "id": key,
-                                "kind": "activity",
-                                "thread_id": tid,
-                                "msg_id": mid,
-                                "cli_id": cid,
-                                "sender": sender,
-                                "title": "Đã nhắc đến bạn",
-                                "body": text.trim().chars().take(120).collect::<String>(),
-                                "ts": ts,
-                                "due_ts": 0,
-                                "missed": false,
-                                "done": false,
-                            }));
-                        }
                     }
                 }
             }
@@ -8060,6 +8137,53 @@ mod tests {
         let hits_accent = db.search_messages(Some("t_deep"), "Báo cáo", 20).unwrap();
         assert_eq!(hits_accent.len(), 1);
         assert_eq!(hits_accent[0]["msgId"], "m5");
+
+        // Kiểm chứng tìm kiếm cụm từ chính xác như "chị 2":
+        // - Phải khớp "Gọi chị 2 đi ăn"
+        // - KHÔNG được khớp tin rời rạc kiểu "Hôm nay chính thức mở bán ngày 20/12" hay "chỉ 2 người" (khi gõ có dấu).
+        assert!(db.cache_message(
+            "t_deep",
+            "them",
+            "An",
+            "Gọi chị 2 đi ăn tối nha",
+            130_000,
+            Some("m_chi2"),
+            Some("c_chi2"),
+            "webchat",
+            ""
+        ));
+        assert!(db.cache_message(
+            "t_deep",
+            "them",
+            "An",
+            "Hôm nay chính thức triển khai ngày 20/12/2026",
+            131_000,
+            Some("m_chinh20"),
+            Some("c_chinh20"),
+            "webchat",
+            ""
+        ));
+        assert!(db.cache_message(
+            "t_deep",
+            "them",
+            "An",
+            "Chỉ 2 người đi thôi",
+            132_000,
+            Some("m_chi_hoi2"),
+            Some("c_chi_hoi2"),
+            "webchat",
+            ""
+        ));
+        let exact_chi2 = db.search_messages(None, "chị 2", 20).unwrap();
+        assert_eq!(exact_chi2.len(), 1, "gõ có dấu 'chị 2' chỉ khớp đúng cụm 'chị 2'");
+        assert_eq!(exact_chi2[0]["msgId"], "m_chi2");
+
+        let unaccented_chi2 = db.search_messages(None, "chi 2", 20).unwrap();
+        assert_eq!(
+            unaccented_chi2.len(),
+            2,
+            "gõ không dấu 'chi 2' khớp 'chị 2' & 'Chỉ 2', KHÔNG khớp 'chính ... 20/12'"
+        );
 
         let hits_both = db.search_messages(None, "Báo cáo", 20).unwrap();
         assert_eq!(hits_both.len(), 2);

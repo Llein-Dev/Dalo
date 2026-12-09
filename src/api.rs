@@ -4385,20 +4385,21 @@ async fn load_notifications_inner(
         }
     }
 
-    // 3) Nhắc hẹn thật từ Zalo API trên tối đa 5 hội thoại gần nhất (chạy SONG SONG + timeout 2s)
+    // 3) Nhắc hẹn thật từ Zalo API trên tối đa 3 hội thoại gần nhất (chạy SONG SONG + timeout 1.2s)
     //    đồng thời đọc song song sự kiện SQLite (`recent_activity_events`) để tab Thông báo mở tức thì.
     let rem_targets: Vec<(String, String, String)> = threads
         .iter()
         .filter(|t| !t.oa && !t.cloud && !t.hidden)
-        .take(5)
+        .take(3)
         .map(|t| (t.id.clone(), t.name.clone(), t.avatar.clone()))
         .collect();
     let mut rem_set = tokio::task::JoinSet::new();
     for (tid, tname, tav) in rem_targets {
         rem_set.spawn(async move {
-            let items = tokio::time::timeout(std::time::Duration::from_secs(2), reminders(&tid))
-                .await
-                .unwrap_or_default();
+            let items =
+                tokio::time::timeout(std::time::Duration::from_millis(1200), reminders(&tid))
+                    .await
+                    .unwrap_or_default();
             (tid, tname, tav, items)
         });
     }
