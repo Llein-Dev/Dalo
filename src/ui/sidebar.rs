@@ -477,6 +477,16 @@ impl SidebarView {
         cx.notify();
         let store = self.store.clone();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            // Debounce 160ms để không bắn dồn 8-10 truy vấn SQLite khi người dùng đang gõ cụm từ.
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let still_current = this
+                .update(cx, |view, _| view.search_seq == seq)
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             let q_bg = q.clone();
             let hits = spawn_bg(async move {
                 tokio::task::spawn_blocking(move || api::search_messages_global(&q_bg, 80))

@@ -4385,15 +4385,40 @@ async fn load_notifications_inner(
         }
     }
 
-    // 3) Nhắc hẹn thật từ Zalo API trên tối đa 5 hội thoại gần nhất (1-1 & nhóm, bỏ OA/Cloud)
+    // 3) Nhắc hẹn thật từ Zalo API trên tối đa 5 hội thoại gần nhất (chạy SONG SONG + timeout 2s)
+    //    đồng thời đọc song song sự kiện SQLite (`recent_activity_events`) để tab Thông báo mở tức thì.
     let rem_targets: Vec<(String, String, String)> = threads
         .iter()
         .filter(|t| !t.oa && !t.cloud && !t.hidden)
         .take(5)
         .map(|t| (t.id.clone(), t.name.clone(), t.avatar.clone()))
         .collect();
+    let mut rem_set = tokio::task::JoinSet::new();
     for (tid, tname, tav) in rem_targets {
-        for r in reminders(&tid).await {
+        rem_set.spawn(async move {
+            let items = tokio::time::timeout(std::time::Duration::from_secs(2), reminders(&tid))
+                .await
+                .unwrap_or_default();
+            (tid, tname, tav, items)
+        });
+    }
+    let my_name_owned = my_name.to_string();
+    let activity_fut = tokio::task::spawn_blocking(move || {
+        core().recent_activity_events(&my_name_owned, 60)
+    });
+    let rem_all_fut = async move {
+        let mut results = Vec::new();
+        while let Some(res) = rem_set.join_next().await {
+            if let Ok(item) = res {
+                results.push(item);
+            }
+        }
+        results
+    };
+    let (rem_results, activity_res) = tokio::join!(rem_all_fut, activity_fut);
+
+    for (tid, tname, tav, items) in rem_results {
+        for r in items {
             let key = format!("rem-api:{}", r.id);
             if r.title.trim().is_empty() || !seen.insert(key.clone()) {
                 continue;
@@ -4421,7 +4446,7 @@ async fn load_notifications_inner(
 
     // 4) Sự kiện thật từ SQLite (nhắc hẹn, cuộc gọi nhỡ/gần đây, bình chọn nhóm, bạn mới, @mention)
     // Bỏ qua hoạt động / @mention / cuộc gọi đến từ các hội thoại đã tắt thông báo (muted/hidden).
-    for ev in core().recent_activity_events(my_name, 60) {
+    for ev in activity_res.unwrap_or_default() {
         let id = str_of(&ev, "id");
         let kind = str_of(&ev, "kind");
         let dedup = if kind == "reminder" {

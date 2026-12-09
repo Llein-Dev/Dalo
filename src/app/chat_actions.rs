@@ -3361,6 +3361,17 @@ pub fn run_chat_search(store: Entity<AppStore>, q: String, cx: &mut App) {
     let q_lower = trimmed.to_lowercase();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
+        // Debounce 140ms tránh bắn truy vấn SQLite trên từng phím gõ khi tìm trong hội thoại.
+        cx.background_executor()
+            .timer(Duration::from_millis(140))
+            .await;
+        let still_same = cx.update(|cx| {
+            let s = store.read(cx);
+            s.chat_search_q.trim() == trimmed && s.active.as_deref() == Some(tid.as_str())
+        });
+        if !still_same {
+            return;
+        }
         let tid_bg = tid.clone();
         let trimmed_bg = trimmed.clone();
         let hits = spawn_bg(async move {

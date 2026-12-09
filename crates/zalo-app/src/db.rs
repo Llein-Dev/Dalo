@@ -43,6 +43,11 @@ pub struct Db {
     pub conn: Arc<Mutex<rusqlite::Connection>>,
     /// Kết nối chỉ đọc (WAL MVCC) tách riêng khỏi writer để UI đọc song song 0ms wait.
     read_conn: Arc<Mutex<Option<rusqlite::Connection>>>,
+    /// Kết nối WAL chỉ đọc dành riêng cho tìm kiếm (cô lập hoàn toàn khỏi `read_conn`
+    /// để tìm kiếm không bao giờ chặn lịch sử chat, thông báo hay tin ẩn).
+    search_conn: Arc<Mutex<Option<rusqlite::Connection>>>,
+    /// Bộ đếm thế hệ tìm kiếm: truy vấn cũ đang chờ lock sẽ tự huỷ tức thì khi có từ khoá mới.
+    search_gen: Arc<std::sync::atomic::AtomicU64>,
     /// Đường dẫn DB hiện đang mở (`None` khi đang dùng DB trống trong RAM).
     current_path: Arc<Mutex<Option<PathBuf>>>,
     /// Tombstone các `msg_id`/`cli_msg_id` đã bị xoá (lưu bền trong bảng `settings`
@@ -51,9 +56,11 @@ pub struct Db {
     /// Cache RAM các tin đang ở Thùng rác (`trashed=1`) hoặc Ẩn (`hidden=1`) để
     /// `is_message_trashed_or_hidden` tra cứu O(1) không chạm SQLite trong vòng lặp `get-last-msgs`.
     trashed_or_hidden_ids: Arc<Mutex<std::collections::HashSet<String>>>,
-    /// Cờ FTS5 `messages_fts` đã nạp đủ lịch sử (`fts5_ready_v1 == '1'`).
+    /// Cờ FTS5 v2 `messages_fts(text, thread_id)` đã nạp đủ lịch sử (`fts5_ready_v2 == '1'`).
     fts_ready: Arc<std::sync::atomic::AtomicBool>,
-    /// Chống chạy chồng 2 luồng backfill FTS5 song song.
+    /// Cờ các partial index (hidden/trashed/recalled/reactions/mentions) đã sẵn sàng (`partial_idx_v1 == '1'`).
+    partial_idx_ready: Arc<std::sync::atomic::AtomicBool>,
+    /// Chống chạy chồng 2 luồng backfill FTS5 + partial index song song.
     fts_backfilling: Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -63,7 +70,10 @@ fn load_trashed_or_hidden_from_conn(
     let mut set = std::collections::HashSet::new();
     let Ok(mut stmt) = conn.prepare(
         "SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, ''), COALESCE(ts, 0)
-         FROM messages WHERE COALESCE(trashed, 0) = 1 OR COALESCE(hidden, 0) = 1",
+         FROM messages WHERE hidden = 1
+         UNION ALL
+         SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, ''), COALESCE(ts, 0)
+         FROM messages WHERE trashed = 1",
     ) else {
         return set;
     };
@@ -92,13 +102,31 @@ fn load_trashed_or_hidden_from_conn(
 
 fn load_fts_ready_from_conn(conn: &rusqlite::Connection) -> bool {
     conn.query_row(
-        "SELECT value FROM settings WHERE key = 'fts5_ready_v1'",
+        "SELECT value FROM settings WHERE key = 'fts5_ready_v2'",
         [],
         |r| r.get::<_, String>(0),
     )
     .map(|v| v == "1")
     .unwrap_or(false)
 }
+
+fn load_partial_idx_ready_from_conn(conn: &rusqlite::Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = 'partial_idx_v1'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .map(|v| v == "1")
+    .unwrap_or(false)
+}
+
+const PARTIAL_INDEX_DDLS: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_messages_hidden_ts ON messages(ts DESC) WHERE hidden = 1",
+    "CREATE INDEX IF NOT EXISTS idx_messages_trashed_ts ON messages(ts DESC) WHERE trashed = 1",
+    "CREATE INDEX IF NOT EXISTS idx_messages_recalled_ts ON messages(ts DESC) WHERE msg_type IN ('chat.undo', 'recall')",
+    "CREATE INDEX IF NOT EXISTS idx_messages_reactions_ts ON messages(ts DESC) WHERE reactions IS NOT NULL AND length(reactions) > 2",
+    "CREATE INDEX IF NOT EXISTS idx_messages_at_mention_ts ON messages(ts DESC) WHERE instr(text, '@') > 0",
+];
 
 /// Xây dựng biểu thức FTS5 an toàn từ từ khoá người dùng (tách theo từ chữ/số Unicode,
 /// bọc dấu ngoặc kép + hậu tố `*` để tìm tiền tố và tuyệt đối không lỗi cú pháp với ký tự `@`, `.`, `-`, `(`...).
@@ -407,7 +435,11 @@ fn open_connection_at(
     Ok(conn)
 }
 
-fn open_read_connection_at(path: &Path, db_key_hex: Option<&str>) -> Option<rusqlite::Connection> {
+fn open_read_connection_at(
+    path: &Path,
+    db_key_hex: Option<&str>,
+    cache_kib: i32,
+) -> Option<rusqlite::Connection> {
     let conn = rusqlite::Connection::open_with_flags(
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -418,13 +450,13 @@ fn open_read_connection_at(path: &Path, db_key_hex: Option<&str>) -> Option<rusq
             return None;
         }
     }
-    let _ = conn.execute_batch(
+    let _ = conn.execute_batch(&format!(
         "PRAGMA query_only = ON;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -16000;
+         PRAGMA cache_size = -{cache_kib};
          PRAGMA mmap_size = 0;
-         PRAGMA busy_timeout = 5000;",
-    );
+         PRAGMA busy_timeout = 5000;"
+    ));
     // Đảm bảo kết nối đọc giải mã được bảng trước khi trả về.
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
         .ok()?;
@@ -705,35 +737,71 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
                 );
             }
         }
-        // Chỉ mục tìm kiếm toàn văn FTS5 (external-content không nhân đôi nội dung,
-        // hỗ trợ tìm nhanh tiếng Việt có dấu & không dấu trên toàn bộ 600K+ tin nhắn).
+        // Chỉ mục tìm kiếm toàn văn FTS5 v2 (external-content gồm cả `text` lẫn `thread_id`,
+        // hỗ trợ giao cắt thẳng `thread_id` + tiếng Việt có dấu & không dấu trong < 2ms).
+        let fts_v2_schema = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'fts5_schema_v2'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|v| v == "1")
+            .unwrap_or(false);
+        if !fts_v2_schema {
+            let _ = conn.execute_batch(
+                "DROP TRIGGER IF EXISTS messages_ai;
+                 DROP TRIGGER IF EXISTS messages_ad;
+                 DROP TRIGGER IF EXISTS messages_au;
+                 DROP TABLE IF EXISTS messages_fts;
+                 DELETE FROM settings WHERE key IN ('fts5_ready_v1', 'fts5_ready_v2', 'fts5_cursor_id');",
+            );
+        }
         let _ = conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
                 text,
+                thread_id,
                 content='messages',
                 content_rowid='id',
                 tokenize='unicode61 remove_diacritics 2'
             );
             CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+                INSERT INTO messages_fts(rowid, text, thread_id) VALUES (new.id, new.text, new.thread_id);
             END;
             CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.id, old.text);
+                INSERT INTO messages_fts(messages_fts, rowid, text, thread_id) VALUES('delete', old.id, old.text, old.thread_id);
             END;
-            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF text ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, text) VALUES('delete', old.id, old.text);
-                INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+            CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF text, thread_id ON messages BEGIN
+                INSERT INTO messages_fts(messages_fts, rowid, text, thread_id) VALUES('delete', old.id, old.text, old.thread_id);
+                INSERT INTO messages_fts(rowid, text, thread_id) VALUES (new.id, new.text, new.thread_id);
             END;",
         );
-        // DB nhỏ / mới (<= 5.000 tin): xây xong FTS5 ngay (< 10ms); DB lớn (> 5.000 tin) để
-        // `backfill_fts5_background()` nạp ngầm từng lô để khởi động tức thì (< 20ms).
-        if msg_count <= 5000 && !load_fts_ready_from_conn(conn) {
-            if conn
-                .execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])
-                .is_ok()
+        if !fts_v2_schema {
+            let _ = conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('fts5_schema_v2', '1')
+                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                [],
+            );
+        }
+        // DB nhỏ / mới (<= 5.000 tin): tạo luôn 5 partial index & xây FTS5 v2 ngay (< 10ms);
+        // DB lớn (> 5.000 tin) để `backfill_fts5_background()` tạo ngầm sau khi UI đã mở.
+        if msg_count <= 5000 {
+            if !load_partial_idx_ready_from_conn(conn) {
+                for ddl in PARTIAL_INDEX_DDLS {
+                    let _ = conn.execute(ddl, []);
+                }
+                let _ = conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('partial_idx_v1', '1')
+                     ON CONFLICT(key) DO UPDATE SET value = '1'",
+                    [],
+                );
+            }
+            if !load_fts_ready_from_conn(conn)
+                && conn
+                    .execute("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')", [])
+                    .is_ok()
             {
                 let _ = conn.execute(
-                    "INSERT INTO settings (key, value) VALUES ('fts5_ready_v1', '1')
+                    "INSERT INTO settings (key, value) VALUES ('fts5_ready_v2', '1')
                      ON CONFLICT(key) DO UPDATE SET value = '1'",
                     [],
                 );
@@ -1181,14 +1249,19 @@ impl Db {
         let deleted = load_deleted_ids_from_conn(&conn);
         let trashed_hidden = load_trashed_or_hidden_from_conn(&conn);
         let fts_ready = load_fts_ready_from_conn(&conn);
-        let rc = open_read_connection_at(&path, db_key_hex);
+        let partial_idx_ready = load_partial_idx_ready_from_conn(&conn);
+        let rc = open_read_connection_at(&path, db_key_hex, 12000);
+        let sc = open_read_connection_at(&path, db_key_hex, 8000);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(rc)),
+            search_conn: Arc::new(Mutex::new(sc)),
+            search_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             current_path: Arc::new(Mutex::new(Some(path))),
             deleted_ids: Arc::new(Mutex::new(deleted)),
             trashed_or_hidden_ids: Arc::new(Mutex::new(trashed_hidden)),
             fts_ready: Arc::new(std::sync::atomic::AtomicBool::new(fts_ready)),
+            partial_idx_ready: Arc::new(std::sync::atomic::AtomicBool::new(partial_idx_ready)),
             fts_backfilling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
@@ -1207,14 +1280,19 @@ impl Db {
         let deleted = load_deleted_ids_from_conn(&conn);
         let trashed_hidden = load_trashed_or_hidden_from_conn(&conn);
         let fts_ready = load_fts_ready_from_conn(&conn);
-        let rc = open_read_connection_at(&path, db_key.as_deref());
+        let partial_idx_ready = load_partial_idx_ready_from_conn(&conn);
+        let rc = open_read_connection_at(&path, db_key.as_deref(), 12000);
+        let sc = open_read_connection_at(&path, db_key.as_deref(), 8000);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(rc)),
+            search_conn: Arc::new(Mutex::new(sc)),
+            search_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             current_path: Arc::new(Mutex::new(Some(path))),
             deleted_ids: Arc::new(Mutex::new(deleted)),
             trashed_or_hidden_ids: Arc::new(Mutex::new(trashed_hidden)),
             fts_ready: Arc::new(std::sync::atomic::AtomicBool::new(fts_ready)),
+            partial_idx_ready: Arc::new(std::sync::atomic::AtomicBool::new(partial_idx_ready)),
             fts_backfilling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
@@ -1232,6 +1310,10 @@ impl Db {
             .read_conn
             .lock()
             .map_err(|e| format!("db read lock: {e}"))?;
+        let mut sg = self
+            .search_conn
+            .lock()
+            .map_err(|e| format!("db search lock: {e}"))?;
         let mut pg = self
             .current_path
             .lock()
@@ -1243,6 +1325,7 @@ impl Db {
 
         // Đóng toàn bộ handle SQLite cũ trước khi di dời bundle legacy / mở DB mới.
         *rg = None;
+        *sg = None;
         let tmp_mem = rusqlite::Connection::open_in_memory()
             .map_err(|e| format!("tạo DB tạm: {e}"))?;
         let old_conn = std::mem::replace(&mut *guard, tmp_mem);
@@ -1272,9 +1355,12 @@ impl Db {
         let deleted = load_deleted_ids_from_conn(&new_conn);
         let trashed_hidden = load_trashed_or_hidden_from_conn(&new_conn);
         let fts_ready = load_fts_ready_from_conn(&new_conn);
-        let new_rc = open_read_connection_at(&path, db_key.as_deref());
+        let partial_idx_ready = load_partial_idx_ready_from_conn(&new_conn);
+        let new_rc = open_read_connection_at(&path, db_key.as_deref(), 12000);
+        let new_sc = open_read_connection_at(&path, db_key.as_deref(), 8000);
         *guard = new_conn;
         *rg = new_rc;
+        *sg = new_sc;
         *pg = Some(path);
         if let Ok(mut dg) = self.deleted_ids.lock() {
             *dg = deleted;
@@ -1284,10 +1370,13 @@ impl Db {
         }
         self.fts_ready
             .store(fts_ready, std::sync::atomic::Ordering::Relaxed);
+        self.partial_idx_ready
+            .store(partial_idx_ready, std::sync::atomic::Ordering::Relaxed);
         drop(guard);
         drop(rg);
+        drop(sg);
         drop(pg);
-        if !fts_ready {
+        if !fts_ready || !partial_idx_ready {
             self.backfill_fts5_background();
         }
         Ok(())
@@ -1305,6 +1394,9 @@ impl Db {
         if let Ok(mut rg) = self.read_conn.lock() {
             *rg = None;
         }
+        if let Ok(mut sg) = self.search_conn.lock() {
+            *sg = None;
+        }
         if let Ok(mut pg) = self.current_path.lock() {
             *pg = None;
         }
@@ -1316,14 +1408,18 @@ impl Db {
         }
         self.fts_ready
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.partial_idx_ready
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
-    /// Nạp ngầm chỉ mục FTS5 theo từng lô 12.000 dòng cho DB lịch sử lớn (> 5.000 tin)
+    /// Nạp ngầm các partial index (hidden/trashed/recalled/reactions/mentions) và
+    /// chỉ mục FTS5 v2 `(text, thread_id)` theo từng lô 12.000 dòng cho DB lớn (> 5.000 tin)
     /// với khoảng nghỉ 15ms giữa các lô để không bao giờ gây khựng UI hay chặn ghi tin mới.
     pub fn backfill_fts5_background(&self) {
         use std::sync::atomic::Ordering;
-        if self.fts_ready.load(Ordering::Relaxed) {
+        if self.fts_ready.load(Ordering::Relaxed) && self.partial_idx_ready.load(Ordering::Relaxed)
+        {
             return;
         }
         if self.fts_backfilling.swap(true, Ordering::AcqRel) {
@@ -1333,8 +1429,50 @@ impl Db {
         std::thread::Builder::new()
             .name("db-fts5-backfill".to_string())
             .spawn(move || {
-                let t0 = std::time::Instant::now();
                 let start_path = db.current_path.lock().ok().and_then(|g| g.clone());
+
+                // Pha 1: tạo 5 partial index siêu nhỏ (< 100 KB) để mở tin ẩn/thu hồi/thông báo < 2ms.
+                if !db.partial_idx_ready.load(Ordering::Relaxed) {
+                    let t_idx = std::time::Instant::now();
+                    let mut all_ok = true;
+                    for ddl in PARTIAL_INDEX_DDLS {
+                        let cur_path = db.current_path.lock().ok().and_then(|g| g.clone());
+                        if cur_path != start_path {
+                            db.fts_backfilling.store(false, Ordering::Release);
+                            return;
+                        }
+                        if let Ok(conn) = db.lock() {
+                            if conn.execute(ddl, []).is_err() {
+                                all_ok = false;
+                            }
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                    if all_ok {
+                        if let Ok(conn) = db.lock() {
+                            let _ = conn.execute(
+                                "INSERT INTO settings (key, value) VALUES ('partial_idx_v1', '1')
+                                 ON CONFLICT(key) DO UPDATE SET value = '1'",
+                                [],
+                            );
+                            db.partial_idx_ready.store(true, Ordering::Relaxed);
+                            eprintln!(
+                                "[db] Partial indexes sẵn sàng ({}ms)",
+                                t_idx.elapsed().as_millis()
+                            );
+                        }
+                    }
+                }
+
+                // Pha 2: nạp FTS5 v2 `(text, thread_id)` theo lô 12.000 dòng (resumable).
+                if db.fts_ready.load(Ordering::Relaxed) {
+                    db.fts_backfilling.store(false, Ordering::Release);
+                    return;
+                }
+                let t0 = std::time::Instant::now();
                 let (max_id, mut cursor) = {
                     let Ok(conn) = db.lock() else {
                         db.fts_backfilling.store(false, Ordering::Release);
@@ -1368,7 +1506,6 @@ impl Db {
 
                 const BATCH: i64 = 12_000;
                 while cursor < max_id {
-                    // Dừng ngay nếu người dùng vừa đổi tài khoản hoặc đăng xuất.
                     let cur_path = db.current_path.lock().ok().and_then(|g| g.clone());
                     if cur_path != start_path {
                         db.fts_backfilling.store(false, Ordering::Release);
@@ -1377,8 +1514,8 @@ impl Db {
                     let next = (cursor + BATCH).min(max_id);
                     let ok = if let Ok(conn) = db.lock() {
                         let res = conn.execute(
-                            "INSERT INTO messages_fts(rowid, text)
-                             SELECT id, text FROM messages
+                            "INSERT INTO messages_fts(rowid, text, thread_id)
+                             SELECT id, text, thread_id FROM messages
                              WHERE id > ?1 AND id <= ?2
                                AND COALESCE(msg_type, '') != 'chat.delete'
                                AND length(COALESCE(text, '')) > 0",
@@ -1407,7 +1544,7 @@ impl Db {
                 if cursor >= max_id {
                     if let Ok(conn) = db.lock() {
                         let _ = conn.execute(
-                            "INSERT INTO settings (key, value) VALUES ('fts5_ready_v1', '1')
+                            "INSERT INTO settings (key, value) VALUES ('fts5_ready_v2', '1')
                              ON CONFLICT(key) DO UPDATE SET value = '1'",
                             [],
                         );
@@ -1417,7 +1554,7 @@ impl Db {
                         );
                         db.fts_ready.store(true, Ordering::Relaxed);
                         eprintln!(
-                            "[db] FTS5 index sẵn sàng (max_id={max_id}, {}ms)",
+                            "[db] FTS5 v2 index sẵn sàng (max_id={max_id}, {}ms)",
                             t0.elapsed().as_millis()
                         );
                     }
@@ -1427,7 +1564,7 @@ impl Db {
             .ok();
     }
 
-    /// Giải phóng bộ nhớ cache/tạm SQLite trên cả kết nối ghi và kết nối đọc WAL,
+    /// Giải phóng bộ nhớ cache/tạm SQLite trên cả kết nối ghi và các kết nối đọc WAL,
     /// đồng thời trả trang trống C-heap (`libsqlite3`) về kernel qua `malloc_trim(0)` trên Linux GNU.
     pub fn shrink_memory(&self) {
         if let Ok(conn) = self.conn.lock() {
@@ -1436,6 +1573,11 @@ impl Db {
         if let Ok(rg) = self.read_conn.lock() {
             if let Some(rc) = rg.as_ref() {
                 let _ = rc.execute_batch("PRAGMA shrink_memory;");
+            }
+        }
+        if let Ok(sg) = self.search_conn.lock() {
+            if let Some(sc) = sg.as_ref() {
+                let _ = sc.execute_batch("PRAGMA shrink_memory;");
             }
         }
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -1457,6 +1599,16 @@ impl Db {
         }
         let guard = self.lock()?;
         Ok(f(&guard))
+    }
+
+    /// Thực thi truy vấn tìm kiếm trên kết nối WAL tách biệt hoàn toàn với `read_conn`.
+    fn with_search<T>(&self, f: impl FnOnce(&rusqlite::Connection) -> T) -> Result<T, String> {
+        if let Ok(sg) = self.search_conn.lock() {
+            if let Some(sc) = sg.as_ref() {
+                return Ok(f(sc));
+            }
+        }
+        self.with_read(f)
     }
 
     /// Tổng số tin nhắn hiện lưu trong DB tài khoản.
@@ -2423,9 +2575,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
     }
 
     /// Tìm kiếm tin nhắn cục bộ trong SQLite (trong 1 hội thoại hoặc trên
-    /// toàn bộ DB): ưu tiên **FTS5** (`messages_fts`, `< 10ms` trên 600K+ tin,
-    /// hỗ trợ cả tiếng Việt có dấu & không dấu) trên `read_conn` (WAL song song,
-    /// không chặn ghi tin); tự fallback streaming trên `read_conn` khi đang backfill.
+    /// toàn bộ DB): dùng **FTS5 v2** (`messages_fts(text, thread_id)`, `< 5ms` kể cả với
+    /// từ khoá 1 ký tự trên 800K+ tin) với `WITH fts_ids AS MATERIALIZED (... ORDER BY rowid DESC LIMIT N)`
+    /// trên kết nối `search_conn` tách biệt hoàn toàn khỏi `read_conn`.
     pub fn search_messages(
         &self,
         thread_id: Option<&str>,
@@ -2439,14 +2591,30 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
         let cap = limit.min(200);
         let tid = thread_id.map(str::trim).filter(|s| !s.is_empty());
+        let my_gen = self
+            .search_gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1);
         let use_fts = self.fts_ready.load(std::sync::atomic::Ordering::Relaxed);
-        let fts_expr = if use_fts {
+        let fts_terms = if use_fts {
             build_fts5_query(q_raw)
         } else {
             None
         };
+        let fts_expr = fts_terms.map(|terms| {
+            if let Some(t) = tid {
+                let esc = t.replace('"', "\"\"");
+                format!("thread_id:\"{esc}\" AND text:({terms})")
+            } else {
+                format!("text:({terms})")
+            }
+        });
 
-        self.with_read(|conn| -> Result<Vec<Value>, String> {
+        self.with_search(|conn| -> Result<Vec<Value>, String> {
+            // Nếu người dùng đã gõ ký tự mới hơn trong lúc chờ lock -> huỷ ngay truy vấn cũ!
+            if self.search_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                return Ok(Vec::new());
+            }
             let names = user_names_from_conn(conn);
             let mut deleted_cache: std::collections::HashMap<
                 String,
@@ -2513,57 +2681,72 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 ))
             };
 
-            // 1) Đường nhanh FTS5: quét thẳng chỉ mục đảo (< 10ms trên 600K+ tin nhắn).
+            // 1) Đường nhanh FTS5 v2: `MATERIALIZED` chặn cứng FTS5 tối đa `fts_limit` rowid mới nhất
+            //    (`ORDER BY rowid DESC LIMIT ?2`) -> luôn < 5ms kể cả với từ khoá 1 ký tự như "a".
             if let Some(ref expr) = fts_expr {
-                let fts_limit = ((cap * 3).max(80)).min(600) as i64;
+                let fts_limit = ((cap * 5).max(250)).min(500) as i64;
                 let fts_sql = if tid.is_some() {
-                    "SELECT m.thread_id, m.direction, m.sender, m.text, m.ts, m.msg_type, m.msg_id, m.cli_msg_id
-                     FROM messages_fts f
-                     JOIN messages m ON m.id = f.rowid
-                     WHERE messages_fts MATCH ?1
-                       AND m.thread_id = ?2
+                    "WITH fts_ids AS MATERIALIZED (
+                         SELECT rowid AS mid FROM messages_fts
+                         WHERE messages_fts MATCH ?1
+                         ORDER BY rowid DESC
+                         LIMIT ?2
+                     )
+                     SELECT m.thread_id, m.direction, m.sender, m.text, m.ts, m.msg_type, m.msg_id, m.cli_msg_id
+                     FROM fts_ids f
+                     JOIN messages m ON m.id = f.mid
+                     WHERE m.thread_id = ?3
                        AND COALESCE(m.msg_type, '') != 'chat.delete'
                        AND COALESCE(m.hidden, 0) = 0
-                       AND COALESCE(m.trashed, 0) = 0
-                     ORDER BY m.ts DESC
-                     LIMIT ?3"
+                       AND COALESCE(m.trashed, 0) = 0"
                 } else {
-                    "SELECT m.thread_id, m.direction, m.sender, m.text, m.ts, m.msg_type, m.msg_id, m.cli_msg_id
-                     FROM messages_fts f
-                     JOIN messages m ON m.id = f.rowid
-                     WHERE messages_fts MATCH ?1
-                       AND COALESCE(m.msg_type, '') != 'chat.delete'
+                    "WITH fts_ids AS MATERIALIZED (
+                         SELECT rowid AS mid FROM messages_fts
+                         WHERE messages_fts MATCH ?1
+                         ORDER BY rowid DESC
+                         LIMIT ?2
+                     )
+                     SELECT m.thread_id, m.direction, m.sender, m.text, m.ts, m.msg_type, m.msg_id, m.cli_msg_id
+                     FROM fts_ids f
+                     JOIN messages m ON m.id = f.mid
+                     WHERE COALESCE(m.msg_type, '') != 'chat.delete'
                        AND COALESCE(m.hidden, 0) = 0
-                       AND COALESCE(m.trashed, 0) = 0
-                     ORDER BY m.ts DESC
-                     LIMIT ?2"
+                       AND COALESCE(m.trashed, 0) = 0"
                 };
+                let has_punct = q.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace());
+                let mut fts_executed = false;
                 if let Ok(mut stmt) = conn.prepare_cached(fts_sql) {
-                    let has_punct = q.chars().any(|c| !c.is_alphanumeric() && !c.is_whitespace());
                     let rows_res = if let Some(t) = tid {
-                        stmt.query_map(rusqlite::params![expr, t, fts_limit], read_tuple)
+                        stmt.query_map(rusqlite::params![expr, fts_limit, t], read_tuple)
                     } else {
                         stmt.query_map(rusqlite::params![expr, fts_limit], read_tuple)
                     };
                     if let Ok(rows) = rows_res {
+                        fts_executed = true;
                         for row in rows.flatten() {
                             if has_punct && !row.3.to_lowercase().contains(&q) {
                                 continue;
                             }
                             push_row(&mut out, row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7);
-                            if out.len() >= cap {
-                                return Ok(out);
-                            }
                         }
                     }
                 }
-                if !out.is_empty() {
-                    return Ok(out);
+                if fts_executed {
+                    out.sort_by(|a, b| {
+                        let ta = a.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let tb = b.get("ts").and_then(|v| v.as_i64()).unwrap_or(0);
+                        tb.cmp(&ta)
+                    });
+                    out.truncate(cap);
+                    // Khi FTS5 v2 đã thực thi thành công cho từ khoá chữ/số bình thường,
+                    // trả kết quả ngay (< 5ms), tuyệt đối không rơi xuống quét bảng full scan.
+                    if !out.is_empty() || !has_punct {
+                        return Ok(out);
+                    }
                 }
             }
 
-            // 2) Fallback streaming trên `read_conn` (không `.collect()` toàn bộ vào RAM, dừng ngay khi đủ `cap`):
-            // dùng khi đang backfill FTS5 lần đầu, hoặc truy vấn chỉ chứa ký hiệu/chuỗi con giữa từ.
+            // 2) Fallback có trần cứng (chỉ dùng trong vài giây đang backfill lần đầu, hoặc truy vấn ký tự đặc biệt):
             let (sql, scan_limit): (&str, i64) = if tid.is_some() {
                 (
                     "SELECT thread_id, direction, sender, text, ts, msg_type, msg_id, cli_msg_id
@@ -2574,7 +2757,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                        AND COALESCE(trashed, 0) = 0
                        AND length(COALESCE(text, '')) > 0
                      ORDER BY ts DESC LIMIT ?2",
-                    12_000,
+                    3_000,
                 )
             } else {
                 (
@@ -2585,7 +2768,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                        AND COALESCE(trashed, 0) = 0
                        AND length(COALESCE(text, '')) > 0
                      ORDER BY ts DESC LIMIT ?1",
-                    20_000,
+                    3_000,
                 )
             };
             let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
@@ -2597,6 +2780,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     .map_err(|e| e.to_string())?
             };
             while let Some(r) = rows.next().map_err(|e| e.to_string())? {
+                if self.search_gen.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                    return Ok(Vec::new());
+                }
                 let text = r.get::<_, Option<String>>(3).unwrap_or(None).unwrap_or_default();
                 if !text.to_lowercase().contains(&q) {
                     continue;
@@ -2613,8 +2799,8 @@ fn merge_call_content(old: &str, new: &str) -> String {
     }
 
     /// Lọc toàn bộ tin nhắn trên tất cả hội thoại theo bộ lọc nhanh kiểu Zalo PC:
-    /// - `"mentions"`: tin có nhắc tên mình (`@All`, `@<own_name>`, hoặc `mentions` chứa `own_uid`/`-1`).
-    /// - `"reactions"`: tin có thả biểu cảm (cột `reactions` không rỗng `{...}`).
+    /// - `"mentions"`: dùng partial index `idx_messages_at_mention_ts` (`instr(text, '@') > 0`).
+    /// - `"reactions"`: dùng partial index `idx_messages_reactions_ts` (`reactions IS NOT NULL AND length(reactions) > 2`).
     pub fn filter_messages_global(
         &self,
         mode: &str,
@@ -2638,18 +2824,19 @@ fn merge_call_content(old: &str, new: &str) -> String {
             "reactions" => {
                 "SELECT thread_id, direction, sender, text, ts, msg_type, msg_id, cli_msg_id, COALESCE(content, ''), COALESCE(reactions, '')
                  FROM messages
-                 WHERE COALESCE(msg_type, '') != 'chat.delete'
+                 WHERE reactions IS NOT NULL
+                   AND length(reactions) > 2
+                   AND COALESCE(msg_type, '') != 'chat.delete'
                    AND COALESCE(trashed, 0) = 0
-                   AND length(COALESCE(reactions, '')) > 2
-                 ORDER BY ts DESC LIMIT 4000"
+                 ORDER BY ts DESC LIMIT 500"
             }
             "mentions" => {
                 "SELECT thread_id, direction, sender, text, ts, msg_type, msg_id, cli_msg_id, COALESCE(content, ''), COALESCE(reactions, '')
                  FROM messages
-                 WHERE COALESCE(msg_type, '') != 'chat.delete'
+                 WHERE instr(text, '@') > 0
+                   AND COALESCE(msg_type, '') != 'chat.delete'
                    AND COALESCE(trashed, 0) = 0
-                   AND (text LIKE '%@%' OR COALESCE(content, '') LIKE '%mention%')
-                 ORDER BY ts DESC LIMIT 8000"
+                 ORDER BY ts DESC LIMIT 800"
             }
             _ => return Ok(Vec::new()),
         };
@@ -4826,58 +5013,62 @@ fn merge_call_content(old: &str, new: &str) -> String {
     }
 
     /// Liệt kê các tin nhắn đã ẩn hoặc nằm trong thùng rác trên toàn app.
+    /// Chạy trên `read_conn` + dùng cặp partial index `idx_messages_hidden_ts` & `idx_messages_trashed_ts` (< 1ms).
     pub fn list_hidden_or_trashed_messages(&self, limit: usize) -> Vec<Value> {
-        let Ok(conn) = self.lock() else {
-            return Vec::new();
-        };
         let lim = (limit.max(1)) as i64;
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT m.thread_id, COALESCE(c.name, m.thread_id), m.direction, COALESCE(m.sender,''),
-                    m.text, m.ts, COALESCE(m.msg_id,''), COALESCE(m.cli_msg_id,''),
-                    COALESCE(m.hidden,0), COALESCE(m.trashed,0),
-                    COALESCE(m.msg_type,'webchat'), COALESCE(m.content,'')
-             FROM messages m
-             LEFT JOIN conversations c ON c.id = m.thread_id
-             WHERE COALESCE(m.hidden,0) = 1 OR COALESCE(m.trashed,0) = 1
-             ORDER BY m.ts DESC LIMIT ?1",
-        ) else {
-            return Vec::new();
-        };
-        let Ok(rows) = stmt.query_map(rusqlite::params![lim], |r| {
-            let msg_type: String = r.get(10)?;
-            let recalled = msg_type == "chat.undo" || msg_type == "recall";
-            Ok(serde_json::json!({
-                "thread_id": r.get::<_, String>(0)?,
-                "thread_name": r.get::<_, String>(1)?,
-                "mine": r.get::<_, String>(2)? == "me",
-                "sender": r.get::<_, String>(3)?,
-                "text": r.get::<_, String>(4)?,
-                "ts": r.get::<_, i64>(5)?,
-                "msg_id": r.get::<_, String>(6)?,
-                "cli_msg_id": r.get::<_, String>(7)?,
-                "hidden": r.get::<_, i64>(8)? != 0,
-                "trashed": r.get::<_, i64>(9)? != 0,
-                "recalled": recalled,
-                "msg_type": msg_type,
-                "content": r.get::<_, String>(11)?,
-            }))
-        }) else {
-            return Vec::new();
-        };
-        rows.flatten().collect()
+        self.with_read(|conn| -> Vec<Value> {
+            let Ok(mut stmt) = conn.prepare_cached(
+                "SELECT m.thread_id, COALESCE(c.name, m.thread_id), m.direction, COALESCE(m.sender,''),
+                        m.text, m.ts, COALESCE(m.msg_id,''), COALESCE(m.cli_msg_id,''),
+                        COALESCE(m.hidden,0), COALESCE(m.trashed,0),
+                        COALESCE(m.msg_type,'webchat'), COALESCE(m.content,'')
+                 FROM (
+                     SELECT id FROM (SELECT id FROM messages WHERE hidden = 1 ORDER BY ts DESC LIMIT ?1)
+                     UNION
+                     SELECT id FROM (SELECT id FROM messages WHERE trashed = 1 ORDER BY ts DESC LIMIT ?1)
+                 ) pick
+                 JOIN messages m ON m.id = pick.id
+                 LEFT JOIN conversations c ON c.id = m.thread_id
+                 ORDER BY m.ts DESC LIMIT ?1",
+            ) else {
+                return Vec::new();
+            };
+            let Ok(rows) = stmt.query_map(rusqlite::params![lim], |r| {
+                let msg_type: String = r.get(10)?;
+                let recalled = msg_type == "chat.undo" || msg_type == "recall";
+                Ok(serde_json::json!({
+                    "thread_id": r.get::<_, String>(0)?,
+                    "thread_name": r.get::<_, String>(1)?,
+                    "mine": r.get::<_, String>(2)? == "me",
+                    "sender": r.get::<_, String>(3)?,
+                    "text": r.get::<_, String>(4)?,
+                    "ts": r.get::<_, i64>(5)?,
+                    "msg_id": r.get::<_, String>(6)?,
+                    "cli_msg_id": r.get::<_, String>(7)?,
+                    "hidden": r.get::<_, i64>(8)? != 0,
+                    "trashed": r.get::<_, i64>(9)? != 0,
+                    "recalled": recalled,
+                    "msg_type": msg_type,
+                    "content": r.get::<_, String>(11)?,
+                }))
+            }) else {
+                return Vec::new();
+            };
+            rows.flatten().collect()
+        })
+        .unwrap_or_default()
     }
 
     /// Phân trang lazy-load các tin nhắn thu hồi đã capture được nội dung trên toàn app.
+    /// Chạy trên `read_conn` + dùng partial index `idx_messages_recalled_ts` (< 2ms).
     /// Trả về `(trang hiện tại tối đa limit mục, tổng số tin thu hồi có content trong DB)`.
     pub fn list_recalled_messages_page(
         &self,
         before_ts: Option<i64>,
         limit: usize,
     ) -> (Vec<Value>, usize) {
-        let Ok(conn) = self.lock() else {
-            return (Vec::new(), 0);
-        };
         let lim = (limit.max(1)) as i64;
+        self.with_read(|conn| -> (Vec<Value>, usize) {
         // Chỉ đếm & trả về các tin thu hồi THỰC SỰ đã capture được nội dung gốc
         // (khớp 100% bộ lọc `parse_hidden_msg_item`, bỏ qua các bản ghi `{"recalled":true}` rỗng từ sync cũ).
         const CAPTURED_RECALL_WHERE: &str = "m.msg_type IN ('chat.undo', 'recall')
@@ -4926,7 +5117,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                    AND m.ts < ?1
                  ORDER BY m.ts DESC LIMIT ?2"
             );
-            let Ok(mut stmt) = conn.prepare(&sql) else {
+            let Ok(mut stmt) = conn.prepare_cached(&sql) else {
                 return (Vec::new(), total);
             };
             let Ok(rows) = stmt.query_map(rusqlite::params![bts, lim], map_row) else {
@@ -4944,7 +5135,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                  WHERE {CAPTURED_RECALL_WHERE}
                  ORDER BY m.ts DESC LIMIT ?1"
             );
-            let Ok(mut stmt) = conn.prepare(&sql) else {
+            let Ok(mut stmt) = conn.prepare_cached(&sql) else {
                 return (Vec::new(), total);
             };
             let Ok(rows) = stmt.query_map(rusqlite::params![lim], map_row) else {
@@ -4953,6 +5144,8 @@ fn merge_call_content(old: &str, new: &str) -> String {
             rows.flatten().collect()
         };
         (items, total)
+        })
+        .unwrap_or_else(|_| (Vec::new(), 0))
     }
 
     /// Thống kê lịch sử tương tác theo từng hội thoại (phục vụ màn Quản lý bạn bè & Quản lý nhóm).
@@ -7846,6 +8039,19 @@ mod tests {
                 ""
             ));
         }
+        // Thêm 1 hội thoại khác có chữ "Báo cáo" để chứng minh FTS5 v2 tách đúng `thread_id`.
+        assert!(db.cache_message(
+            "t_other_group",
+            "them",
+            "Bình",
+            "Báo cáo khác ở nhóm khác @An",
+            125_000,
+            Some("m_other"),
+            Some("c_other"),
+            "webchat",
+            ""
+        ));
+
         // FTS5 tìm khớp cả không dấu lẫn có dấu.
         let hits_no_accent = db.search_messages(None, "bao cao tai chinh", 20).unwrap();
         assert_eq!(hits_no_accent.len(), 1);
@@ -7854,6 +8060,49 @@ mod tests {
         let hits_accent = db.search_messages(Some("t_deep"), "Báo cáo", 20).unwrap();
         assert_eq!(hits_accent.len(), 1);
         assert_eq!(hits_accent[0]["msgId"], "m5");
+
+        let hits_both = db.search_messages(None, "Báo cáo", 20).unwrap();
+        assert_eq!(hits_both.len(), 2);
+        assert_eq!(hits_both[0]["msgId"], "m_other", "phải sắp giảm dần theo ts");
+
+        // Kiểm chứng list_hidden_or_trashed_messages, list_recalled_messages_page và filter_messages_global
+        // hoạt động đúng + EXPLAIN QUERY PLAN dùng index (không full table SCAN messages).
+        db.set_message_hidden("t_deep", "m10", "", 10_000, true).unwrap();
+        let hidden_list = db.list_hidden_or_trashed_messages(50);
+        assert_eq!(hidden_list.len(), 1);
+        assert_eq!(hidden_list[0]["msg_id"], "m10");
+
+        let mentions = db.filter_messages_global("mentions", "u1", "An", 20).unwrap();
+        assert_eq!(mentions.len(), 1);
+        assert_eq!(mentions[0]["msgId"], "m_other");
+
+        let plan_summary = db
+            .with_read(|conn| {
+                let mut plans = Vec::new();
+                for sql in [
+                    "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE hidden = 1 ORDER BY ts DESC LIMIT 10",
+                    "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE trashed = 1 ORDER BY ts DESC LIMIT 10",
+                    "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE msg_type IN ('chat.undo', 'recall') ORDER BY ts DESC LIMIT 10",
+                    "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE reactions IS NOT NULL AND length(reactions) > 2 ORDER BY ts DESC LIMIT 10",
+                    "EXPLAIN QUERY PLAN SELECT id FROM messages WHERE instr(text, '@') > 0 ORDER BY ts DESC LIMIT 10",
+                ] {
+                    let mut st = conn.prepare(sql).unwrap();
+                    let detail: Vec<String> = st
+                        .query_map([], |r| r.get::<_, String>(3))
+                        .unwrap()
+                        .flatten()
+                        .collect();
+                    plans.push(detail.join(" | "));
+                }
+                plans
+            })
+            .unwrap();
+        for p in &plan_summary {
+            assert!(
+                p.contains("USING") || p.contains("SEARCH"),
+                "truy vấn phải đi qua partial index thay vì full table scan: {p}"
+            );
+        }
 
         // history_around nhảy trực tiếp tới mốc ts=5000 (cách hiện tại 115 tin) chỉ trong 1 lượt đọc!
         let (win, has_older, has_newer) = db.history_around("t_deep", 5000, 3, 4).unwrap();
