@@ -1752,13 +1752,21 @@ pub fn render_message_row(
                 bubble_box = bubble_box.child(bursts);
             }
 
-            // Thanh hành động khi rê chuột (Reply, Forward, Quick React, More ⋯)
+            // Thanh hành động khi rê chuột (Reply, Forward, Quick React, Download album nếu là cụm media, More ⋯)
             let can_show_toolbar = !select_mode && !is_recalled;
-            let hover_toolbar_w = if is_narrow_chat { 99.0 } else { 112.0 };
+            let album_count = if is_photo_album { run.len() } else { 0 };
+            let hover_toolbar_w = if album_count > 1 {
+                if is_narrow_chat { 122.0 } else { 138.0 }
+            } else if is_narrow_chat {
+                99.0
+            } else {
+                112.0
+            };
             let hover_toolbar = if can_show_toolbar && is_row_hovered {
                 Some(render_hover_toolbar(
                     store,
                     msg_idx,
+                    album_count,
                     is_narrow_chat,
                     lang,
                     pal,
@@ -2125,6 +2133,7 @@ pub fn render_message_row(
 fn render_hover_toolbar(
     store: &Entity<AppStore>,
     idx: usize,
+    album_count: usize,
     compact: bool,
     lang: Lang,
     pal: Palette,
@@ -2132,6 +2141,7 @@ fn render_hover_toolbar(
     let st_reply = store.clone();
     let st_fwd = store.clone();
     let st_react = store.clone();
+    let st_dl = store.clone();
     let st_more = store.clone();
     let st_hov = store.clone();
     let btn_sz = if compact { 22.0 } else { 24.0 };
@@ -2212,6 +2222,16 @@ fn render_hover_toolbar(
                 });
             }),
         ))
+        .when(album_count > 1, |el| {
+            el.child(tool_btn(
+                format!("tb-dl-{idx}"),
+                t(lang, "Tải toàn bộ cụm", "Download all"),
+                IconKind::Download,
+                Box::new(move |_, _, cx| {
+                    chat_actions::download_msg_media(st_dl.clone(), idx, cx);
+                }),
+            ))
+        })
         .child(tool_btn(
             format!("tb-more-{idx}"),
             t(lang, "Thêm tuỳ chọn", "More actions"),

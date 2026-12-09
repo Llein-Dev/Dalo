@@ -341,6 +341,25 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
     out
 }
 
+/// Trả về toàn bộ danh sách chỉ số tin thuộc cùng một cụm album ảnh/video chứa `idx`
+/// (theo đúng luật gom cụm của [`build_rows`]). Nếu `idx` là tin đơn lẻ hoặc sticker → trả `[idx]`.
+pub fn media_run_for_idx(messages: &[Message], is_group: bool, idx: usize) -> Vec<usize> {
+    if idx >= messages.len() {
+        return Vec::new();
+    }
+    if !crate::api::is_groupable_photo(&messages[idx]) {
+        return vec![idx];
+    }
+    for row in build_rows(messages, is_group) {
+        if let Row::Msg { run, .. } = row {
+            if run.len() > 1 && run.contains(&idx) {
+                return run;
+            }
+        }
+    }
+    vec![idx]
+}
+
 /// Chèn Day/Time divider trước hàng `[start..=end]` dựa tin đầu hàng và hàng
 /// trước đó: khác ngày → Day; cùng ngày và gap >= 30 phút → Time.
 fn push_dividers(out: &mut Vec<Row>, messages: &[Message], start: usize, end: usize, prev_end_ts: i64) {
@@ -693,5 +712,35 @@ mod tests {
 
         assert!(same_sender(&m1, &m2));
         assert!(same_group(&m1, &m2));
+    }
+
+    #[test]
+    fn multi_video_and_photo_album_resolves_full_media_run() {
+        let t0 = 1_700_000_200_000;
+        let mk_media = |ts: i64, kind: &str, att_kind: &str, url: &str| Message {
+            ts,
+            mine: true,
+            kind: kind.into(),
+            attachment: Some(crate::api::Attachment {
+                kind: att_kind.into(),
+                url: url.into(),
+                href: url.into(),
+                thumb: url.into(),
+                title: String::new(),
+                size: 0,
+                detail: String::new(),
+            }),
+            ..Default::default()
+        };
+        let msgs = vec![
+            msg(t0 - 10_000, true, "", "Mở đầu"),
+            mk_media(t0, "chat.video.msg", "video", "https://cdn.zadn.vn/v1.mp4"),
+            mk_media(t0 + 1_000, "chat.video.msg", "video", "https://cdn.zadn.vn/v2.mp4"),
+            mk_media(t0 + 2_000, "chat.photo", "image", "https://cdn.zadn.vn/p3.jpg"),
+        ];
+        assert_eq!(media_run_for_idx(&msgs, false, 0), vec![0]);
+        assert_eq!(media_run_for_idx(&msgs, false, 1), vec![1, 2, 3]);
+        assert_eq!(media_run_for_idx(&msgs, false, 2), vec![1, 2, 3]);
+        assert_eq!(media_run_for_idx(&msgs, false, 3), vec![1, 2, 3]);
     }
 }

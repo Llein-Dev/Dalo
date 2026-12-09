@@ -2988,20 +2988,31 @@ pub fn enter_select_mode(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         s.msg_menu = None;
         s.menu_more = false;
         s.select_mode = true;
-        if !s.selected_msgs.contains(&idx) {
-            s.selected_msgs.push(idx);
-            s.selected_msgs.sort_unstable();
+        let is_group = s.active_thread().is_some_and(|t| t.group);
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        for i in run {
+            if !s.selected_msgs.contains(&i) {
+                s.selected_msgs.push(i);
+            }
         }
+        s.selected_msgs.sort_unstable();
         cx.notify();
     });
 }
 
 pub fn toggle_select_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     store.update(cx, |s, cx| {
-        if let Some(pos) = s.selected_msgs.iter().position(|x| *x == idx) {
-            s.selected_msgs.remove(pos);
+        let is_group = s.active_thread().is_some_and(|t| t.group);
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let all_selected = !run.is_empty() && run.iter().all(|i| s.selected_msgs.contains(i));
+        if all_selected {
+            s.selected_msgs.retain(|i| !run.contains(i));
         } else {
-            s.selected_msgs.push(idx);
+            for i in run {
+                if !s.selected_msgs.contains(&i) {
+                    s.selected_msgs.push(i);
+                }
+            }
             s.selected_msgs.sort_unstable();
         }
         cx.notify();
@@ -3295,84 +3306,141 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn recall_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (sess_gen, tid, mid, cid) = {
+    let (sess_gen, tid, targets) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
         }
-        let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (s.session_gen, tid, m.id, m.cli_id)
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for i in run {
+            if let Some(m) = s.messages.get(i) {
+                if m.mine {
+                    targets.push((m.id.clone(), m.cli_id.clone()));
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        (s.session_gen, tid, targets)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let res = spawn_bg(async move { api::recall(&tid_bg, &mid, &cid).await })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
-        match res {
-            Ok(()) => {
-                let valid = cx.update(|cx| {
-                    let s = store.read(cx);
-                    s.logged_in && s.session_gen == sess_gen
-                });
-                if valid {
-                    reload_chat_async(store.clone(), tid, cx).await;
-                    load_threads_async(store, cx).await;
+        let total = targets.len();
+        let (ok, last_err) = spawn_bg(async move {
+            let mut ok = 0usize;
+            let mut last_err: Option<String> = None;
+            for (mid, cid) in targets {
+                match api::recall(&tid_bg, &mid, &cid).await {
+                    Ok(()) => ok += 1,
+                    Err(e) => last_err = Some(e),
                 }
             }
-            Err(e) => store.update(cx, |s, cx| {
-                if s.logged_in && s.session_gen == sess_gen {
-                    s.show_toast(e, true, cx);
-                }
-            }),
+            (ok, last_err)
+        })
+        .await
+        .unwrap_or_else(|e| (0, Some(e.to_string())));
+        let valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !valid {
+            return;
+        }
+        if ok > 0 {
+            reload_chat_async(store.clone(), tid, cx).await;
+            load_threads_async(store.clone(), cx).await;
+            if total > 1 {
+                store.update(cx, |s, cx| {
+                    let msg = if s.lang().is_en() {
+                        format!("Recalled {ok}/{total} items")
+                    } else {
+                        format!("Đã thu hồi {ok}/{total} mục")
+                    };
+                    s.show_toast(msg, ok < total, cx);
+                });
+            }
+        } else if let Some(e) = last_err {
+            store.update(cx, |s, cx| {
+                s.show_toast(e, true, cx);
+            });
         }
     })
     .detach();
 }
 
 pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (sess_gen, tid, mid, cid, owner_uid) = {
+    let (sess_gen, tid, targets) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
         }
-        let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
         let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
-        let owner_uid = if m.mine {
-            String::new()
-        } else {
-            resolve_msg_owner_uid_for_protocol(s, &tid, is_group, &m)
-                .unwrap_or_else(|| "0".to_string())
-        };
-        (s.session_gen, tid, m.id, m.cli_id, owner_uid)
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let mut targets: Vec<(String, String, String)> = Vec::new();
+        for i in run {
+            let Some(m) = s.messages.get(i) else { continue };
+            let owner_uid = if m.mine {
+                String::new()
+            } else {
+                resolve_msg_owner_uid_for_protocol(s, &tid, is_group, m)
+                    .unwrap_or_else(|| "0".to_string())
+            };
+            targets.push((m.id.clone(), m.cli_id.clone(), owner_uid));
+        }
+        if targets.is_empty() {
+            return;
+        }
+        (s.session_gen, tid, targets)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let res =
-            spawn_bg(async move { api::delete_for_me(&tid_bg, &mid, &cid, &owner_uid).await })
-                .await
-                .unwrap_or_else(|e| Err(e.to_string()));
-        match res {
-            Ok(()) => {
-                let valid = cx.update(|cx| {
-                    let s = store.read(cx);
-                    s.logged_in && s.session_gen == sess_gen
-                });
-                if valid {
-                    reload_chat_async(store.clone(), tid, cx).await;
-                    load_threads_async(store, cx).await;
+        let total = targets.len();
+        let (ok, last_err) = spawn_bg(async move {
+            let mut ok = 0usize;
+            let mut last_err: Option<String> = None;
+            for (mid, cid, owner_uid) in targets {
+                match api::delete_for_me(&tid_bg, &mid, &cid, &owner_uid).await {
+                    Ok(()) => ok += 1,
+                    Err(e) => last_err = Some(e),
                 }
             }
-            Err(e) => store.update(cx, |s, cx| {
-                if s.logged_in && s.session_gen == sess_gen {
-                    s.show_toast(e, true, cx);
-                }
-            }),
+            (ok, last_err)
+        })
+        .await
+        .unwrap_or_else(|e| (0, Some(e.to_string())));
+        let valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !valid {
+            return;
+        }
+        if ok > 0 {
+            reload_chat_async(store.clone(), tid, cx).await;
+            load_threads_async(store.clone(), cx).await;
+            if total > 1 {
+                store.update(cx, |s, cx| {
+                    let msg = if s.lang().is_en() {
+                        format!("Deleted {ok}/{total} items")
+                    } else {
+                        format!("Đã xóa {ok}/{total} mục")
+                    };
+                    s.show_toast(msg, ok < total, cx);
+                });
+            }
+        } else if let Some(e) = last_err {
+            store.update(cx, |s, cx| {
+                s.show_toast(e, true, cx);
+            });
         }
     })
     .detach();
@@ -3734,24 +3802,34 @@ pub fn poll_copy_new(store: Entity<AppStore>, poll: api::PollInfo, cx: &mut App)
 }
 
 pub fn toggle_msg_hidden_now(store: Entity<AppStore>, idx: usize, hidden: bool, cx: &mut App) {
-    let (sess_gen, tid, msg_id, cli_id, ts) = {
+    let (sess_gen, tid, targets) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
         }
-        let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (s.session_gen, tid, m.id, m.cli_id, m.ts)
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let targets: Vec<(String, String, i64)> = run
+            .into_iter()
+            .filter_map(|i| s.messages.get(i))
+            .map(|m| (m.id.clone(), m.cli_id.clone(), m.ts))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        (s.session_gen, tid, targets)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let mid_bg = msg_id.clone();
-        let cid_bg = cli_id.clone();
+        let targets_bg = targets.clone();
         let res = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
-                api::set_message_hidden(&tid_bg, &mid_bg, &cid_bg, ts, hidden)?;
+                for (mid_bg, cid_bg, ts) in targets_bg {
+                    api::set_message_hidden(&tid_bg, &mid_bg, &cid_bg, ts, hidden)?;
+                }
                 Ok::<_, String>(api::hidden_or_trashed_messages(500))
             })
             .await
@@ -3768,9 +3846,11 @@ pub fn toggle_msg_hidden_now(store: Entity<AppStore>, idx: usize, hidden: bool, 
                 Ok(hidden_cache) => {
                     s.hidden_msgs_cache = hidden_cache;
                     if s.active.as_deref() == Some(tid.as_str()) {
-                        if let Some(pos) = find_msg_pos(&s.messages, &msg_id, &cli_id, ts) {
-                            if let Some(x) = s.messages.get_mut(pos) {
-                                x.hidden = hidden;
+                        for (msg_id, cli_id, ts) in &targets {
+                            if let Some(pos) = find_msg_pos(&s.messages, msg_id, cli_id, *ts) {
+                                if let Some(x) = s.messages.get_mut(pos) {
+                                    x.hidden = hidden;
+                                }
                             }
                         }
                         if !s.has_newer {
@@ -3803,14 +3883,28 @@ pub fn toggle_msg_hidden_now(store: Entity<AppStore>, idx: usize, hidden: bool, 
                     } else {
                         api::invalidate_thread_msg_cache(&tid);
                     }
-                    let msg = if hidden {
+                    let count = targets.len();
+                    let msg = if count > 1 {
+                        if hidden {
+                            if s.lang().is_en() {
+                                format!("Hidden {count} items")
+                            } else {
+                                format!("Đã ẩn toàn bộ {count} mục")
+                            }
+                        } else if s.lang().is_en() {
+                            format!("Unhidden {count} items")
+                        } else {
+                            format!("Đã hiển thị lại {count} mục")
+                        }
+                    } else if hidden {
                         i18n::t(
                             s.lang(),
                             "Đã ẩn tin nhắn (bấm biểu tượng Mắt trên thanh chat hoặc vào Thùng rác để xem)",
                             "Message hidden (click the Eye icon on the chat bar or open Trash to view)",
                         )
+                        .to_string()
                     } else {
-                        i18n::t(s.lang(), "Đã hiển thị lại tin nhắn", "Message unhidden")
+                        i18n::t(s.lang(), "Đã hiển thị lại tin nhắn", "Message unhidden").to_string()
                     };
                     s.show_toast(msg, false, cx);
                 }
@@ -3822,24 +3916,34 @@ pub fn toggle_msg_hidden_now(store: Entity<AppStore>, idx: usize, hidden: bool, 
 }
 
 pub fn trash_msg_now(store: Entity<AppStore>, idx: usize, cx: &mut App) {
-    let (sess_gen, tid, msg_id, cli_id, ts) = {
+    let (sess_gen, tid, targets) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
         }
-        let Some(m) = msg_at(s, idx) else { return };
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (s.session_gen, tid, m.id, m.cli_id, m.ts)
+        let is_group = s.threads.iter().any(|t| t.id == tid && t.group);
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let targets: Vec<(String, String, i64)> = run
+            .into_iter()
+            .filter_map(|i| s.messages.get(i))
+            .map(|m| (m.id.clone(), m.cli_id.clone(), m.ts))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        (s.session_gen, tid, targets)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let mid_bg = msg_id.clone();
-        let cid_bg = cli_id.clone();
+        let targets_bg = targets.clone();
         let res = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
-                api::set_message_trashed(&tid_bg, &mid_bg, &cid_bg, ts, true)?;
+                for (mid_bg, cid_bg, ts) in targets_bg {
+                    api::set_message_trashed(&tid_bg, &mid_bg, &cid_bg, ts, true)?;
+                }
                 Ok::<_, String>(api::hidden_or_trashed_messages(500))
             })
             .await
@@ -3856,22 +3960,24 @@ pub fn trash_msg_now(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 Ok(hidden_cache) => {
                     s.hidden_msgs_cache = hidden_cache;
                     if s.active.as_deref() == Some(tid.as_str()) {
-                        if let Some(pos) = find_msg_pos(&s.messages, &msg_id, &cli_id, ts) {
-                            s.messages.remove(pos);
-                            s.selected_msgs.retain(|&i| i != pos);
-                            for sel in &mut s.selected_msgs {
-                                if *sel > pos {
-                                    *sel -= 1;
+                        for (msg_id, cli_id, ts) in &targets {
+                            if let Some(pos) = find_msg_pos(&s.messages, msg_id, cli_id, *ts) {
+                                s.messages.remove(pos);
+                                s.selected_msgs.retain(|&i| i != pos);
+                                for sel in &mut s.selected_msgs {
+                                    if *sel > pos {
+                                        *sel -= 1;
+                                    }
                                 }
-                            }
-                            if s.hovered_msg_idx.is_some_and(|h| h >= s.messages.len()) {
-                                s.hovered_msg_idx = None;
-                            }
-                            if s.msg_menu.as_ref().is_some_and(|(mi, _, _)| *mi == pos || *mi >= s.messages.len()) {
-                                s.msg_menu = None;
-                            }
-                            if s.react_for.as_ref().is_some_and(|ri| *ri == pos || *ri >= s.messages.len()) {
-                                s.react_for = None;
+                                if s.hovered_msg_idx.is_some_and(|h| h >= s.messages.len()) {
+                                    s.hovered_msg_idx = None;
+                                }
+                                if s.msg_menu.as_ref().is_some_and(|(mi, _, _)| *mi == pos || *mi >= s.messages.len()) {
+                                    s.msg_menu = None;
+                                }
+                                if s.react_for.as_ref().is_some_and(|ri| *ri == pos || *ri >= s.messages.len()) {
+                                    s.react_for = None;
+                                }
                             }
                         }
                         if !s.has_newer {
@@ -3904,11 +4010,21 @@ pub fn trash_msg_now(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                     } else {
                         api::invalidate_thread_msg_cache(&tid);
                     }
-                    let msg = i18n::t(
-                        s.lang(),
-                        "Đã chuyển tin nhắn vào Thùng rác",
-                        "Moved message to Trash",
-                    );
+                    let count = targets.len();
+                    let msg = if count > 1 {
+                        if s.lang().is_en() {
+                            format!("Moved {count} items to Trash")
+                        } else {
+                            format!("Đã chuyển toàn bộ {count} mục vào Thùng rác")
+                        }
+                    } else {
+                        i18n::t(
+                            s.lang(),
+                            "Đã chuyển tin nhắn vào Thùng rác",
+                            "Moved message to Trash",
+                        )
+                        .to_string()
+                    };
                     s.show_toast(msg, false, cx);
                 }
                 Err(e) => s.show_toast(e, true, cx),
@@ -5350,6 +5466,109 @@ pub fn open_or_download_file(
 
 pub fn view_outside(store: Entity<AppStore>, url: String, name: String, cx: &mut App) {
     open_or_download_file(store, url, name, String::new(), true, cx);
+}
+
+/// Tải tệp/media của tin nhắn `idx`; nếu `idx` thuộc một cụm album nhiều ảnh hoặc nhiều video thì
+/// tải toàn bộ các mục trong cụm một lượt về thư mục tải xuống mặc định.
+pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
+    let (sess_gen, tid, items) = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        let is_group = s.active_thread().is_some_and(|t| t.group);
+        let tid = s.active.clone().unwrap_or_default();
+        let run = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx);
+        let mut items: Vec<(String, String)> = Vec::new();
+        for (seq, i) in run.into_iter().enumerate() {
+            let Some(m) = s.messages.get(i) else { continue };
+            let Some(mm) = crate::ui::menu::media_menu_of(m) else {
+                continue;
+            };
+            if !mm.savable || mm.url.trim().is_empty() {
+                continue;
+            }
+            let name = if seq == 0 {
+                mm.name
+            } else if let Some((stem, ext)) = mm.name.rsplit_once('.') {
+                format!("{stem}_{}.{ext}", seq + 1)
+            } else {
+                format!("{}_{}", mm.name, seq + 1)
+            };
+            items.push((mm.url, name));
+        }
+        (s.session_gen, tid, items)
+    };
+    if items.is_empty() {
+        return;
+    }
+    if items.len() == 1 {
+        let (url, name) = items.into_iter().next().unwrap();
+        open_or_download_file(store, url, name, String::new(), false, cx);
+        return;
+    }
+
+    let total = items.len();
+    store.update(cx, |s, cx| {
+        let msg = if s.lang().is_en() {
+            format!("Downloading {total} items…")
+        } else {
+            format!("Đang tải toàn bộ {total} mục…")
+        };
+        s.show_toast(msg, false, cx);
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        let saved_pairs = spawn_bg(async move {
+            let mut saved: Vec<(String, String)> = Vec::new();
+            for (url, name) in items {
+                let path_res = if let Some(local) = api::lookup_saved_file(&name, &url).await {
+                    if !local.is_empty() && Path::new(&local).exists() {
+                        Ok(local)
+                    } else {
+                        api::save_media_for_thread(&tid_bg, "", "", &url, &name).await
+                    }
+                } else {
+                    api::save_media_for_thread(&tid_bg, "", "", &url, &name).await
+                };
+                if let Ok(path) = path_res {
+                    saved.push((url, path));
+                }
+            }
+            saved
+        })
+        .await
+        .unwrap_or_default();
+
+        let reload_info = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
+            let ok = saved_pairs.len();
+            for (u, p) in saved_pairs {
+                s.saved_files.insert(u, p);
+            }
+            let msg = if ok == 0 {
+                i18n::t(
+                    s.lang(),
+                    "Không tải được tệp nào trong cụm media",
+                    "Failed to download album items",
+                )
+                .to_string()
+            } else if s.lang().is_en() {
+                format!("Downloaded {ok}/{total} items")
+            } else {
+                format!("Đã tải toàn bộ {ok}/{total} mục")
+            };
+            s.show_toast(msg, ok < total, cx);
+            ok > 0 && s.show_info
+        });
+        if reload_info {
+            cx.update(|cx| load_info_now(store, cx));
+        }
+    })
+    .detach();
 }
 
 /// Lưu góc xoay của ảnh vào state + file JSON (`media-rot.json`).

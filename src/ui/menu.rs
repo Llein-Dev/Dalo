@@ -281,10 +281,14 @@ fn original_media_url(raw: &str) -> Option<String> {
 }
 
 fn pick_media_url(a: &api::Attachment) -> String {
-    if a.url.is_empty() {
-        a.thumb.clone()
-    } else {
+    if a.kind == "video" && a.href.starts_with("https://") {
+        a.href.clone()
+    } else if !a.url.is_empty() {
         a.url.clone()
+    } else if a.href.starts_with("https://") {
+        a.href.clone()
+    } else {
+        a.thumb.clone()
     }
 }
 
@@ -522,18 +526,7 @@ fn run_msg_action(
             }
         }
         "save" => {
-            if let Some(mm) = media {
-                if mm.savable {
-                    chat_actions::open_or_download_file(
-                        store.clone(),
-                        mm.url,
-                        mm.name,
-                        String::new(),
-                        false,
-                        cx,
-                    );
-                }
-            }
+            chat_actions::download_msg_media(store.clone(), idx, cx);
         }
         "savedoc" => {
             let cloud = chat_actions::resolve_cloud_id(store.read(cx));
@@ -582,16 +575,18 @@ pub fn render_message_menu(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<AnyElement> {
-    let (lang, pal, idx, raw_x, raw_y, more_open, vp, ctx) = {
+    let (lang, pal, idx, raw_x, raw_y, more_open, vp, ctx, album_len) = {
         let s = store.read(cx);
         let (idx, raw_x, raw_y) = s.msg_menu?;
         let m = s.messages.get(idx)?.clone();
         let thread = s.active_thread().cloned();
+        let is_group = thread.as_ref().map(|t| t.group).unwrap_or(false);
+        let album_len = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx).len();
         let has_ids = !m.id.is_empty() && !m.cli_id.is_empty();
         let ctx = MenuCtx {
             mine: m.mine,
             system: crate::ui::rows::is_system(&m),
-            group: thread.as_ref().map(|t| t.group).unwrap_or(false),
+            group: is_group,
             oa: thread.as_ref().map(|t| t.oa).unwrap_or(false),
             pending: m.pending,
             has_ids,
@@ -610,6 +605,7 @@ pub fn render_message_menu(
             s.menu_more,
             live_viewport(s, window),
             ctx,
+            album_len,
         )
     };
 
@@ -774,10 +770,19 @@ pub fn render_message_menu(
                 ));
             }
             "save" => {
+                let save_lbl = if album_len > 1 {
+                    if lang.is_en() {
+                        format!("Save all ({album_len})")
+                    } else {
+                        format!("Lưu tất cả ({album_len})")
+                    }
+                } else {
+                    t(lang, "Lưu về máy", "Save to device").to_string()
+                };
                 panel = panel.child(ctx_row(
                     "mctx-save",
                     IconKind::Download,
-                    t(lang, "Lưu về máy", "Save to device"),
+                    save_lbl,
                     false,
                     false,
                     false,
@@ -900,10 +905,19 @@ pub fn render_message_menu(
                 ));
             }
             "delete" => {
+                let del_lbl = if album_len > 1 {
+                    if lang.is_en() {
+                        format!("Delete all ({album_len}) for me")
+                    } else {
+                        format!("Xóa tất cả ({album_len}) ở phía tôi")
+                    }
+                } else {
+                    t(lang, "Xóa chỉ ở phía tôi", "Delete for me only").to_string()
+                };
                 panel = panel.child(ctx_sep(pal)).child(ctx_row(
                     "mctx-delete",
                     IconKind::Trash,
-                    t(lang, "Xóa chỉ ở phía tôi", "Delete for me only"),
+                    del_lbl,
                     true,
                     false,
                     false,
@@ -998,10 +1012,19 @@ pub fn render_message_menu(
                     ));
                 }
                 "trashmsg" => {
+                    let trash_lbl = if album_len > 1 {
+                        if lang.is_en() {
+                            format!("Move all ({album_len}) to Trash")
+                        } else {
+                            format!("Chuyển tất cả ({album_len}) vào Thùng rác")
+                        }
+                    } else {
+                        t(lang, "Chuyển vào Thùng rác", "Move to Trash").to_string()
+                    };
                     sub_panel = sub_panel.child(ctx_row(
                         "mctx-sub-trash",
                         IconKind::Trash,
-                        t(lang, "Chuyển vào Thùng rác", "Move to Trash"),
+                        trash_lbl,
                         false,
                         false,
                         false,
@@ -1011,10 +1034,19 @@ pub fn render_message_menu(
                     ));
                 }
                 "recall" => {
+                    let rec_lbl = if album_len > 1 {
+                        if lang.is_en() {
+                            format!("Recall all ({album_len})")
+                        } else {
+                            format!("Thu hồi tất cả ({album_len})")
+                        }
+                    } else {
+                        t(lang, "Thu hồi", "Recall").to_string()
+                    };
                     sub_panel = sub_panel.child(ctx_sep(pal)).child(ctx_row(
                         "mctx-sub-recall",
                         IconKind::RotateCw,
-                        t(lang, "Thu hồi", "Recall"),
+                        rec_lbl,
                         false,
                         false,
                         false,

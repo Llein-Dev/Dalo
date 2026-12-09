@@ -1505,7 +1505,7 @@ pub fn message_from_row(v: &Value) -> Message {
     } else {
         match kind.as_str() {
             "chat.webcontent" | "chat.webcontent.v2" | "webchat" | "chat.list.action"
-            | "msginfo.actionlist" | "chat.ecard" => {
+            | "msginfo.actionlist" | "chat.ecard" | "chat.recommended" => {
                 zalo_app::rich::rich_from_content(&kind, &content)
             }
             _ => None,
@@ -1886,6 +1886,16 @@ pub fn message_from_row(v: &Value) -> Message {
                 let thumb = str_of(&c, "thumb");
                 let href = str_of(&c, "href");
                 if !href.is_empty() || !thumb.is_empty() {
+                    // Nếu `chat.recommended` đã giải mã được bảng ZNS / thẻ con nhiều mục thì giữ rich.
+                    let keep_structured_rich = rich.as_ref().is_some_and(|r| {
+                        r.blocks
+                            .iter()
+                            .any(|b| matches!(b, zalo_app::rich::RichBlock::Table(_)))
+                            || r.cards.len() > 1
+                    });
+                    if !keep_structured_rich && kind == "chat.recommended" {
+                        rich = None;
+                    }
                     let user_msg_title = str_of(&c, "title");
                     let media_title = str_of(&params, "mediaTitle");
                     let desc = {
@@ -4211,15 +4221,19 @@ pub async fn send_file_with_options(
     res
 }
 
-/// Kiểm tra tin có phải ảnh thường gom được vào cụm album (không gồm GIF/video/sticker/reply).
+/// Kiểm tra tin có phải ảnh hoặc video gom được vào cụm album (không gồm GIF/sticker/reply).
 pub fn is_groupable_photo(m: &Message) -> bool {
-    if m.kind != "chat.photo" || m.sticker.is_some() || m.rich.is_some() || m.hidden {
+    if !matches!(m.kind.as_str(), "chat.photo" | "chat.video.msg" | "chat.video")
+        || m.sticker.is_some()
+        || m.rich.is_some()
+        || m.hidden
+    {
         return false;
     }
     let Some(att) = m.attachment.as_ref() else {
         return false;
     };
-    if att.kind != "image" {
+    if !matches!(att.kind.as_str(), "image" | "video") {
         return false;
     }
     if crate::ui::bubbles::sticker_url_hint(att).is_some() {
