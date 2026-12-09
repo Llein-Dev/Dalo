@@ -227,6 +227,11 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
 pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
     if let Some(ref qm) = m.quote {
         let mut msg = qm.msg.trim().to_string();
+        if (!qm.media_type.trim().is_empty() || msg.contains("qrCodeUrl"))
+            && api::looks_like_raw_json(&msg)
+        {
+            msg.clear();
+        }
         let cli_msg_type = qm.media_type.trim().parse::<i64>().unwrap_or(0);
         if msg.is_empty() {
             let fb = match qm.media_type.trim() {
@@ -237,8 +242,8 @@ pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
                 "voice" | "chat.voice" => tr("[Tin nhắn thoại]", "[Voice message]"),
                 "file" | "share.file" | "chat.file" => tr("[Tệp]", "[File]"),
                 "location" | "chat.location.new" => tr("[Vị trí]", "[Location]"),
-                "contact" | "recommend.user" => tr("[Danh thiếp]", "[Contact]"),
-                "link" => tr("[Liên kết]", "[Link]"),
+                "contact" | "recommend.user" | "recommened.user" => tr("[Danh thiếp]", "[Contact]"),
+                "link" | "recommened.link" => tr("[Liên kết]", "[Link]"),
                 _ => quote_fallback_label(cli_msg_type),
             };
             if !fb.is_empty() {
@@ -2533,7 +2538,10 @@ fn render_bubble_body(
                         .flex()
                         .flex_col()
                         .gap(px(4.0));
-                    if !msg.text.trim().is_empty() && !is_placeholder_text(&msg.text) {
+                    if !msg.text.trim().is_empty()
+                        && !is_placeholder_text(&msg.text)
+                        && !api::looks_like_raw_json(&msg.text)
+                    {
                         col = col.child(render_mention_rich_text(
                             store,
                             &msg.text,
@@ -2578,7 +2586,9 @@ fn render_bubble_body(
     }
 
     // 8. Văn bản thường + @mentions + Zalo emoji sprites + link clickable + link preview + bank card
-    let text = if msg.text.trim().is_empty() {
+    let text = if msg.text.trim().is_empty()
+        || (!msg.kind.is_empty() && msg.kind != "webchat" && api::looks_like_raw_json(&msg.text))
+    {
         if msg.kind.is_empty() {
             t(lang, "[Tin nhắn]", "[Message]").to_string()
         } else {
@@ -3988,7 +3998,11 @@ fn render_location_bubble(
                                     att.title.clone()
                                 }),
                         )
-                        .when(!att.detail.is_empty() && att.detail != att.title, |el| {
+                        .when(
+                            !att.detail.is_empty()
+                                && att.detail != att.title
+                                && !api::looks_like_raw_json(&att.detail),
+                            |el| {
                             el.child(
                                 div()
                                     .text_size(px(11.0))
@@ -4041,8 +4055,10 @@ fn render_contact_bubble(
         let c = msg.text.trim();
         if !c.is_empty()
             && !is_placeholder_text(c)
+            && !api::looks_like_raw_json(c)
             && c != name.trim()
-            && c != "[Danh thiếp]"
+            && c != phone.as_str()
+            && !c.starts_with("[Danh thiếp]")
             && c != "Danh thiếp"
         {
             c.to_string()
@@ -4319,7 +4335,9 @@ fn render_zinstant_bank_bubble(
             if let Some(info) = fallback_parsed {
                 return render_bank_card(store, &info, pal, lang, cx);
             }
-            let detail_txt = if !att.detail.trim().is_empty() {
+            let detail_txt = if !att.detail.trim().is_empty()
+                && !api::looks_like_raw_json(att.detail.trim())
+            {
                 att.detail.trim().to_string()
             } else {
                 t(

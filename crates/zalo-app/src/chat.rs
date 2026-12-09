@@ -7250,20 +7250,62 @@ pub(crate) fn parse_muted_ids(v: &Value, now_sec: i64) -> Vec<String> {
     out
 }
 
+/// Nhận diện chuỗi JSON thô (`{"phone":...,"qrCodeUrl":...}` hoặc mảng object)
+/// để các đường rút `description`/`title` không bao giờ ghi payload JSON vào cột `text` hiển thị.
+pub(crate) fn looks_like_raw_json(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 2 {
+        return false;
+    }
+    let is_obj = t.starts_with('{') && t.ends_with('}');
+    let is_arr = t.starts_with('[') && t.ends_with(']') && t.contains("\":");
+    if !is_obj && !is_arr {
+        return false;
+    }
+    serde_json::from_str::<Value>(t)
+        .map(|v| v.is_object() || v.is_array())
+        .unwrap_or(false)
+}
+
 /// Rút text hiển thị từ `content` dạng object mà không để `"description": ""` che mất `"title"`
-/// (đặc biệt quan trọng cho tin RTF `action: "rtf"`).
+/// hoặc ghi nhầm chuỗi JSON thô (`{"phone":...,"qrCodeUrl":...}`) vào cột `text`.
 pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: &str) -> String {
-    let is_rtf = o
+    let action = o
         .get("action")
         .and_then(Value::as_str)
-        .map(|s| s.eq_ignore_ascii_case("rtf"))
-        .unwrap_or(false);
+        .unwrap_or("")
+        .trim();
+    let is_rtf = action.eq_ignore_ascii_case("rtf");
+    let is_contact = action.eq_ignore_ascii_case("recommened.user")
+        || action.eq_ignore_ascii_case("recommend.user")
+        || matches!(msg_type, "chat.contact" | "chat.vcard");
     let non_empty = |k: &str| {
         o.get(k)
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !looks_like_raw_json(s))
             .map(str::to_string)
     };
+    if is_contact {
+        let cap_from_desc = o
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|s| looks_like_raw_json(s))
+            .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+            .and_then(|v| {
+                v.get("caption")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty() && !looks_like_raw_json(c))
+                    .map(str::to_string)
+            });
+        return cap_from_desc
+            .or_else(|| non_empty("title").map(|nm| format!("[Danh thiếp] {nm}")))
+            .unwrap_or_else(|| "[Danh thiếp]".to_string());
+    }
+    if action.eq_ignore_ascii_case("zinstant.bankcard") {
+        return "[Tài khoản ngân hàng]".to_string();
+    }
     let found = if is_rtf {
         non_empty("title").or_else(|| non_empty("description"))
     } else {
@@ -10268,7 +10310,7 @@ fn decode_action_text_inner(msg_type: &str, content: &str) -> Option<String> {
                     .or_else(|| item.get(*key))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !looks_like_raw_json(s))
                     .map(str::to_string)
             });
             return Some(match text {
@@ -10282,7 +10324,7 @@ fn decode_action_text_inner(msg_type: &str, content: &str) -> Option<String> {
     for key in ["description", "title"] {
         if let Some(text) = obj.get(key).and_then(Value::as_str) {
             let text = text.trim();
-            if !text.is_empty() {
+            if !text.is_empty() && !looks_like_raw_json(text) {
                 return Some(normalize_action_text(text));
             }
         }

@@ -7668,9 +7668,16 @@ fn repair_synced_message_labels_in_conn(conn: &rusqlite::Connection) -> usize {
     n += conn
         .execute(
             "UPDATE messages SET text = '[Danh thiếp]'
-             WHERE msg_type = 'chat.recommended'
-               AND text = '[Cuộc gọi]'
-               AND content LIKE '%recommened.user%'",
+             WHERE msg_type IN ('chat.recommended', 'chat.contact', 'chat.vcard')
+               AND (text = '[Cuộc gọi]' OR (text LIKE '{%' AND (text LIKE '%qrCodeUrl%' OR text LIKE '%\"phone\"%')))
+               AND (content LIKE '%recommened.user%' OR content LIKE '%recommend.user%' OR msg_type IN ('chat.contact', 'chat.vcard'))",
+            [],
+        )
+        .unwrap_or(0);
+    n += conn
+        .execute(
+            "UPDATE conversations SET last_text = '[Danh thiếp]'
+             WHERE last_text LIKE '{%' AND last_text LIKE '%qrCodeUrl%'",
             [],
         )
         .unwrap_or(0);

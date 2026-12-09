@@ -1316,6 +1316,23 @@ fn quote_fallback_for_media_type(cli_msg_type: i64, media_type: &str) -> &'stati
     }
 }
 
+/// Nhận diện chuỗi JSON thô (`{"phone":...,"qrCodeUrl":...}` hoặc mảng object)
+/// để không bao giờ hiển thị nhầm payload kỹ thuật làm nội dung bong bóng, quote hay preview.
+pub fn looks_like_raw_json(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 2 {
+        return false;
+    }
+    let is_obj = t.starts_with('{') && t.ends_with('}');
+    let is_arr = t.starts_with('[') && t.ends_with(']') && t.contains("\":");
+    if !is_obj && !is_arr {
+        return false;
+    }
+    serde_json::from_str::<Value>(t)
+        .map(|v| v.is_object() || v.is_array())
+        .unwrap_or(false)
+}
+
 /// Phân tích sẵn thông tin trích dẫn (`quote` / `quoted` / `reply`) từ JSON `content`.
 pub fn parse_quote_meta(content: &Value) -> Option<QuoteMeta> {
     let raw = content
@@ -1395,12 +1412,26 @@ pub fn parse_quote_meta(content: &Value) -> Option<QuoteMeta> {
     }
 
     let mut msg = text(&["msg", "text", "message", "content", "partialQuote"]);
+    let is_structured_quote =
+        cli_msg_type != 0 || !media_type.is_empty() || att_v.is_some() || msg.contains("qrCodeUrl");
+    if is_structured_quote && looks_like_raw_json(&msg) {
+        let jv = parse_jsonish(&msg);
+        let extracted = str_of(&jv, "caption");
+        msg = if !extracted.trim().is_empty() && !looks_like_raw_json(&extracted) {
+            extracted.trim().to_string()
+        } else {
+            String::new()
+        };
+    }
     if msg.is_empty() {
-        msg = text(&["title", "description"]);
+        let cand = text(&["title", "description"]);
+        if !looks_like_raw_json(&cand) {
+            msg = cand;
+        }
     }
     if msg.is_empty() {
         if let Some(av) = att_v.as_ref() {
-            msg = av
+            let cand = av
                 .get("title")
                 .or_else(|| av.get("description"))
                 .or_else(|| av.get("href"))
@@ -1408,6 +1439,9 @@ pub fn parse_quote_meta(content: &Value) -> Option<QuoteMeta> {
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            if !looks_like_raw_json(&cand) {
+                msg = cand;
+            }
         }
     }
     if msg.is_empty() {
@@ -1565,12 +1599,16 @@ pub fn message_from_row(v: &Value) -> Message {
                 thumb
             };
             let raw_title = str_of(&c, "title");
-            let raw_desc = str_of(&c, "description");
+            let raw_desc = {
+                let d = str_of(&c, "description");
+                if looks_like_raw_json(&d) { String::new() } else { d }
+            };
             let caption = [raw_title.as_str(), raw_desc.as_str(), text.as_str()]
                 .into_iter()
                 .map(str::trim)
                 .find(|s| {
                     !s.is_empty()
+                        && !looks_like_raw_json(s)
                         && !matches!(
                             *s,
                             "[Ảnh]"
@@ -1638,6 +1676,10 @@ pub fn message_from_row(v: &Value) -> Message {
             } else {
                 title
             };
+            let file_desc = {
+                let d = str_of(&c, "description");
+                if looks_like_raw_json(&d) { String::new() } else { d }
+            };
             attachment = Some(Attachment {
                 kind: if kind == "chat.video" { "video".into() } else { "file".into() },
                 url: href.clone(),
@@ -1645,7 +1687,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 href: href.clone(),
                 title,
                 size: num_of(&params, "fileSize"),
-                detail: str_of(&c, "description"),
+                detail: file_desc,
             });
         }
         "chat.sticker" => {
@@ -1688,7 +1730,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 text.clone(),
             ]
             .into_iter()
-            .find(|s| !s.trim().is_empty() && s.trim() != "[Vị trí]")
+            .find(|s| !s.trim().is_empty() && s.trim() != "[Vị trí]" && !looks_like_raw_json(s))
             .unwrap_or_else(|| "Vị trí được chia sẻ".into());
             let (maps_url, coords) = match (lat, lng) {
                 (Some(la), Some(lo)) if la.abs() <= 90.0 && lo.abs() <= 180.0 => (
@@ -1753,16 +1795,26 @@ pub fn message_from_row(v: &Value) -> Message {
                     detail,
                 });
             } else if action.eq_ignore_ascii_case("recommened.user")
+                || action.eq_ignore_ascii_case("recommend.user")
                 || kind == "chat.contact"
                 || kind == "chat.vcard"
             {
                 let desc_raw = str_of(&c, "description");
                 let desc_v = parse_jsonish(&desc_raw);
-                let phone = str_of(&desc_v, "phone");
-                let qr = str_of(&desc_v, "qrCodeUrl");
-                let caption = str_of(&desc_v, "caption");
+                let phone = {
+                    let p = str_of(&desc_v, "phone");
+                    if !p.is_empty() { p } else { str_of(&params, "phone") }
+                };
+                let qr = {
+                    let q = str_of(&desc_v, "qrCodeUrl");
+                    if !q.is_empty() { q } else { str_of(&params, "qrCodeUrl") }
+                };
+                let caption = {
+                    let cap = str_of(&desc_v, "caption");
+                    if !cap.is_empty() { cap } else { str_of(&params, "caption") }
+                };
                 let mut uid = match c.get("params") {
-                    Some(Value::String(s)) => s.trim().to_string(),
+                    Some(Value::String(s)) if !looks_like_raw_json(s) => s.trim().to_string(),
                     Some(Value::Number(n)) => n.to_string(),
                     _ => String::new(),
                 };
@@ -1772,12 +1824,29 @@ pub fn message_from_row(v: &Value) -> Message {
                 if uid.is_empty() || uid == "0" {
                     uid = str_of(&desc_v, "gUid");
                 }
+                if uid.is_empty() || uid == "0" {
+                    uid = str_of(&params, "uid");
+                }
+                if uid.is_empty() || uid == "0" {
+                    uid = str_of(&params, "gUid");
+                }
                 let name = {
                     let t = str_of(&c, "title");
-                    if t.is_empty() { "Danh thiếp".into() } else { t }
+                    if t.is_empty() || looks_like_raw_json(&t) {
+                        "Danh thiếp".into()
+                    } else {
+                        t
+                    }
                 };
-                if !caption.trim().is_empty() {
+                if !caption.trim().is_empty() && !looks_like_raw_json(&caption) {
                     text = caption;
+                } else if looks_like_raw_json(&text)
+                    || text.trim().starts_with("[Danh thiếp]")
+                    || text.trim() == "Danh thiếp"
+                {
+                    // Cột `text` cũ từ sync/live từng lưu nhầm JSON `{"phone":...,"qrCodeUrl":...}`
+                    // hoặc nhãn "[Danh thiếp] <Tên>": xoá sạch để không lặp/rò rỉ vào thân thẻ danh thiếp.
+                    text.clear();
                 }
                 rich = None;
                 attachment = Some(Attachment {
@@ -1819,20 +1888,31 @@ pub fn message_from_row(v: &Value) -> Message {
                 if !href.is_empty() || !thumb.is_empty() {
                     let user_msg_title = str_of(&c, "title");
                     let media_title = str_of(&params, "mediaTitle");
-                    let desc = str_of(&c, "description");
+                    let desc = {
+                        let d = str_of(&c, "description");
+                        if looks_like_raw_json(&d) { String::new() } else { d }
+                    };
                     let src_host = str_of(&params, "src");
                     // Với `recommened.link`: `content.title` là NỘI DUNG TIN NHẮN người dùng gõ
                     // (kèm @mention, URL, xuống dòng `\n`), còn `params.mediaTitle` là TIÊU ĐỀ thẻ link.
-                    if action.eq_ignore_ascii_case("recommened.link") && !user_msg_title.is_empty() {
+                    if action.eq_ignore_ascii_case("recommened.link")
+                        && !user_msg_title.is_empty()
+                        && !looks_like_raw_json(&user_msg_title)
+                    {
                         text = user_msg_title.clone();
+                    } else if looks_like_raw_json(&text) {
+                        text.clear();
                     }
                     let card_title = if !media_title.is_empty() {
                         media_title
-                    } else if !user_msg_title.is_empty() && user_msg_title != text {
+                    } else if !user_msg_title.is_empty()
+                        && user_msg_title != text
+                        && !looks_like_raw_json(&user_msg_title)
+                    {
                         user_msg_title
                     } else if !src_host.is_empty() {
                         src_host
-                    } else if !text.is_empty() {
+                    } else if !text.is_empty() && !looks_like_raw_json(&text) {
                         text.clone()
                     } else {
                         href.clone()
@@ -4216,6 +4296,7 @@ pub fn photo_caption_of(m: &Message) -> String {
     let clean = |s: &str| -> Option<String> {
         let t = s.trim();
         if t.is_empty()
+            || looks_like_raw_json(t)
             || matches!(
                 t,
                 "[Ảnh]" | "[Hình ảnh]" | "[Video]" | "[GIF]" | "[Tin nhắn]"
@@ -7388,8 +7469,38 @@ pub fn preview_text(m: &Message) -> String {
         }
         "chat.voice" | "chat.voice.msg" => "[Tin nhắn thoại]".to_string(),
         "chat.location" | "chat.location.new" => "[Vị trí]".to_string(),
+        "chat.contact" | "chat.vcard" => {
+            if let Some(name) = m
+                .attachment
+                .as_ref()
+                .map(|a| a.title.trim())
+                .filter(|s| !s.is_empty() && *s != "Danh thiếp" && *s != "[Danh thiếp]")
+            {
+                format!("[Danh thiếp] {name}")
+            } else {
+                "[Danh thiếp]".to_string()
+            }
+        }
         "chat.recommended" => {
-            if m.raw.contains("recommened.link")
+            if let Some(a) = m.attachment.as_ref().filter(|a| a.kind == "contact") {
+                let name = a.title.trim();
+                if !name.is_empty() && name != "Danh thiếp" && name != "[Danh thiếp]" {
+                    format!("[Danh thiếp] {name}")
+                } else {
+                    "[Danh thiếp]".to_string()
+                }
+            } else if m.raw.contains("recommened.user") || m.raw.contains("recommend.user") {
+                "[Danh thiếp]".to_string()
+            } else if let Some(a) = m.attachment.as_ref().filter(|a| a.kind == "bank") {
+                let d = a.detail.trim();
+                if !d.is_empty() && !looks_like_raw_json(d) {
+                    format!("[Ngân hàng] {}", d.chars().take(80).collect::<String>())
+                } else {
+                    "[Tài khoản ngân hàng]".to_string()
+                }
+            } else if m.raw.contains("zinstant.bankcard") {
+                "[Tài khoản ngân hàng]".to_string()
+            } else if m.raw.contains("recommened.link")
                 || m.attachment.as_ref().is_some_and(|a| a.kind == "link")
             {
                 "[Liên kết]".to_string()
@@ -7424,7 +7535,8 @@ pub fn preview_text(m: &Message) -> String {
         return label;
     }
     let t = m.text.trim();
-    if !t.is_empty() && t != "[Tin nhắn]" {
+    let is_plain_text_kind = m.kind.is_empty() || m.kind == "webchat";
+    if !t.is_empty() && t != "[Tin nhắn]" && (is_plain_text_kind || !looks_like_raw_json(t)) {
         return t.chars().take(120).collect();
     }
     // OA/ZInstant: text gốc thường rỗng → dùng title/subtitle/đoạn đầu của
@@ -8843,6 +8955,27 @@ mod tests {
         assert_eq!(att_c.url, "https://qr-talk.zdn.vn/1/qr.jpg");
         assert_eq!(att_c.href, "987654321");
         assert_eq!(m_c.text, "Số liên hệ anh A nhé");
+
+        // 2b) recommened.user khi cột `text` cũ chứa JSON `{"phone":...,"qrCodeUrl":...}` không có caption:
+        // tuyệt đối không rò rỉ JSON ra bong bóng hay sidebar preview (không biến thành "[Cuộc gọi]").
+        let raw_json_desc = r#"{"phone":"0902881869","qrCodeUrl":"https:\/\/qr-talk.zdn.vn\/24\/3866654\/9cb2ebf4eeb807e65ea9.jpg"}"#;
+        let contact_raw_text = json!({
+            "msg_type": "chat.recommended",
+            "text": raw_json_desc,
+            "content": json!({
+                "action": "recommened.user",
+                "title": "Lan Phương",
+                "thumb": "https://s120-ava-talk.zadn.vn/lp.jpg",
+                "description": raw_json_desc,
+                "params": "3866654"
+            }).to_string(),
+        });
+        let m_lp = message_from_row(&contact_raw_text);
+        assert_eq!(m_lp.text, "", "không được giữ nguyên chuỗi JSON thô của danh thiếp làm text");
+        let att_lp = m_lp.attachment.as_ref().expect("contact attachment");
+        assert_eq!(att_lp.kind, "contact");
+        assert_eq!(att_lp.detail, "0902881869");
+        assert_eq!(preview_text(&m_lp), "[Danh thiếp] Lan Phương");
 
         // 3) Compacted RTF (`action:"rtf"` không có `title` trong JSON, nội dung ở cột `text`).
         let rtf_row = json!({

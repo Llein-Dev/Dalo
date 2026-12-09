@@ -3023,54 +3023,83 @@ fn message_content(
     } else {
         Value::Object(obj.clone()).to_string()
     };
-    let is_rtf = obj
+    let action_low = obj
         .get("action")
         .and_then(|x| x.as_str())
-        .map(|s| s.eq_ignore_ascii_case("rtf"))
-        .unwrap_or(false);
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_rtf = action_low == "rtf";
+    let is_contact_card = action_low == "recommened.user"
+        || action_low == "recommend.user"
+        || matches!(msg_type, "chat.contact" | "chat.vcard");
     let obj_text = |o: &serde_json::Map<String, Value>| -> Option<String> {
         let non_empty = |k: &str| {
             o.get(k)
                 .and_then(|x| x.as_str())
-                .filter(|s| !s.is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !crate::chat::looks_like_raw_json(s))
                 .map(str::to_string)
         };
+        if is_contact_card {
+            let cap = o
+                .get("description")
+                .and_then(|x| x.as_str())
+                .filter(|s| crate::chat::looks_like_raw_json(s))
+                .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                .and_then(|v| {
+                    v.get("caption")
+                        .and_then(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty() && !crate::chat::looks_like_raw_json(c))
+                        .map(str::to_string)
+                });
+            return cap.or_else(|| non_empty("title").map(|nm| format!("[Danh thiếp] {nm}")));
+        }
+        if action_low == "zinstant.bankcard" {
+            return Some("[Tài khoản ngân hàng]".to_string());
+        }
         if is_rtf {
             non_empty("title").or_else(|| non_empty("description"))
         } else {
             non_empty("description").or_else(|| non_empty("title"))
         }
     };
-        let fallback_label = if msg_type == "chat.sticker" {
-            String::new()
-        } else if msg_type == "chat.recommended" {
-            let act = obj
-                .get("action")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if act.contains("link") {
-                "[Liên kết]".to_string()
-            } else if act.contains("user") || act.contains("card") {
-                "[Danh thiếp]".to_string()
-            } else if act.contains("call")
-                || obj.get("call_id").is_some()
-                || obj.get("callType").is_some()
-            {
-                "[Cuộc gọi]".to_string()
-            } else {
-                "[Liên kết]".to_string()
-            }
+    let fallback_label = if msg_type == "chat.sticker" {
+        String::new()
+    } else if msg_type == "chat.recommended" {
+        if action_low.contains("link") {
+            "[Liên kết]".to_string()
+        } else if action_low.contains("bankcard") {
+            "[Tài khoản ngân hàng]".to_string()
+        } else if action_low.contains("user") || action_low.contains("card") {
+            "[Danh thiếp]".to_string()
+        } else if action_low.contains("call")
+            || obj.get("call_id").is_some()
+            || obj.get("callType").is_some()
+        {
+            "[Cuộc gọi]".to_string()
         } else {
-            media_label(msg_type).to_string()
-        };
+            "[Liên kết]".to_string()
+        }
+    } else {
+        media_label(msg_type).to_string()
+    };
+    let is_plain_text_kind = msg_type.is_empty() || msg_type == "webchat";
     let text = match &parsed {
-        Some(Value::String(s)) if !s.is_empty() => s.clone(),
+        Some(Value::String(s))
+            if !s.is_empty() && (is_plain_text_kind || !crate::chat::looks_like_raw_json(s)) =>
+        {
+            s.clone()
+        }
         Some(Value::Object(o)) => obj_text(o).or_else(|| obj_text(&obj)).unwrap_or(fallback_label),
         _ => {
             if is_rtf {
                 obj_text(&obj).unwrap_or_else(|| raw.to_string())
-            } else if !raw.is_empty() && !raw.starts_with("http") && msg_type != "chat.sticker" {
+            } else if !raw.is_empty()
+                && !raw.starts_with("http")
+                && msg_type != "chat.sticker"
+                && (is_plain_text_kind || !crate::chat::looks_like_raw_json(raw))
+            {
                 raw.to_string()
             } else {
                 fallback_label
