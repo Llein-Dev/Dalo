@@ -1456,8 +1456,11 @@ pub fn render_message_row(
                 decor_bubble_background(dc, pal.is_dark)
             } else if *mine {
                 pal.mine.into()
-            } else {
+            } else if pal.is_dark {
                 pal.surface2.into()
+            } else {
+                // Light mode: nền trắng tinh `#ffffff` khớp khung chatbox để bong bóng nổi rõ trên nền `#ecebe7`.
+                pal.surface.into()
             };
             let bubble_border = if is_flashing {
                 pal.accent2
@@ -1533,6 +1536,15 @@ pub fn render_message_row(
                     } else {
                         r_big
                     });
+                if !pal.is_dark && !is_flashing {
+                    bubble_box = bubble_box.shadow(vec![BoxShadow {
+                        color: hexa(0x0f172a, 0.055),
+                        offset: point(px(0.0), px(1.0)),
+                        blur_radius: px(3.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }]);
+                }
                 if is_flashing {
                     // Phát sáng viền tinh tế bằng BoxShadow — giữ nguyên `border_1` để KHÔNG ĐẨY layout!
                     bubble_box = bubble_box

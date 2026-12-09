@@ -429,7 +429,15 @@ impl AppCore {
                         .and_then(|x| x.as_i64())
                         .unwrap_or(0);
                     if !text.is_empty() && ts > 0 {
-                        let mid = s("msgId");
+                        let mid = {
+                            let m1 = s("msgId");
+                            if !m1.is_empty() {
+                                m1
+                            } else {
+                                let m2 = s("globalMsgId");
+                                if !m2.is_empty() { m2 } else { s("realMsgId") }
+                            }
+                        };
                         let cid = s("cliMsgId");
                         let me = from == me_uid || from == "0";
                         if from == "0" && to.is_empty() {
@@ -455,11 +463,13 @@ impl AppCore {
                             continue;
                         }
                         // Bỏ qua mọi tin đã nằm trong tombstone xoá cục bộ/WS `chat.delete`
-                        // để `get-last-msgs` không bao giờ hồi sinh tin đã xoá hay làm nháy `My Documents`.
-                        if self.db.is_message_deleted(
-                            if mid.is_empty() { None } else { Some(mid.as_str()) },
-                            if cid.is_empty() { None } else { Some(cid.as_str()) },
-                        ) {
+                        // hoặc đang bị chuyển vào thùng rác/ẩn để `get-last-msgs` không bao giờ
+                        // hồi sinh tin đã xoá hay làm nháy `My Documents`.
+                        let mid_opt = if mid.is_empty() { None } else { Some(mid.as_str()) };
+                        let cid_opt = if cid.is_empty() { None } else { Some(cid.as_str()) };
+                        if self.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
+                            || self.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts)
+                        {
                             continue;
                         }
                         if msg_type == "chat.undo" {
@@ -9642,20 +9652,31 @@ fn is_space_punct(ch: char) -> bool {
     matches!(ch, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']')
 }
 
-/// Các id tin bị xoá trong `content` của một bản ghi `chat.delete`.
+/// Các id tin bị xoá trong `content` của một bản ghi `chat.delete` (hỗ trợ cả mảng lẫn object đơn).
 pub(crate) fn deleted_ids_from_content(content: &str) -> Vec<String> {
     let Some(root) = parse_jsonish(content) else {
         return Vec::new();
     };
-    let Some(arr) = root.as_array() else {
+    let items: Vec<&Value> = if let Some(arr) = root.as_array() {
+        arr.iter().collect()
+    } else if root.is_object() {
+        vec![&root]
+    } else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for item in arr {
+    for item in items {
         let Some(obj) = item.as_object() else {
             continue;
         };
-        for key in ["globalDelMsgId", "clientDelMsgId", "msgId", "cliMsgId"] {
+        for key in [
+            "globalDelMsgId",
+            "clientDelMsgId",
+            "globalMsgId",
+            "msgId",
+            "cliMsgId",
+            "realMsgId",
+        ] {
             let Some(value) = obj.get(key) else {
                 continue;
             };

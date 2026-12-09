@@ -1376,7 +1376,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let clean_mid = valid_msg_id(msg_id);
         let clean_cid = valid_msg_id(cli_msg_id);
         // Không bao giờ hồi sinh tin đã nằm trong tombstone xoá (`deleted_msg_ids`).
-        if self.is_message_deleted(clean_mid, clean_cid) {
+        if self.is_message_deleted(thread_id, clean_mid, clean_cid, ts) {
             return false;
         }
         let maybe_upgrade_sender = |conn: &rusqlite::Connection, row_id: i64, new_sender: &str| -> bool {
@@ -1762,8 +1762,15 @@ fn merge_call_content(old: &str, new: &str) -> String {
         deleted_msg_ids_from_conn(&conn, thread_id)
     }
 
-    /// Kiểm tra nhanh (O(1) trong RAM) xem `msg_id` hoặc `cli_msg_id` đã bị xoá chưa.
-    pub fn is_message_deleted(&self, msg_id: Option<&str>, cli_msg_id: Option<&str>) -> bool {
+    /// Kiểm tra nhanh (O(1) trong RAM) xem tin nhắn đã nằm trong tombstone xoá chưa
+    /// (khớp theo `msg_id`, `cli_msg_id`, hoặc cặp `ts:{thread_id}:{ts}`).
+    pub fn is_message_deleted(
+        &self,
+        thread_id: &str,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+        ts: i64,
+    ) -> bool {
         let Ok(dg) = self.deleted_ids.lock() else {
             return false;
         };
@@ -1780,11 +1787,47 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 return true;
             }
         }
+        if ts > 0 && !thread_id.trim().is_empty() {
+            let ts_key = format!("ts:{}:{ts}", thread_id.trim());
+            if dg.contains(&ts_key) {
+                return true;
+            }
+        }
         false
     }
 
-    /// Xoá các tin theo `msg_id` hoặc `cli_msg_id`, lưu tombstone bền để `get-last-msgs`
-    /// không hồi sinh tin đã xoá, và cập nhật lại preview `conversations`. Trả số dòng đã xoá.
+    /// Kiểm tra tin có đang bị chuyển vào thùng rác hoặc ẩn cục bộ không
+    /// (tránh `get-last-msgs` đưa lại lên preview sidebar).
+    pub fn is_message_trashed_or_hidden(
+        &self,
+        thread_id: &str,
+        msg_id: Option<&str>,
+        cli_msg_id: Option<&str>,
+        ts: i64,
+    ) -> bool {
+        let tid = thread_id.trim();
+        if tid.is_empty() {
+            return false;
+        }
+        let clean_mid = valid_msg_id(msg_id).unwrap_or("");
+        let clean_cid = valid_msg_id(cli_msg_id).unwrap_or("");
+        let Ok(conn) = self.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT 1 FROM messages
+             WHERE thread_id = ?1
+               AND (COALESCE(trashed, 0) = 1 OR COALESCE(hidden, 0) = 1)
+               AND ((?2 != '' AND msg_id = ?2) OR (?3 != '' AND cli_msg_id = ?3) OR (?4 > 0 AND ts = ?4))
+             LIMIT 1",
+            rusqlite::params![tid, clean_mid, clean_cid, ts],
+            |_| Ok(()),
+        )
+        .is_ok()
+    }
+
+    /// Xoá các tin theo `msg_id` hoặc `cli_msg_id`, lưu tombstone bền (gồm cả `ts:{tid}:{ts}`)
+    /// để `get-last-msgs` không hồi sinh tin đã xoá, và cập nhật lại preview `conversations`.
     pub fn delete_messages_by_ids(&self, ids: &[String]) -> usize {
         let Ok(conn) = self.lock() else {
             return 0;
@@ -1799,7 +1842,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
             }
             tombstones.push(id.to_string());
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, '')
+                "SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, ''), COALESCE(ts, 0)
                  FROM messages WHERE msg_id = ?1 OR cli_msg_id = ?1",
             ) {
                 if let Ok(rows) = stmt.query_map(rusqlite::params![id], |r| {
@@ -1807,9 +1850,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
                     ))
                 }) {
-                    for (tid, mid, cid) in rows.flatten() {
+                    for (tid, mid, cid, ts) in rows.flatten() {
+                        if !tid.trim().is_empty() && ts > 0 {
+                            tombstones.push(format!("ts:{}:{ts}", tid.trim()));
+                        }
                         touched_threads.insert(tid);
                         if !mid.trim().is_empty() && mid != "0" {
                             tombstones.push(mid);
@@ -4388,6 +4435,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
             )
             .map_err(|e| e.to_string())?
         };
+        if updated > 0 {
+            refresh_conversation_last_in_conn(&conn, thread_id);
+        }
         Ok(updated)
     }
 
@@ -7303,16 +7353,19 @@ mod tests {
             assert!(db.cache_message("cloud1", "me", "", "file.txt", 1000, Some("m1"), Some("c1"), "share.file", ""));
             assert!(db.cache_message("cloud1", "me", "", "secret-del", 2000, Some("m2"), Some("c2"), "webchat", ""));
             assert_eq!(db.delete_messages_by_ids(&["m2".to_string()]), 1);
-            assert!(db.is_message_deleted(Some("m2"), None));
-            assert!(db.is_message_deleted(None, Some("c2")));
-            // Hồi sinh lại bằng msg_id hoặc cli_msg_id đều phải bị chặn.
+            assert!(db.is_message_deleted("cloud1", Some("m2"), None, 2000));
+            assert!(db.is_message_deleted("cloud1", None, Some("c2"), 0));
+            assert!(db.is_message_deleted("cloud1", None, None, 2000));
+            // Hồi sinh lại bằng msg_id, cli_msg_id hoặc cặp (thread, ts) đều phải bị chặn.
             assert!(!db.cache_message("cloud1", "me", "", "secret-del", 2000, Some("m2"), Some("c2"), "webchat", ""));
             assert!(!db.cache_message("cloud1", "me", "", "secret-del", 2000, None, Some("c2"), "webchat", ""));
+            assert!(!db.cache_message("cloud1", "me", "", "secret-del", 2000, None, None, "webchat", ""));
         }
         // Mở lại DB mới — tombstone trong settings vẫn phải có hiệu lực.
         let db2 = Db::open(&dir.0).unwrap();
-        assert!(db2.is_message_deleted(Some("m2"), None));
-        assert!(db2.is_message_deleted(None, Some("c2")));
+        assert!(db2.is_message_deleted("cloud1", Some("m2"), None, 2000));
+        assert!(db2.is_message_deleted("cloud1", None, Some("c2"), 0));
+        assert!(db2.is_message_deleted("cloud1", None, None, 2000));
         assert!(!db2.cache_message("cloud1", "me", "", "secret-del", 2000, Some("m2"), Some("c2"), "webchat", ""));
         let hist = db2.history("cloud1", None, None, 10).unwrap();
         assert_eq!(hist.len(), 1);

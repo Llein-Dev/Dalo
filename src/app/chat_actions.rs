@@ -3160,6 +3160,24 @@ pub fn trash_msg_now(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                     .len()
                     .saturating_sub(api::THREAD_MSG_CACHE_MAX_LEN);
                 api::update_thread_msg_cache(&tid, &s.messages[tail_start..]);
+                if let Some(prev) = s
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| !m.hidden && m.kind != "chat.delete")
+                    .cloned()
+                {
+                    if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                        th.last = api::preview_text(&prev);
+                        th.last_ts = prev.ts;
+                        th.last_mine = prev.mine;
+                        th.last_sender = if prev.mine {
+                            String::new()
+                        } else {
+                            prev.sender.clone()
+                        };
+                    }
+                }
                 s.hidden_msgs_cache = hidden_cache;
                 let msg = i18n::t(
                     s.lang(),
