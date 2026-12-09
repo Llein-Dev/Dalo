@@ -411,6 +411,35 @@ pub fn start_capture_with_preview(
                 return;
             }
         };
+        run_1v1_capture_loop(core, call_id, transport, stop, fps, capture, "camera");
+    });
+}
+
+/// Đẩy luồng `VideoCapture` đã mở sẵn (dùng cho chia sẻ màn hình 1:1 qua Portal/PipeWire hoặc X11)
+/// vào cùng đường truyền H.264/SRTP + Self-Preview PiP `1v1-local`.
+pub fn start_stream_with_preview(
+    core: Arc<AppCore>,
+    call_id: u64,
+    transport: Arc<MediaTransport>,
+    stop: Arc<AtomicBool>,
+    fps: u32,
+    capture: VideoCapture,
+    label: &'static str,
+) {
+    std::thread::spawn(move || {
+        run_1v1_capture_loop(core, call_id, transport, stop, fps, capture, label);
+    });
+}
+
+fn run_1v1_capture_loop(
+    core: Arc<AppCore>,
+    call_id: u64,
+    transport: Arc<MediaTransport>,
+    stop: Arc<AtomicBool>,
+    fps: u32,
+    capture: VideoCapture,
+    label: &'static str,
+) {
         // Tách giải mã preview cục bộ sang luồng riêng (bounded channel = 2) giống cuộc gọi nhóm
         // để không bao giờ gây trễ hay tắc đường gửi H.264 sang điện thoại.
         let (prev_tx, prev_rx) = sync_channel::<Vec<u8>>(2);
@@ -460,7 +489,7 @@ pub fn start_capture_with_preview(
         });
 
         let t0 = Instant::now();
-        let frame_step_us = 1_000_000u64 / fps.clamp(12, 30) as u64;
+        let frame_step_us = 1_000_000u64 / fps.clamp(10, 30) as u64;
         let mut last_cap_us: Option<u64> = None;
         let mut key_sent = false;
         let mut tx_keys = 0u32;
@@ -482,14 +511,14 @@ pub fn start_capture_with_preview(
                         let cap_us = smooth_capture_us(last_cap_us, raw_us, frame_step_us);
                         last_cap_us = Some(cap_us);
                         if let Err(e) = transport.send_video_annexb_at_us(&au, key, Some(cap_us)) {
-                            eprintln!("[call] gửi video lỗi: {e}");
+                            eprintln!("[call] gửi {label} video lỗi: {e}");
                             break;
                         }
                         if key {
                             key_sent = true;
                             tx_keys += 1;
                             if tx_keys <= 3 {
-                                eprintln!("[call] đã gửi 1:1 video keyframe #{tx_keys} len={}", au.len());
+                                eprintln!("[call] đã gửi 1:1 {label} keyframe #{tx_keys} len={}", au.len());
                             }
                         }
                     }
@@ -500,7 +529,6 @@ pub fn start_capture_with_preview(
         }
         drop(prev_tx);
         capture.stop();
-    });
 }
 
 /// Bật camera nhóm (preview cục bộ `grp-local` ngay từ giai đoạn `calling`) và tự động đẩy Annex-B

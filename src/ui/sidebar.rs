@@ -4252,18 +4252,6 @@ fn render_thread_row(
 ) -> AnyElement {
     let tid = thread.id.clone();
     let time = fmt_rel_time(thread.last_ts, lang);
-    let preview_icon = preview_parts(&thread.last).map(|(ic, _)| preview_icon_kind(ic));
-    let preview = if thread.last.is_empty() {
-        if thread.group {
-            t(lang, "Nhóm", "Group").to_string()
-        } else {
-            t(lang, "Chưa có tin nhắn", "No messages yet").to_string()
-        }
-    } else if let Some(loc) = localize_preview(&thread.last, lang) {
-        loc.to_string()
-    } else {
-        thread.last.clone()
-    };
 
     let sender_prefix = if thread.last.is_empty() || thread.oa {
         String::new()
@@ -4276,9 +4264,10 @@ fn render_thread_row(
     };
 
     // Chống trùng lặp tiền tố người gửi (vd "Bạn: Bạn: ..." ở My Documents / 1-1
-    // hoặc "Vinh: Võ Như Vinh: ..." ở nhóm) — gọt sạch mọi tiền tố lặp trước khi gắn 1 lần duy nhất.
-    let preview = {
-        let mut p = preview;
+    // hoặc "Vinh: Võ Như Vinh: ..." ở nhóm) — gọt sạch TRƯỚC khi nhận diện `preview_parts`
+    // để icon loại tin (`[Ảnh]`, `[Tệp]`...) luôn đồng nhất trước và sau khi bấm chọn hội thoại.
+    let stripped_last = {
+        let mut p = thread.last.clone();
         if !sender_prefix.is_empty() {
             loop {
                 let mut stripped = false;
@@ -4313,6 +4302,19 @@ fn render_thread_row(
             }
         }
         p
+    };
+
+    let preview_icon = preview_parts(&stripped_last).map(|(ic, _)| preview_icon_kind(ic));
+    let preview = if stripped_last.is_empty() {
+        if thread.group {
+            t(lang, "Nhóm", "Group").to_string()
+        } else {
+            t(lang, "Chưa có tin nhắn", "No messages yet").to_string()
+        }
+    } else if let Some(loc) = localize_preview(&stripped_last, lang) {
+        loc.to_string()
+    } else {
+        stripped_last
     };
 
     let is_online = !thread.group
@@ -4453,8 +4455,8 @@ fn render_thread_row(
         .child(name_row)
         .child(sub_row);
 
-    // Hàng 3 (tùy chọn): Reaction mới nhất dùng REAL Zalo emoji sprite qua `common::request_emoji_for_store`
-    if let Some((ricon, rwho)) = thread.last_reaction.as_ref().filter(|_| thread.unread > 0) {
+    // Hàng 3 (tùy chọn): Reaction mới nhất (chỉ hiện khi chưa mở xem hội thoại đó)
+    if let Some((ricon, rwho)) = thread.last_reaction.as_ref().filter(|_| !active) {
         meta_col = meta_col.child(
             div()
                 .w_full()

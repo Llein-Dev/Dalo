@@ -1181,6 +1181,33 @@ fn merge_call_content(old: &str, new: &str) -> String {
         };
         let clean_mid = valid_msg_id(msg_id);
         let clean_cid = valid_msg_id(cli_msg_id);
+        let maybe_upgrade_sender = |conn: &rusqlite::Connection, row_id: i64, new_sender: &str| -> bool {
+            let new_s = new_sender.trim();
+            if new_s.is_empty() {
+                return false;
+            }
+            let old_sender: String = conn
+                .query_row(
+                    "SELECT COALESCE(sender,'') FROM messages WHERE id = ?1",
+                    rusqlite::params![row_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            let old_s = old_sender.trim();
+            let is_raw = |s: &str| {
+                !s.is_empty()
+                    && ((s.len() >= 6 && s.bytes().all(|b| b.is_ascii_digit()))
+                        || crate::chat::looks_like_global_id(s))
+            };
+            let upgrade = old_s.is_empty() || (is_raw(old_s) && !is_raw(new_s));
+            if upgrade {
+                let _ = conn.execute(
+                    "UPDATE messages SET sender = ?1 WHERE id = ?2",
+                    rusqlite::params![new_s, row_id],
+                );
+            }
+            upgrade
+        };
         // 1) Ưu tiên dedupe theo globalMsgId: cùng msg_id thì cập nhật, không chèn
         // thêm (WS echo + cache local từng tạo 2 dòng lệch text).
         if let Some(mid) = clean_mid {
@@ -1213,7 +1240,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         row_id,
                     ],
                 );
-                return false;
+                return maybe_upgrade_sender(&conn, row_id, sender);
             }
         }
         // 2) Dedupe theo `(thread_id, cli_msg_id)` khi `cli_msg_id` hợp lệ (không rỗng, != "0"):
@@ -1248,7 +1275,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         row_id,
                     ],
                 );
-                return false;
+                return maybe_upgrade_sender(&conn, row_id, sender);
             }
         }
         // Khi bản ghi mới đã có `msg_id` (từ sync/server/WS) và bước tra
@@ -1384,7 +1411,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
                  WHERE id = ?5",
                 rusqlite::params![clean_mid, clean_cid, msg_type, merged_content, row_id],
             );
-            return false;
+            return maybe_upgrade_sender(&conn, row_id, sender);
         }
         conn.execute(
             "INSERT INTO messages (thread_id, direction, sender, text, ts, msg_id, cli_msg_id, msg_type, content)
@@ -7002,5 +7029,23 @@ mod tests {
         // Hội thoại mới nhất (#120) phải có mặt, hội thoại cũ nhất (#1) bị cắt bỏ.
         assert!(parsed.contains_key("223610310184260120"));
         assert!(!parsed.contains_key("223610310184260001"));
+    }
+
+    #[test]
+    fn cache_message_backfills_empty_or_raw_uid_sender_on_duplicate_msg_id() {
+        let dir = TempDir::new("db-backfill-sender");
+        let db = Db::open(&dir.0.join("z.db")).unwrap();
+        // Lần 1: tin nhóm vào DB bị trống sender.
+        assert!(db.cache_message("g1", "them", "", "Chào nhóm", 1000, Some("m100"), None, "webchat", ""));
+        // Lần 2: cùng msg_id nhưng có uidFrom -> phải tự bù uidFrom và trả true.
+        assert!(db.cache_message("g1", "them", "223610310184261264", "Chào nhóm", 1000, Some("m100"), None, "webchat", ""));
+        // Lần 3: cùng msg_id có tên hiển thị thật -> nâng cấp từ UID thô sang tên thật.
+        assert!(db.cache_message("g1", "them", "Nguyễn Văn A", "Chào nhóm", 1000, Some("m100"), None, "webchat", ""));
+        // Lần 4: gặp lại UID thô không được ghi đè mất tên thật.
+        assert!(!db.cache_message("g1", "them", "223610310184261264", "Chào nhóm", 1000, Some("m100"), None, "webchat", ""));
+
+        let hist = db.history("g1", None, None, 10).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["sender"], "Nguyễn Văn A");
     }
 }

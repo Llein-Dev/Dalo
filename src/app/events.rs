@@ -811,6 +811,9 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         if let Some(v) = payload.get("cam_on").and_then(|x| x.as_bool()) {
             c.cam_on = v;
         }
+        if let Some(v) = payload.get("sharing_screen").and_then(|x| x.as_bool()) {
+            c.sharing_screen = v;
+        }
         if let Some(v) = payload.get("speaker_off").and_then(|x| x.as_bool()) {
             c.speaker_off = v;
         }
@@ -879,6 +882,7 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         if terminal {
             c.minimized = false;
             c.maximized = false;
+            c.sharing_screen = false;
             c.has_remote_video = false;
             c.has_local_video = false;
             zalo_app::call_video::clear_live_frame("1v1-peer");
@@ -1556,7 +1560,14 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     .get("target_mine")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false);
-                if !ev.removed
+                let is_historical = payload
+                    .get("historical")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                // Chỉ hiện dòng thả cảm xúc mới trên thẻ hội thoại với push realtime (cmd=612),
+                // tuyệt đối KHÔNG hồi sinh thả tim lịch sử từ queue 610/611 và KHÔNG giả mạo `last_ts = now_ms()`.
+                if !is_historical
+                    && !ev.removed
                     && !ev.icon.is_empty()
                     && target_mine
                     && !me_uid.is_empty()
@@ -1579,8 +1590,6 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                 i18n::t(lang, "Ai đó", "Someone").to_string()
                             };
                             t.last_reaction = Some((ev.icon.to_string(), who));
-                            t.last_ts = t.last_ts.max(now_ms());
-                            api::sort_threads(&mut s.threads);
                             cx.notify();
                         }
                     });
@@ -1759,7 +1768,11 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 if !changed {
                     chat_actions::reload_chat(store.clone(), tid, cx);
                 }
-            } else {
+            } else if payload
+                .get("is_latest")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false)
+            {
                 store.update(cx, |s, cx| {
                     let lang = s.lang();
                     if let Some(t) = s.threads.iter_mut().find(|x| x.id == tid) {
@@ -1825,11 +1838,13 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 .get("last_online")
                 .and_then(|x| x.as_i64())
                 .unwrap_or(0);
-            let p = if last_online > 0 {
-                api::format_last_online(last_online).unwrap_or_else(|| "online".to_string())
+            let p_opt = if last_online > 0 {
+                api::format_last_online(last_online)
             } else {
-                "online".to_string()
+                None
             };
+            api::note_friend_presence(&tid, p_opt.clone());
+            let p = p_opt.unwrap_or_default();
             store.update(cx, |s, cx| {
                 if let Some(t) = s
                     .threads
@@ -1879,12 +1894,16 @@ pub fn update_thread_from_message(
                     } else {
                         m.sender.clone()
                     };
+                    // Có tin nhắn mới hơn -> xoá dòng thả tim cũ để tim đã qua không bị hiện lại.
+                    t.last_reaction = None;
                 }
-                if !m.mine && !t.group && !t.oa && !t.cloud {
+                if !m.mine && !t.group && !t.oa && !t.cloud && (now_ms() - m.ts).abs() < 120_000 {
                     t.presence = "online".to_string();
+                    api::note_friend_presence(tid, Some("online".to_string()));
                 }
                 if active || m.mine {
                     t.unread = 0;
+                    t.last_reaction = None;
                 } else {
                     t.unread += 1;
                 }

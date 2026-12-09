@@ -154,7 +154,8 @@ impl RootShell {
                 AppEvent::FocusMainWindow
                 | AppEvent::QuitApp
                 | AppEvent::SyncIncomingCallWindow(_)
-                | AppEvent::SyncActiveCallWindow(_) => {}
+                | AppEvent::SyncActiveCallWindow(_)
+                | AppEvent::FocusComposer => {}
             },
         ));
 

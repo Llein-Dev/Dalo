@@ -5273,10 +5273,18 @@ fn push_rtf_run_into_row(
                             }
                         }
                         TextLinkPart::Url(url) => {
-                            let link_fg = pal.accent_fg;
+                            let link_key = format!("rtf-lnk-{seed:x}-{line_idx}-{}", *tok_idx);
+                            let is_link_hovered = is_hovered_link(&link_key);
+                            let link_fg = if is_link_hovered {
+                                if pal.is_dark { hex(0x8ecaff) } else { hex(0x0056d6) }
+                            } else {
+                                pal.accent_fg
+                            };
                             let link_hover_bg = pal.accent_soft;
                             for (ci, uchunk) in split_url_wrap_chunks(url).into_iter().enumerate() {
                                 let url_owned = url.to_string();
+                                let st_hov = store.clone();
+                                let lkey_hov = link_key.clone();
                                 let link_id = ElementId::Name(SharedString::from(format!(
                                     "rtf-lnk-{seed:x}-{line_idx}-{}-{ci}",
                                     *tok_idx
@@ -5286,12 +5294,17 @@ fn push_rtf_run_into_row(
                                     .max_w_full()
                                     .min_w(px(0.0))
                                     .rounded(px(3.0))
+                                    .when(is_link_hovered, move |s| s.bg(link_hover_bg))
                                     .text_color(link_fg)
                                     .text_size(px(fsz))
                                     .line_height(line_h)
                                     .underline()
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(link_hover_bg))
+                                    .on_hover(move |hovered, _window, cx| {
+                                        if set_hovered_link(&lkey_hov, ci, *hovered) {
+                                            st_hov.update(cx, |_s, cx| cx.notify());
+                                        }
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
@@ -5638,10 +5651,18 @@ fn push_inline_parts_into_row(
                             }
                         }
                         TextLinkPart::Url(url) => {
-                            let link_fg = pal.accent_fg;
+                            let link_key = format!("bub-lnk-{seed:x}-{line_idx}-{}", *tok_idx);
+                            let is_link_hovered = is_hovered_link(&link_key);
+                            let link_fg = if is_link_hovered {
+                                if pal.is_dark { hex(0x8ecaff) } else { hex(0x0056d6) }
+                            } else {
+                                pal.accent_fg
+                            };
                             let link_hover_bg = pal.accent_soft;
                             for (ci, uchunk) in split_url_wrap_chunks(url).into_iter().enumerate() {
                                 let url_owned = url.to_string();
+                                let st_hov = store.clone();
+                                let lkey_hov = link_key.clone();
                                 let link_id = ElementId::Name(SharedString::from(format!(
                                     "bub-link-{seed:x}-{line_idx}-{}-{ci}",
                                     *tok_idx
@@ -5652,12 +5673,17 @@ fn push_inline_parts_into_row(
                                         .max_w_full()
                                         .min_w(px(0.0))
                                         .rounded(px(3.0))
+                                        .when(is_link_hovered, move |s| s.bg(link_hover_bg))
                                         .text_color(link_fg)
                                         .text_size(px(font_px))
                                         .line_height(line_h)
                                         .underline()
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(link_hover_bg))
+                                        .on_hover(move |hovered, _window, cx| {
+                                            if set_hovered_link(&lkey_hov, ci, *hovered) {
+                                                st_hov.update(cx, |_s, cx| cx.notify());
+                                            }
+                                        })
                                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                             cx.stop_propagation();
                                         })
@@ -5757,11 +5783,45 @@ fn render_bubble_rich_text(
 // Văn bản kèm @mention bấm mở profile + Emoji sprite bất đồng bộ + Link wrap (#0005)
 // ---------------------------------------------------------------------------
 
-static HOVERED_MENTION_KEY: std::sync::OnceLock<std::sync::Mutex<Option<String>>> =
+static HOVERED_MENTION_KEY: std::sync::OnceLock<std::sync::Mutex<Option<(String, usize)>>> =
     std::sync::OnceLock::new();
 
-fn hovered_mention_key() -> &'static std::sync::Mutex<Option<String>> {
+fn hovered_mention_key() -> &'static std::sync::Mutex<Option<(String, usize)>> {
     HOVERED_MENTION_KEY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+static HOVERED_LINK_KEY: std::sync::OnceLock<std::sync::Mutex<Option<(String, usize)>>> =
+    std::sync::OnceLock::new();
+
+fn hovered_link_key() -> &'static std::sync::Mutex<Option<(String, usize)>> {
+    HOVERED_LINK_KEY.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn is_hovered_link(key: &str) -> bool {
+    hovered_link_key()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|(k, _)| k == key))
+        .unwrap_or(false)
+}
+
+fn set_hovered_link(key: &str, part_idx: usize, hovered: bool) -> bool {
+    let Ok(mut g) = hovered_link_key().lock() else {
+        return false;
+    };
+    if hovered {
+        let was_same_group = g.as_ref().is_some_and(|(k, _)| k == key);
+        *g = Some((key.to_string(), part_idx));
+        !was_same_group
+    } else if g
+        .as_ref()
+        .is_some_and(|(k, idx)| k == key && *idx == part_idx)
+    {
+        *g = None;
+        true
+    } else {
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5887,21 +5947,22 @@ fn render_mention_rich_text(
                     && hovered_mention_key()
                         .lock()
                         .ok()
-                        .and_then(|g| g.clone())
-                        .is_some_and(|k| k == mention_key);
+                        .and_then(|g| g.as_ref().map(|(k, _)| k == &mention_key))
+                        .unwrap_or(false);
                 let chip_fg = if is_all {
                     pal.amber
                 } else if is_mention_hovered {
                     if pal.is_dark {
-                        hex(0xbae0ff)
+                        hex(0x9bd2ff)
                     } else {
-                        hex(0x1d8aff)
+                        hex(0x0056d6)
                     }
                 } else {
                     pal.accent_fg
                 };
                 // Tách theo từng từ để tên @mention dài tự xuống dòng gọn trong bong bóng hẹp;
-                // dùng chung `HOVERED_MENTION_KEY` để khi hover bất kỳ từ nào thì toàn bộ tên sáng đồng bộ (không underline).
+                // dùng chung `(mention_key, wi)` để khi rê chuột giữa các từ không bao giờ mất hover,
+                // toàn bộ tên đồng loạt sáng + gạch chân rõ ràng.
                 for (wi, word) in label.split_inclusive(' ').enumerate() {
                     let st = store.clone();
                     let st_hov = store.clone();
@@ -5909,6 +5970,7 @@ fn render_mention_rich_text(
                     let label_click = label.clone();
                     let uid_click = uid.clone();
                     let mem_click = mem_match.clone();
+                    let hover_bg = pal.accent_soft;
                     cur_row = cur_row.child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
@@ -5916,6 +5978,8 @@ fn render_mention_rich_text(
                             ))))
                             .max_w_full()
                             .min_w(px(0.0))
+                            .rounded(px(3.0))
+                            .when(is_mention_hovered, move |el| el.underline().bg(hover_bg))
                             .text_size(px(font_px))
                             .line_height(line_h)
                             .font_weight(if is_all {
@@ -5929,13 +5993,13 @@ fn render_mention_rich_text(
                                     .on_hover(move |hovered, _window, cx| {
                                         let changed = if let Ok(mut g) = hovered_mention_key().lock() {
                                             if *hovered {
-                                                if g.as_deref() != Some(mkey_hov.as_str()) {
-                                                    *g = Some(mkey_hov.clone());
-                                                    true
-                                                } else {
-                                                    false
-                                                }
-                                            } else if g.as_deref() == Some(mkey_hov.as_str()) {
+                                                let was_same =
+                                                    g.as_ref().is_some_and(|(k, _)| k == &mkey_hov);
+                                                *g = Some((mkey_hov.clone(), wi));
+                                                !was_same
+                                            } else if g.as_ref().is_some_and(|(k, idx)| {
+                                                k == &mkey_hov && *idx == wi
+                                            }) {
                                                 *g = None;
                                                 true
                                             } else {

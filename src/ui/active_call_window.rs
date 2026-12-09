@@ -807,7 +807,7 @@ impl ActiveCallWindowView {
             ActiveCallSnapshot::OneToOne(c) => {
                 if c.state == "ended" || c.state == "incoming-ended" {
                     500
-                } else if c.video || c.cam_on || c.has_remote_video || c.has_local_video {
+                } else if c.video || c.cam_on || c.sharing_screen || c.has_remote_video || c.has_local_video {
                     25 // ~40Hz mượt mà khi có luồng video 1-1
                 } else {
                     450
@@ -876,7 +876,7 @@ impl ActiveCallWindowView {
                     if c.video || c.has_remote_video || c.peer_cam_on {
                         v.push("1v1-peer".to_string());
                     }
-                    if c.cam_on || c.has_local_video {
+                    if c.cam_on || c.sharing_screen || c.has_local_video {
                         v.push("1v1-local".to_string());
                     }
                 }
@@ -2279,15 +2279,28 @@ impl ActiveCallWindowView {
 
     fn render_dock(&self, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
         let labels = dock_label_texts(lang);
-        let (is_group, muted, speaker_off, cam_on, show_cam, sharing_screen) = match &self.snap {
-            ActiveCallSnapshot::OneToOne(c) => {
-                (false, c.muted, c.speaker_off, c.cam_on, c.video || c.cam_on, false)
-            }
-            ActiveCallSnapshot::Group(g) => {
-                (true, g.muted, g.speaker_off, g.cam_on, true, g.sharing_screen)
-            }
-            ActiveCallSnapshot::None => (false, false, false, false, false, false),
-        };
+        let (is_group, muted, speaker_off, cam_on, show_cam, sharing_screen, show_screen) =
+            match &self.snap {
+                ActiveCallSnapshot::OneToOne(c) => (
+                    false,
+                    c.muted,
+                    c.speaker_off,
+                    c.cam_on,
+                    c.video || c.cam_on || c.state == "connected",
+                    c.sharing_screen,
+                    c.state == "connected",
+                ),
+                ActiveCallSnapshot::Group(g) => (
+                    true,
+                    g.muted,
+                    g.speaker_off,
+                    g.cam_on,
+                    true,
+                    g.sharing_screen,
+                    true,
+                ),
+                ActiveCallSnapshot::None => (false, false, false, false, false, false, false),
+            };
 
         let st_mic = self.store.clone();
         let st_spk = self.store.clone();
@@ -2362,8 +2375,8 @@ impl ActiveCallWindowView {
             ));
         }
 
-        // 3: Màn hình (cuộc gọi nhóm)
-        if is_group {
+        // 3: Màn hình (hỗ trợ cả cuộc gọi nhóm lẫn cuộc gọi 1:1 đã kết nối)
+        if show_screen {
             row = row.child(dock_btn(
                 "ac-dock-screen",
                 IconKind::Monitor,
@@ -2372,7 +2385,11 @@ impl ActiveCallWindowView {
                 sharing_screen,
                 false,
                 move |_, cx| {
-                    call_actions::group_toggle_screen_share(st_scr.clone(), cx);
+                    if is_group {
+                        call_actions::group_toggle_screen_share(st_scr.clone(), cx);
+                    } else {
+                        call_actions::call_toggle_screen_share(st_scr.clone(), cx);
+                    }
                 },
             ));
         }

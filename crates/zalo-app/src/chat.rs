@@ -320,6 +320,7 @@ impl AppCore {
                 )
                 .collect();
             if !preload_msgs.is_empty() {
+                let preload_known_names = self.db.user_names();
                 for (m, force_group, force_oa) in preload_msgs {
                     let s = |k: &str| {
                         m.get(k)
@@ -468,10 +469,23 @@ impl AppCore {
                                 continue;
                             }
                         }
+                        let preload_sender: String = if me {
+                            String::new()
+                        } else if !dname.is_empty() {
+                            dname.clone()
+                        } else if !from.is_empty() && from != "0" {
+                            preload_known_names
+                                .get(&from)
+                                .filter(|n| !n.trim().is_empty())
+                                .cloned()
+                                .unwrap_or_else(|| from.clone())
+                        } else {
+                            String::new()
+                        };
                         self.db.cache_message(
                             &thread,
                             if me { "me" } else { "them" },
-                            if me { "" } else { &dname },
+                            &preload_sender,
                             &text,
                             ts,
                             if mid.is_empty() { None } else { Some(&mid) },
@@ -596,16 +610,18 @@ impl AppCore {
             if let Some((mt, text, ts, dir, sender)) = local_previews.get(&id) {
                 let ts = *ts;
                 let cur_ts = t.get("lastTs").and_then(|x| x.as_i64()).unwrap_or(0);
-                let cur_last = t.get("last").and_then(|x| x.as_str()).unwrap_or("");
-                let weak_cur = matches!(cur_last.trim(), "" | "Tin nhắn mới" | "[Tin nhắn]");
-                if ts > 0 && (ts > cur_ts || (ts == cur_ts && (weak_cur || is_group || dir == "me"))) {
+                // `get-last-msgs` đã ghi sẵn vào SQLite phía trên, nên luôn dùng `local_previews`
+                // làm nguồn chuẩn duy nhất khi `ts >= cur_ts` để tránh nháy qua lại giữa 2 dạng preview.
+                if ts > 0 && ts >= cur_ts {
                     let base = if text.trim().is_empty() || text == "[Tin nhắn]" {
                         media_label(mt).to_string()
                     } else {
                         text.chars().take(120).collect()
                     };
                     let formatted = format_sidebar_preview(is_group, dir, sender, &base);
-                    t["last"] = json!(formatted);
+                    if !formatted.is_empty() {
+                        t["last"] = json!(formatted);
+                    }
                     if ts > cur_ts {
                         t["lastTs"] = json!(ts);
                     }
@@ -714,17 +730,49 @@ impl AppCore {
         enrich_missing_group_names(self, &mut out).await;
         enrich_missing_user_names(self, &mut out).await;
         // Hợp nhất tên gợi nhớ (alias) người dùng đã đặt (`GET /api/alias/list/v2`, 12205).
-        if let Ok(aliases) = self.get_aliases().await {
-            if !aliases.is_empty() {
-                for t in out.iter_mut() {
-                    if t.get("group").and_then(|x| x.as_bool()).unwrap_or(false) {
-                        continue;
-                    }
-                    let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                    if let Some(al) = aliases.get(&id).filter(|s| !s.trim().is_empty()) {
-                        t["name"] = json!(al);
-                        t["alias"] = json!(al);
-                    }
+        // Giữ bản alias gần nhất theo `me_uid` nếu API alias tạm lỗi để tên gợi nhớ không bị nháy
+        // về tên gốc trên hàng loạt thẻ hội thoại.
+        static ALIAS_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<(String, std::collections::HashMap<String, String>)>,
+        > = std::sync::OnceLock::new();
+        let aliases_map = match self.get_aliases().await {
+            Ok(m) => {
+                let lock = ALIAS_CACHE.get_or_init(|| {
+                    std::sync::Mutex::new((String::new(), std::collections::HashMap::new()))
+                });
+                if let Ok(mut g) = lock.lock() {
+                    *g = (me_uid.clone(), m.clone());
+                }
+                if let Ok(js) = serde_json::to_string(&m) {
+                    self.db.set_setting("user_aliases", &js);
+                }
+                m
+            }
+            Err(_) => {
+                let lock = ALIAS_CACHE.get_or_init(|| {
+                    std::sync::Mutex::new((String::new(), std::collections::HashMap::new()))
+                });
+                lock.lock()
+                    .ok()
+                    .filter(|g| g.0 == me_uid && !g.1.is_empty())
+                    .map(|g| g.1.clone())
+                    .or_else(|| {
+                        self.db
+                            .setting("user_aliases")
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        if !aliases_map.is_empty() {
+            for t in out.iter_mut() {
+                if t.get("group").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                if let Some(al) = aliases_map.get(&id).filter(|s| !s.trim().is_empty()) {
+                    t["name"] = json!(al);
+                    t["alias"] = json!(al);
                 }
             }
         }
@@ -837,6 +885,7 @@ impl AppCore {
             }
         };
         let mut touched = false;
+        let mut had_unresolved_sender = false;
         let mut newest: Option<(i64, String, String, String, String)> = None;
         for m in arr {
             let uid_from = val_id(m, "uidFrom");
@@ -879,8 +928,14 @@ impl AppCore {
                 String::new()
             } else if !raw_sender.is_empty() {
                 raw_sender.to_string()
+            } else if let Some(known) = known_names.get(&uid_from).filter(|s| !s.trim().is_empty()) {
+                known.clone()
+            } else if !uid_from.is_empty() && uid_from != "0" {
+                // Giữ nguyên `uid_from` thay vì lưu `""` để `resolve_unknown_senders` giải mã sang tên + avatar thật.
+                had_unresolved_sender = true;
+                uid_from.clone()
             } else {
-                known_names.get(&uid_from).cloned().unwrap_or_default()
+                String::new()
             };
             let mid = val_id(m, "msgId");
             let cid = val_id(m, "cliMsgId");
@@ -921,6 +976,11 @@ impl AppCore {
                 &mid,
                 &cid,
             );
+        }
+        if had_unresolved_sender {
+            if self.resolve_unknown_senders(Some(thread_id), 80).await > 0 {
+                touched = true;
+            }
         }
         Ok(touched)
     }
@@ -7530,13 +7590,16 @@ pub(crate) fn merge_thread_sources(
         let oa = r.map(|x| x.conv_type == "oa").unwrap_or(false);
         if let Some((mt, text, t2, dir, sender)) = extra_previews.get(id) {
             let t2 = *t2;
-            if t2 > ts || (t2 == ts && (preview.trim().is_empty() || group || dir == "me")) {
+            if t2 > 0 && t2 >= ts {
                 let label = if text.trim().is_empty() || text == "[Tin nhắn]" {
                     media_label(mt).to_string()
                 } else {
                     text.chars().take(120).collect()
                 };
-                preview = format_sidebar_preview(group, dir, sender, &label);
+                let formatted = format_sidebar_preview(group, dir, sender, &label);
+                if !formatted.is_empty() {
+                    preview = formatted;
+                }
                 ts = t2;
             }
         }

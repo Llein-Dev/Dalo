@@ -359,6 +359,30 @@ pub fn group_toggle_screen_share(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+pub fn call_toggle_screen_share(store: Entity<AppStore>, cx: &mut App) {
+    let Some(on) = store.read(cx).call_state.as_ref().map(|c| !c.sharing_screen) else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| rt.block_on(api::call_screen_share(on)))
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+        })
+        .await;
+        if let Ok(Err(e)) = res {
+            store.update(cx, |s, cx| s.show_toast(e, true, cx));
+        }
+    })
+    .detach();
+}
+
 pub fn group_invite_call_members(store: Entity<AppStore>, user_ids: Vec<String>, cx: &mut App) {
     if user_ids.is_empty() {
         return;

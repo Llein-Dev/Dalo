@@ -801,6 +801,9 @@ impl ComposerView {
                     this.suggest_kw_last = None;
                     cx.notify();
                 }
+                AppEvent::FocusComposer => {
+                    this.focus_draft(window, cx);
+                }
                 _ => {}
             },
         ));
@@ -2228,6 +2231,8 @@ impl Render for ComposerView {
 
         let store_drop = self.store.clone();
         let store_paste = self.store.clone();
+        let input_paste = self.draft_input.clone();
+        let view_paste = cx.entity().downgrade();
         let store_send = self.store.clone();
         let store_like = self.store.clone();
 
@@ -2375,7 +2380,7 @@ impl Render for ComposerView {
             .line_height(px((uniform_font_px * 1.42).round()))
             .appearance(false)
             .bordered(false)
-            .on_paste(move |clipboard, _window, cx| {
+            .on_paste(move |clipboard, window, cx| {
                 let mut ext_paths: Vec<String> = Vec::new();
                 let mut has_image = false;
                 for entry in clipboard.entries() {
@@ -2398,9 +2403,46 @@ impl Render for ComposerView {
                     chat_actions::queue_pending_files(store_paste.clone(), ext_paths, cx);
                     return true;
                 }
-                if has_image || clipboard.text().is_none_or(|t| t.is_empty()) {
+                let plain_opt = clipboard.text().filter(|t| !t.is_empty());
+                if has_image || plain_opt.is_none() {
                     chat_actions::paste_clipboard_media(store_paste.clone(), false, cx);
                     return true;
+                }
+                // Chế độ Rich Text (`Aa`): giữ nguyên định dạng từ nguồn ngoài (HTML hoặc Markdown)
+                // thay vì dán chữ thuần làm mất in đậm/nghiêng/gạch chân/màu/danh sách.
+                if store_paste.read(cx).composer_fmt_open {
+                    let parsed = crate::app::read_clipboard_html()
+                        .and_then(|html| crate::app::types::parse_html_to_rich_paste(&html))
+                        .or_else(|| {
+                            plain_opt
+                                .as_deref()
+                                .and_then(crate::app::types::parse_markdown_to_rich_paste)
+                        });
+                    if let Some(rich_paste) = parsed {
+                        let old_text = input_paste.read(cx).value().to_string();
+                        let sel = input_paste.read(cx).selected_range();
+                        let (new_text, cursor_off) = store_paste.update(cx, |s, cx| {
+                            let res = s.composer_fmt.insert_rich_paste(&old_text, sel, &rich_paste);
+                            s.draft = res.0.clone();
+                            s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+                            cx.notify();
+                            res
+                        });
+                        let _ = view_paste.update(cx, |this, _| {
+                            this.suppress_change = true;
+                        });
+                        input_paste.update(cx, |inp, cx| {
+                            inp.set_value(new_text, window, cx);
+                            let safe_off = cursor_off.min(inp.text().len());
+                            let pos = inp.text().offset_to_position(safe_off);
+                            inp.set_cursor_position(pos, window, cx);
+                        });
+                        let _ = view_paste.update(cx, |this, _| {
+                            this.suppress_change = false;
+                        });
+                        sync_editor_decorations(&store_paste, &input_paste, cx);
+                        return true;
+                    }
                 }
                 false
             });

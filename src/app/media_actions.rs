@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use gpui::{App, AsyncApp, Entity};
 
 use crate::api;
-use crate::app::{spawn_bg, AppStore};
+use crate::app::{spawn_bg, AppEvent, AppStore};
 use crate::i18n::t;
 
 /// Số section bộ tối đa hiển thị ở view chính (Zalo: 12).
@@ -120,6 +120,7 @@ pub fn send_gif_now(store: Entity<AppStore>, gif: api::GifItem, cx: &mut App) {
             return None;
         };
         s.sticker_open = false;
+        cx.emit(AppEvent::FocusComposer);
         cx.notify();
         Some(tid)
     });
@@ -566,15 +567,16 @@ pub fn send_sticker_now(store: Entity<AppStore>, sid: i64, cat: i64, kind: i64, 
         return;
     };
     note_sticker_recent(store.clone(), sid, cat, kind, cx);
+    store.update(cx, |s, cx| {
+        s.sticker_open = false;
+        cx.emit(AppEvent::FocusComposer);
+        cx.notify();
+    });
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let res = spawn_bg(async move { api::send_sticker(&tid_bg, sid, cat, kind).await }).await;
         match res {
             Ok(Ok(())) => {
-                store.update(cx, |s, cx| {
-                    s.sticker_open = false;
-                    cx.notify();
-                });
                 let st = store.clone();
                 cx.update(|cx| crate::app::chat_actions::load_chat_now(st, tid, cx));
             }

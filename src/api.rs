@@ -671,7 +671,19 @@ pub fn threads_local_instant() -> Vec<Thread> {
         return Vec::new();
     }
     let names = core().db.user_names();
+    let aliases: HashMap<String, String> = core()
+        .db
+        .setting("user_aliases")
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
     let muted_set = core().db.server_muted_ids();
+    let ids: Vec<String> = convs
+        .iter()
+        .filter(|r| !r.id.trim().is_empty() && r.id != "0")
+        .map(|r| r.id.clone())
+        .collect();
+    let previews = core().db.latest_previews_batch(&ids);
+    let sender_meta = core().db.latest_sender_meta_batch(&ids, &names);
     let mut out: Vec<Thread> = convs
         .into_iter()
         .filter(|r| !r.id.trim().is_empty() && r.id != "0")
@@ -679,7 +691,18 @@ pub fn threads_local_instant() -> Vec<Thread> {
             let is_group = r.conv_type == "group";
             let is_oa = r.conv_type == "oa";
             let is_cloud = r.conv_type == "cloud";
-            let name = if !r.name.trim().is_empty() {
+            let alias = if !is_group {
+                aliases
+                    .get(&r.id)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            } else {
+                None
+            };
+            let name = if let Some(al) = alias {
+                al
+            } else if !r.name.trim().is_empty() {
                 r.name.clone()
             } else if let Some(n) = names.get(&r.id).filter(|s| !s.trim().is_empty()) {
                 n.clone()
@@ -689,10 +712,44 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 r.id.clone()
             };
             let muted = r.muted || muted_set.contains(&r.id);
+            let (last, last_ts) = if let Some((_mt, text, ts, dir, sender)) = previews.get(&r.id) {
+                let ts = *ts;
+                if ts > 0 && ts >= r.last_ts && !text.trim().is_empty() && text != "[Tin nhắn]" {
+                    let body: String = text.trim().chars().take(120).collect();
+                    let formatted = if dir == "me" {
+                        if body.starts_with("Bạn:") || body.starts_with("You:") {
+                            body
+                        } else {
+                            format!("Bạn: {body}")
+                        }
+                    } else if is_group {
+                        let s = sender.trim();
+                        let valid_name = !s.is_empty()
+                            && !(s.len() >= 24 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                            && !s.bytes().all(|b| b.is_ascii_digit());
+                        if valid_name && !body.starts_with(&format!("{s}:")) {
+                            format!("{s}: {body}")
+                        } else {
+                            body
+                        }
+                    } else {
+                        body
+                    };
+                    (formatted, ts)
+                } else {
+                    (r.last_text, r.last_ts)
+                }
+            } else {
+                (r.last_text, r.last_ts)
+            };
+            let (last_mine, last_sender) = sender_meta
+                .get(&r.id)
+                .cloned()
+                .unwrap_or((false, String::new()));
             Thread {
                 id: r.id,
                 name,
-                last: r.last_text,
+                last,
                 avatar: r.avatar,
                 group: is_group,
                 oa: is_oa,
@@ -701,15 +758,15 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 member_avatars: r.member_avatars,
                 derived: false,
                 unread: r.unread.max(0),
-                last_ts: r.last_ts,
+                last_ts,
                 presence: String::new(),
                 pinned: r.pinned,
                 pin_order: None,
                 muted,
                 hidden: r.hidden,
                 archived: false,
-                last_mine: false,
-                last_sender: String::new(),
+                last_mine,
+                last_sender,
                 label_ids: Vec::new(),
                 member: r.member_count,
                 last_reaction: None,
@@ -747,56 +804,92 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
     );
     let vals = threads?;
 
-    let pin_ids: Vec<String> = pins
-        .ok()
-        .map(|v| {
-            let mut out = Vec::new();
-            for list in [
-                v.get("conversations")
-                    .or_else(|| v.pointer("/data/conversations"))
-                    .or_else(|| v.get("data"))
-                    .and_then(|x| x.as_array()),
-                v.get("otherTabConvs")
-                    .or_else(|| v.pointer("/data/otherTabConvs"))
-                    .and_then(|x| x.as_array()),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                for x in list {
-                    if let Some(s) = x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        if !out.iter().any(|p| p == s) {
-                            out.push(s.to_string());
-                        }
+    let me_uid = core().current_uid().unwrap_or_default();
+    static AUX_THREAD_CACHE: OnceLock<
+        Mutex<(String, Vec<String>, Vec<String>, Vec<String>)>,
+    > = OnceLock::new();
+    let aux_lock = AUX_THREAD_CACHE
+        .get_or_init(|| Mutex::new((String::new(), Vec::new(), Vec::new(), Vec::new())));
+
+    let pins_ok = pins.is_ok();
+    let parsed_pins: Option<Vec<String>> = pins.ok().map(|v| {
+        let mut out = Vec::new();
+        for list in [
+            v.get("conversations")
+                .or_else(|| v.pointer("/data/conversations"))
+                .or_else(|| v.get("data"))
+                .and_then(|x| x.as_array()),
+            v.get("otherTabConvs")
+                .or_else(|| v.pointer("/data/otherTabConvs"))
+                .and_then(|x| x.as_array()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for x in list {
+                if let Some(s) = x.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !out.iter().any(|p| p == s) {
+                        out.push(s.to_string());
                     }
                 }
             }
-            out
-        })
-        .unwrap_or_default();
-    core().sync_pinned_flags(&pin_ids);
+        }
+        out
+    });
+    let parsed_hidden: Option<Vec<String>> = hidden_res
+        .ok()
+        .map(|v| extract_id_list(&v, &["threads", "hidden_convers", "conversations", "data"]));
+    let parsed_archived: Option<Vec<String>> = archived_res
+        .ok()
+        .map(|v| extract_id_list(&v, &["ids", "items", "conversations", "threads", "data"]));
+
+    // Giữ bản gần nhất theo `me_uid` nếu các API phụ (pin / hidden / archived / labels) tạm lỗi
+    // để tránh hàng loạt thẻ trên sidebar bị nháy mất ghim, mất nhãn màu hoặc nhảy tab.
+    let (pin_ids, hidden_ids, archived_ids) = if let Ok(mut g) = aux_lock.lock() {
+        if g.0 != me_uid {
+            *g = (me_uid.clone(), Vec::new(), Vec::new(), Vec::new());
+        }
+        if let Some(v) = parsed_pins {
+            g.1 = v;
+        }
+        if let Some(v) = parsed_hidden {
+            g.2 = v;
+        }
+        if let Some(v) = parsed_archived {
+            g.3 = v;
+        }
+        (g.1.clone(), g.2.clone(), g.3.clone())
+    } else {
+        (
+            parsed_pins.unwrap_or_default(),
+            parsed_hidden.unwrap_or_default(),
+            parsed_archived.unwrap_or_default(),
+        )
+    };
+    if pins_ok {
+        core().sync_pinned_flags(&pin_ids);
+    }
     // Trạng thái tắt thông báo đã được `core().threads()` đồng bộ chuẩn (lọc hết hạn +
     // chuẩn hoá id) vào `v["muted"]` và `db.server_muted_ids()`.
     let server_muted = core().db.server_muted_ids();
     let mute_ids: Vec<String> = Vec::new();
-    let hidden_ids: Vec<String> = hidden_res
-        .ok()
-        .map(|v| extract_id_list(&v, &["threads", "hidden_convers", "conversations", "data"]))
-        .unwrap_or_default();
-    let archived_ids: Vec<String> = archived_res
-        .ok()
-        .map(|v| extract_id_list(&v, &["ids", "items", "conversations", "threads", "data"]))
-        .unwrap_or_default();
-    let label_state = labels_res
-        .ok()
-        .map(|v| parse_labels_value(&v))
-        .unwrap_or_else(|| LabelState {
-            version: 0,
-            labels: default_label_palette(),
-        });
-    if let Ok(mut g) = labels_cache().lock() {
-        *g = label_state.clone();
-    }
+    let label_state = match labels_res {
+        Ok(v) => {
+            let st = parse_labels_value(&v);
+            if let Ok(mut g) = labels_cache().lock() {
+                *g = st.clone();
+            }
+            st
+        }
+        Err(_) => labels_cache()
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_else(|| LabelState {
+                version: 0,
+                labels: default_label_palette(),
+            }),
+    };
     // Mật mã ẩn cục bộ (4 chữ số): hội thoại ẩn có mật mã mới hiện ở search.
     let local_pin_ids: std::collections::HashSet<String> = core()
         .thread_pin_ids()
@@ -808,13 +901,18 @@ async fn threads_inner() -> Result<Vec<Thread>, String> {
         .map(|v| {
             let mut t = thread_from_value(v, &pin_ids, &mute_ids);
             if !t.group && !t.oa && !t.cloud {
-                // Trạng thái hoạt động tính trực tiếp từ `lastActionTime` (`getfriends`)
-                // và cập nhật chi tiết bằng `/api/social/profile/lastOnline` (12090) khi mở chat.
-                let last_act = num_of(v, "last_active");
-                if let Some(p) = format_last_online(last_act) {
-                    t.presence = p;
+                // Chỉ tin trạng thái `"online"` từ nguồn chuẩn (`/api/social/profile/lastOnline`
+                // hoặc WS `online_status` có TTL), KHÔNG tự tổng hợp chấm xanh từ `lastActionTime`
+                // của `getfriends` vì dễ lệch múi/trễ và bỏ qua cài đặt ẩn trạng thái hoạt động.
+                if let Some(cached) = cached_friend_presence(&t.id) {
+                    t.presence = cached.unwrap_or_default();
                 } else {
-                    t.presence.clear();
+                    let last_act = num_of(v, "last_active");
+                    if let Some(p) = format_last_online(last_act).filter(|s| s != "online") {
+                        t.presence = p;
+                    } else {
+                        t.presence.clear();
+                    }
                 }
             }
             if hidden_ids.iter().any(|h| h == &t.id) {
@@ -2525,11 +2623,44 @@ pub fn format_last_online(last_raw: i64) -> Option<String> {
     }
 }
 
+static LAST_ONLINE_CACHE: OnceLock<Mutex<HashMap<String, (Option<String>, i64)>>> =
+    OnceLock::new();
+
+const PRESENCE_CACHE_TTL_MS: i64 = 90_000;
+
+fn last_online_cache() -> &'static Mutex<HashMap<String, (Option<String>, i64)>> {
+    LAST_ONLINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn note_friend_presence(uid: &str, status: Option<String>) {
+    if uid.trim().is_empty() {
+        return;
+    }
+    let now = crate::ui::common::now_ms();
+    if let Ok(mut g) = last_online_cache().lock() {
+        g.insert(uid.to_string(), (status, now));
+    }
+}
+
+pub fn cached_friend_presence(uid: &str) -> Option<Option<String>> {
+    let now = crate::ui::common::now_ms();
+    let g = last_online_cache().lock().ok()?;
+    let (status, ts) = g.get(uid)?;
+    if now.saturating_sub(*ts) <= PRESENCE_CACHE_TTL_MS {
+        Some(status.clone())
+    } else {
+        None
+    }
+}
+
 /// Truy vấn trạng thái hoạt động / lần truy cập cuối của 1 người (`GET /api/social/profile/lastOnline`, 12090).
-pub async fn friend_last_online(uid: &str) -> Option<String> {
+/// Phân biệt rõ `Ok(None)` (người dùng ẩn trạng thái hoạt động / không có dữ liệu) với `Err(())` (lỗi mạng)
+/// để UI xoá chấm xanh cũ khi người dùng thực sự đã offline hoặc tắt hiển thị online.
+pub async fn friend_last_online_checked(uid: &str) -> Result<Option<String>, ()> {
     let uid = uid.to_string();
-    tokio::spawn(async move {
-        let v = core().get_last_online(&uid).await.ok()?;
+    let uid_ret = uid.clone();
+    let res = tokio::spawn(async move {
+        let v = core().get_last_online(&uid).await.map_err(|_| ())?;
         let show = match v
             .pointer("/settings/show_online_status")
             .or_else(|| v.pointer("/data/settings/show_online_status"))
@@ -2539,7 +2670,7 @@ pub async fn friend_last_online(uid: &str) -> Option<String> {
             _ => true,
         };
         if !show {
-            return None;
+            return Ok(None);
         }
         let last_raw = v
             .get("lastOnline")
@@ -2551,11 +2682,19 @@ pub async fn friend_last_online(uid: &str) -> Option<String> {
                     .or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
             })
             .unwrap_or(0);
-        format_last_online(last_raw)
+        Ok(format_last_online(last_raw))
     })
     .await
-    .ok()
-    .flatten()
+    .map_err(|_| ())?;
+    if let Ok(ref status) = res {
+        note_friend_presence(&uid_ret, status.clone());
+    }
+    res
+}
+
+/// Truy vấn trạng thái hoạt động / lần truy cập cuối của 1 người (`GET /api/social/profile/lastOnline`, 12090).
+pub async fn friend_last_online(uid: &str) -> Option<String> {
+    friend_last_online_checked(uid).await.ok().flatten()
 }
 
 pub fn star(tid: &str, ts: i64, text: &str) -> Result<(), String> {
@@ -3848,6 +3987,10 @@ pub async fn group_set_audio_device(
 
 pub async fn group_screen_share(on: bool) -> Result<Value, String> {
     zalo_app::group_engine::set_screen_share(&shared().core, on).await
+}
+
+pub async fn call_screen_share(on: bool) -> Result<Value, String> {
+    zalo_app::call_engine::set_screen_share(&shared().core, on).await
 }
 
 pub async fn group_invite_call(user_ids: &[String]) -> Result<Value, String> {
@@ -6752,13 +6895,33 @@ pub fn format_msg_preview(is_group: bool, m: &Message) -> String {
 }
 
 pub fn preview_text(m: &Message) -> String {
+    let t_clean = m.text.trim();
     let label: String = match m.kind.as_str() {
         "chat.undo" => "Tin nhắn đã được thu hồi".to_string(),
-        "chat.photo" => "[Ảnh]".to_string(),
+        "chat.photo" => {
+            if !t_clean.is_empty() && !matches!(t_clean, "[Ảnh]" | "[Hình ảnh]" | "[Tin nhắn]") {
+                t_clean.chars().take(120).collect()
+            } else {
+                "[Ảnh]".to_string()
+            }
+        }
         "chat.gif" => "[GIF]".to_string(),
         "chat.video" | "chat.video.msg" => "[Video]".to_string(),
         "chat.sticker" => "[Sticker]".to_string(),
-        "share.file" | "chat.file" => "[Tệp]".to_string(),
+        "share.file" | "chat.file" => {
+            if !t_clean.is_empty() && !matches!(t_clean, "[Tệp]" | "[Tập tin]" | "[Tin nhắn]") {
+                t_clean.chars().take(120).collect()
+            } else if let Some(title) = m
+                .attachment
+                .as_ref()
+                .map(|a| a.title.trim())
+                .filter(|s| !s.is_empty())
+            {
+                title.chars().take(120).collect()
+            } else {
+                "[Tệp]".to_string()
+            }
+        }
         "chat.voice" | "chat.voice.msg" => "[Tin nhắn thoại]".to_string(),
         "chat.location" | "chat.location.new" => "[Vị trí]".to_string(),
         "chat.recommended" => {

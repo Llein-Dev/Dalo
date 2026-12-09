@@ -253,6 +253,53 @@ pub fn read_clipboard_media() -> Option<Vec<String>> {
     None
 }
 
+/// Đọc dữ liệu HTML có định dạng (`text/html`) từ clipboard hệ thống để hỗ trợ dán văn bản
+/// giàu định dạng (từ trình duyệt, Word, Google Docs, Notion, Zalo Web…) vào chế độ Rich Text (`Aa`).
+pub fn read_clipboard_html() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+        let on_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if on_wayland {
+            if let Ok(out) = Command::new("wl-paste").args(["--list-types"]).output() {
+                if out.status.success() {
+                    let types = String::from_utf8_lossy(&out.stdout);
+                    let html_mime = types
+                        .lines()
+                        .map(str::trim)
+                        .find(|t| *t == "text/html" || t.starts_with("text/html;"));
+                    if let Some(mime) = html_mime {
+                        if let Ok(html_out) = Command::new("wl-paste")
+                            .args(["--no-newline", "--type", mime])
+                            .output()
+                        {
+                            if html_out.status.success() && !html_out.stdout.is_empty() {
+                                let s = String::from_utf8_lossy(&html_out.stdout).into_owned();
+                                if !s.trim().is_empty() {
+                                    return Some(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback X11 / XWayland qua `xclip`.
+        if let Ok(out) = Command::new("xclip")
+            .args(["-selection", "clipboard", "-o", "-t", "text/html"])
+            .output()
+        {
+            if out.status.success() && !out.stdout.is_empty() {
+                let s = String::from_utf8_lossy(&out.stdout).into_owned();
+                if !s.trim().is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn parse_uri_list(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in raw.lines() {

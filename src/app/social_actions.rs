@@ -45,15 +45,22 @@ pub async fn refresh_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
             let mut first_to_open: Option<String> = None;
             let mut active_1v1: Option<String> = None;
             store.update(cx, |s, cx| {
+                let active = s.active.clone();
                 let prev_presence: HashMap<String, String> = s
                     .threads
                     .iter()
                     .filter(|th| !th.presence.is_empty())
                     .map(|th| (th.id.clone(), th.presence.clone()))
                     .collect();
+                let prev_last_ts: HashMap<String, i64> = s
+                    .threads
+                    .iter()
+                    .map(|th| (th.id.clone(), th.last_ts))
+                    .collect();
                 let prev_reactions: HashMap<String, (String, String)> = s
                     .threads
                     .iter()
+                    .filter(|th| active.as_deref() != Some(th.id.as_str()))
                     .filter_map(|th| th.last_reaction.clone().map(|r| (th.id.clone(), r)))
                     .collect();
                 for th in &mut list {
@@ -62,11 +69,13 @@ pub async fn refresh_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                             th.presence = p.clone();
                         }
                     }
-                    if let Some(r) = prev_reactions.get(&th.id) {
-                        th.last_reaction = Some(r.clone());
+                    let prev_ts = prev_last_ts.get(&th.id).copied().unwrap_or(0);
+                    if active.as_deref() != Some(th.id.as_str()) && th.last_ts <= prev_ts {
+                        if let Some(r) = prev_reactions.get(&th.id) {
+                            th.last_reaction = Some(r.clone());
+                        }
                     }
                 }
-                let active = s.active.clone();
                 let active_exists = active
                     .as_ref()
                     .map(|a| list.iter().any(|th| &th.id == a))

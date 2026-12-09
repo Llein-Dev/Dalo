@@ -187,6 +187,71 @@ fn configure_hardware_vulkan_icd() {
     }
 }
 
+#[cfg(unix)]
+fn rotate_log_if_oversized(log_path: &std::path::Path, max_bytes: u64) {
+    if let Ok(meta) = std::fs::metadata(log_path) {
+        if meta.len() >= max_bytes {
+            let old_path = log_path.with_extension("log.old");
+            let _ = std::fs::rename(log_path, old_path);
+        }
+    }
+}
+
+/// Bỏ qua `SIGPIPE` và chuyển hướng `stdout`/`stderr` sang tệp log quay vòng an toàn
+/// (`~/.local/share/me.zalo.lite.unofficial/app.log`, xoay khi >= 2 MB, fallback `/dev/null`).
+/// Tránh tuyệt đối lỗi `EIO` / `EPIPE` làm `eprintln!` panic chết task WS/sync khi
+/// terminal hoặc PTY mẹ bị đóng. Đặt `ZALUX_STDERR=1` để giữ nguyên đầu ra terminal.
+#[cfg(unix)]
+fn configure_safe_stdio_log() {
+    use std::io::Write as _;
+    use std::os::unix::io::AsRawFd as _;
+
+    extern "C" {
+        fn dup2(oldfd: std::ffi::c_int, newfd: std::ffi::c_int) -> std::ffi::c_int;
+        fn signal(sig: std::ffi::c_int, handler: usize) -> usize;
+    }
+
+    const SIGPIPE: std::ffi::c_int = 13;
+    const SIG_IGN: usize = 1;
+    unsafe {
+        let _ = signal(SIGPIPE, SIG_IGN);
+    }
+
+    if std::env::var("ZALUX_STDERR").ok().as_deref() == Some("1")
+        || selftest::is_headless_self_test()
+    {
+        return;
+    }
+
+    let target_file = zalo_app::default_data_dir()
+        .ok()
+        .and_then(|dir| {
+            let _ = std::fs::create_dir_all(&dir);
+            let log_path = dir.join("app.log");
+            rotate_log_if_oversized(&log_path, 2 * 1024 * 1024);
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .ok()
+        })
+        .or_else(|| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/null")
+                .ok()
+        });
+
+    if let Some(mut file) = target_file {
+        let _ = writeln!(file, "\n--- zalux-r start pid={} ---", std::process::id());
+        let fd = file.as_raw_fd();
+        unsafe {
+            let _ = dup2(fd, 1);
+            let _ = dup2(fd, 2);
+        }
+    }
+}
+
 fn main() {
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
@@ -194,6 +259,9 @@ fn main() {
         let code = selftest::run_headless_api_check(watch_secs);
         std::process::exit(code);
     }
+
+    #[cfg(unix)]
+    configure_safe_stdio_log();
 
     #[cfg(target_os = "linux")]
     configure_hardware_vulkan_icd();
@@ -449,4 +517,37 @@ fn main() {
     });
 
     drop(_tokio_guard);
+}
+
+#[cfg(all(test, unix))]
+mod stdio_log_tests {
+    use super::rotate_log_if_oversized;
+
+    #[test]
+    fn rotate_log_moves_oversized_file_to_old_and_keeps_small_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalux-log-rot-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("app.log");
+        let old_path = dir.join("app.log.old");
+
+        std::fs::write(&log_path, b"small").unwrap();
+        rotate_log_if_oversized(&log_path, 16);
+        assert!(log_path.exists());
+        assert!(!old_path.exists());
+
+        std::fs::write(&log_path, vec![b'x'; 32]).unwrap();
+        rotate_log_if_oversized(&log_path, 16);
+        assert!(!log_path.exists());
+        assert!(old_path.exists());
+        assert_eq!(std::fs::metadata(&old_path).unwrap().len(), 32);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

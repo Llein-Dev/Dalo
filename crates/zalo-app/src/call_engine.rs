@@ -45,6 +45,12 @@ enum Cmd {
     Mute(bool),
     SpeakerOff(bool),
     Camera(bool),
+    #[cfg(target_os = "linux")]
+    ScreenShareStart {
+        capture: zalo_media::video::VideoCapture,
+        portal: Option<crate::screen_portal::PortalCastSession>,
+    },
+    ScreenShareStop,
     SetDevice {
         input: Option<String>,
         output: Option<String>,
@@ -79,6 +85,8 @@ pub struct CallManager {
     incoming: Mutex<Option<IncomingCall>>,
     /// Kênh sự kiện WS hiện tại (cuộc gọi đang chạy nghe từ đây).
     event_tx: Mutex<Option<mpsc::UnboundedSender<Value>>>,
+    /// Ngăn mở 2 hộp thoại ScreenCast portal cùng lúc trong cuộc gọi 1:1.
+    screen_share_pending: AtomicBool,
 }
 
 impl CallManager {
@@ -143,6 +151,39 @@ impl CallManager {
         } else {
             false
         }
+    }
+
+    pub fn stop_screen_share(&self) -> bool {
+        let Ok(cur) = self.current.lock() else {
+            return false;
+        };
+        if let Some(call) = cur.as_ref() {
+            let _ = call.cmd.send(Cmd::ScreenShareStop);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_screen_share_cmd(
+        &self,
+        expected_call_id: u64,
+        capture: zalo_media::video::VideoCapture,
+        portal: Option<crate::screen_portal::PortalCastSession>,
+    ) -> Result<(), (zalo_media::video::VideoCapture, Option<crate::screen_portal::PortalCastSession>)> {
+        let Ok(cur) = self.current.lock() else {
+            return Err((capture, portal));
+        };
+        let Some(call) = cur.as_ref().filter(|c| c.call_id == expected_call_id) else {
+            return Err((capture, portal));
+        };
+        if let Err(mpsc::error::SendError(Cmd::ScreenShareStart { capture, portal })) =
+            call.cmd.send(Cmd::ScreenShareStart { capture, portal })
+        {
+            return Err((capture, portal));
+        }
+        Ok(())
     }
 
     pub fn set_audio_device(&self, input: Option<String>, output: Option<String>) -> bool {
@@ -733,6 +774,43 @@ async fn send_request_audio2video(
     );
 }
 
+/// Thông báo bật/tắt chia sẻ màn hình 1:1 (`/api/voicecall/sharescreen`) cho Zalo đối phương.
+async fn send_share_screen(
+    core: &AppCore,
+    sig: &Signalling,
+    ctx: &zalo_core::context::Context,
+    snap: &SessionSnapshot,
+    peer_long: &str,
+    call_id: u64,
+    sharing: bool,
+) {
+    let status = if sharing { 1 } else { 0 };
+    let payload = json!({
+        "callId": call_id,
+        "calleeId": peer_long,
+        "toId": peer_long,
+        "uidTo": peer_long,
+        "status": status,
+        "imei": snap.imei,
+    });
+    let res = api::pc_get_with_cookies(
+        ctx,
+        &snap.secret_key,
+        &sig.host,
+        "/api/voicecall/sharescreen",
+        &payload,
+        Some(&snap.cookies),
+    )
+    .await;
+    log(
+        core,
+        format!(
+            "sharescreen cid={call_id} status={status} -> {:?}",
+            res.as_ref().map(|v| v.get("error_code"))
+        ),
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Sự kiện WS
 // ---------------------------------------------------------------------------
@@ -1250,6 +1328,121 @@ pub fn set_speaker_off(core: &AppCore, off: bool) -> bool {
 
 pub fn set_camera(core: &AppCore, on: bool) -> bool {
     core.call.set_camera(on)
+}
+
+/// Bật/tắt chia sẻ màn hình trong cuộc gọi 1:1:
+/// - Bật: mở hộp chọn màn hình/cửa sổ qua xdg-desktop-portal ScreenCast (`zbus` + PipeWire/GStreamer,
+///   fallback `ffmpeg x11grab` trên X11), tạm dừng webcam (nhớ trạng thái cũ), tự nâng cấp cuộc gọi
+///   thoại lên video nếu cần và đẩy H.264 màn hình 1280px @15fps qua cùng kênh SRTP + preview `1v1-local`.
+/// - Tắt: dừng chia sẻ màn hình, đóng phiên portal và khôi phục webcam nếu trước đó đang bật.
+pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, String> {
+    struct PendingGuard {
+        core: Arc<AppCore>,
+        armed: bool,
+    }
+    impl Drop for PendingGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                self.core
+                    .call
+                    .screen_share_pending
+                    .store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    if !on {
+        if core.call.stop_screen_share() {
+            return Ok(json!({"ok": true, "sharing_screen": false}));
+        }
+        return Err("Không có cuộc gọi 1:1 nào đang hoạt động".into());
+    }
+
+    let Some(call_id) = core.call.call_id() else {
+        return Err("Không có cuộc gọi 1:1 nào đang hoạt động".into());
+    };
+    if core
+        .call
+        .screen_share_pending
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Đang mở hộp chọn chia sẻ màn hình".into());
+    }
+    let mut guard = PendingGuard {
+        core: core.clone(),
+        armed: true,
+    };
+
+    #[cfg(target_os = "linux")]
+    {
+        let open_result: Result<
+            (
+                zalo_media::video::VideoCapture,
+                Option<crate::screen_portal::PortalCastSession>,
+            ),
+            String,
+        > = match crate::screen_portal::open_portal_stream().await {
+            Ok(mut sess) => match sess.take_fd() {
+                Some(fd) => {
+                    let node_id = sess.node_id;
+                    match zalo_media::video::VideoCapture::start_screen_pipewire(
+                        fd, node_id, 1280, 15,
+                    ) {
+                        Ok(cap) => Ok((cap, Some(sess))),
+                        Err(e) => {
+                            sess.close().await;
+                            Err(format!("Không khởi chạy được luồng chia sẻ màn hình: {e}"))
+                        }
+                    }
+                }
+                None => {
+                    sess.close().await;
+                    Err("portal không cấp PipeWire fd".to_string())
+                }
+            },
+            Err(portal_err) => {
+                if portal_err.contains("huỷ") || portal_err.contains("Huỷ") {
+                    Err(portal_err)
+                } else if std::env::var_os("WAYLAND_DISPLAY").is_none()
+                    && std::env::var_os("DISPLAY").is_some()
+                {
+                    zalo_media::video::VideoCapture::start_screen_x11(1280, 15)
+                        .map(|cap| (cap, None))
+                        .map_err(|e| format!("Portal lỗi ({portal_err}); X11 lỗi: {e}"))
+                } else {
+                    Err(portal_err)
+                }
+            }
+        };
+
+        let (capture, portal_opt) = open_result?;
+        guard.armed = false;
+        core.call
+            .screen_share_pending
+            .store(false, Ordering::SeqCst);
+
+        match core
+            .call
+            .start_screen_share_cmd(call_id, capture, portal_opt)
+        {
+            Ok(()) => Ok(json!({"ok": true, "sharing_screen": true})),
+            Err((cap, portal)) => {
+                cap.stop();
+                if let Some(p) = portal {
+                    p.close().await;
+                }
+                Err("Cuộc gọi 1:1 đã kết thúc".into())
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop(guard);
+        let _ = call_id;
+        Err("Chia sẻ màn hình hiện hỗ trợ trên Linux (Portal/PipeWire & X11)".into())
+    }
 }
 
 pub fn set_audio_device(
@@ -2740,6 +2933,11 @@ async fn media_loop(
     let started = std::time::Instant::now();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut is_muted = muted.load(Ordering::Relaxed);
+    let mut sharing_screen = false;
+    let mut cam_before_screen = false;
+    let mut screen_stop: Option<Arc<AtomicBool>> = None;
+    #[cfg(target_os = "linux")]
+    let mut screen_portal: Option<crate::screen_portal::PortalCastSession> = None;
     let mut last_peer_rx = 0u64;
     let mut silent_secs = 0u32;
     loop {
@@ -2794,6 +2992,7 @@ async fn media_loop(
                     "recv": recvd.load(Ordering::Relaxed),
                     "muted": is_muted,
                     "cam_on": cam_on,
+                    "sharing_screen": sharing_screen,
                     "speaker_off": speaker_off,
                 }));
             }
@@ -2827,6 +3026,19 @@ async fn media_loop(
                         }));
                     }
                     Some(Cmd::Camera(on)) => {
+                        if sharing_screen {
+                            if let Some(ss) = screen_stop.take() {
+                                ss.store(true, Ordering::Relaxed);
+                            }
+                            #[cfg(target_os = "linux")]
+                            if let Some(p) = screen_portal.take() {
+                                p.close().await;
+                            }
+                            sharing_screen = false;
+                            cam_before_screen = false;
+                            cam_on = false;
+                            send_share_screen(&core, &sig, &ctx, &snap, &peer, call_id, false).await;
+                        }
                         let upgrading_from_voice = on && !video_active.load(Ordering::Relaxed);
                         if on && !cam_on {
                             let cs = Arc::new(AtomicBool::new(false));
@@ -2860,8 +3072,98 @@ async fn media_loop(
                             "video": video_active.load(Ordering::Relaxed),
                             "muted": is_muted,
                             "cam_on": cam_on,
+                            "sharing_screen": sharing_screen,
                             "speaker_off": speaker_off,
                         }));
+                    }
+                    #[cfg(target_os = "linux")]
+                    Some(Cmd::ScreenShareStart { capture, portal }) => {
+                        if !sharing_screen {
+                            cam_before_screen = cam_on;
+                        }
+                        if let Some(cs) = cam_stop.take() {
+                            cs.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(ss) = screen_stop.take() {
+                            ss.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(old_p) = std::mem::replace(&mut screen_portal, portal) {
+                            old_p.close().await;
+                        }
+                        let upgrading_from_voice = !video_active.load(Ordering::Relaxed);
+                        if upgrading_from_voice {
+                            video_active.store(true, Ordering::Relaxed);
+                            send_request_audio2video(&core, &sig, &ctx, &snap, &peer, call_id, 1).await;
+                            transport.send_pli();
+                        }
+                        let ss = Arc::new(AtomicBool::new(false));
+                        call_video::start_stream_with_preview(
+                            core.clone(),
+                            call_id,
+                            transport.clone(),
+                            ss.clone(),
+                            15,
+                            capture,
+                            "screen",
+                        );
+                        screen_stop = Some(ss);
+                        sharing_screen = true;
+                        cam_on = true;
+                        cam_on_flag.store(true, Ordering::Relaxed);
+                        let _ = relay.send_req_forward_camera(true, 0);
+                        send_call_conf(&sig, &ctx, &snap, &peer, call_id, is_muted, true).await;
+                        send_share_screen(&core, &sig, &ctx, &snap, &peer, call_id, true).await;
+                        emit(&core, json!({
+                            "state": "connected",
+                            "call_id": call_id,
+                            "peer_uid": peer,
+                            "video": true,
+                            "muted": is_muted,
+                            "cam_on": cam_on,
+                            "sharing_screen": true,
+                            "speaker_off": speaker_off,
+                        }));
+                    }
+                    Some(Cmd::ScreenShareStop) => {
+                        if sharing_screen {
+                            if let Some(ss) = screen_stop.take() {
+                                ss.store(true, Ordering::Relaxed);
+                            }
+                            #[cfg(target_os = "linux")]
+                            if let Some(p) = screen_portal.take() {
+                                p.close().await;
+                            }
+                            sharing_screen = false;
+                            send_share_screen(&core, &sig, &ctx, &snap, &peer, call_id, false).await;
+                            if cam_before_screen {
+                                cam_before_screen = false;
+                                let cs = Arc::new(AtomicBool::new(false));
+                                call_video::start_capture_with_preview(
+                                    core.clone(),
+                                    call_id,
+                                    transport.clone(),
+                                    cs.clone(),
+                                    20,
+                                );
+                                cam_stop = Some(cs);
+                                cam_on = true;
+                            } else {
+                                cam_on = false;
+                            }
+                            cam_on_flag.store(cam_on, Ordering::Relaxed);
+                            let _ = relay.send_req_forward_camera(cam_on, 0);
+                            send_call_conf(&sig, &ctx, &snap, &peer, call_id, is_muted, cam_on).await;
+                            emit(&core, json!({
+                                "state": "connected",
+                                "call_id": call_id,
+                                "peer_uid": peer,
+                                "video": video_active.load(Ordering::Relaxed),
+                                "muted": is_muted,
+                                "cam_on": cam_on,
+                                "sharing_screen": false,
+                                "speaker_off": speaker_off,
+                            }));
+                        }
                     }
                     Some(Cmd::SetDevice { input, output }) => {
                         if let Some(inp) = input {
@@ -2908,6 +3210,13 @@ async fn media_loop(
                         stop.store(true, Ordering::Relaxed);
                         if let Some(cs) = cam_stop.take() {
                             cs.store(true, Ordering::Relaxed);
+                        }
+                        if let Some(ss) = screen_stop.take() {
+                            ss.store(true, Ordering::Relaxed);
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Some(p) = screen_portal.take() {
+                            p.close().await;
                         }
                         call_video::clear_live_frames_prefix("1v1-");
                         transport.send_bye();
@@ -3045,6 +3354,13 @@ async fn media_loop(
     if let Some(cs) = cam_stop.take() {
         cs.store(true, Ordering::Relaxed);
     }
+    if let Some(ss) = screen_stop.take() {
+        ss.store(true, Ordering::Relaxed);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(p) = screen_portal.take() {
+        p.close().await;
+    }
     call_video::clear_live_frames_prefix("1v1-");
     transport.send_bye();
     let _ = relay.send_end_call(call_id as u32);
@@ -3131,5 +3447,45 @@ mod tests {
         assert_eq!(p2p.len(), 1);
         assert_eq!(p2p[0].to_string(), "192.168.1.25:51234");
         assert!(event_is_video(&params));
+    }
+
+    #[tokio::test]
+    async fn set_screen_share_rejects_when_no_call_or_pending_portal() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-call-ss-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let core = Arc::new(AppCore::new(dir.clone(), tx).expect("AppCore::new"));
+
+        let err_idle = set_screen_share(&core, true).await.expect_err("không có cuộc gọi phải Err");
+        assert!(err_idle.contains("cuộc gọi"));
+
+        let err_stop = set_screen_share(&core, false).await.expect_err("tắt khi idle phải Err");
+        assert!(err_stop.contains("cuộc gọi"));
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        {
+            let mut cur = core.call.current.lock().unwrap();
+            *cur = Some(ActiveCall {
+                call_id: 4242,
+                peer_uid: "u1".into(),
+                cmd: cmd_tx,
+                muted: Arc::new(AtomicBool::new(false)),
+            });
+        }
+        core.call.screen_share_pending.store(true, Ordering::SeqCst);
+        let err_pending = set_screen_share(&core, true)
+            .await
+            .expect_err("đang mở portal phải chặn trùng");
+        assert!(err_pending.contains("hộp chọn"));
+        core.call.screen_share_pending.store(false, Ordering::SeqCst);
+
+        let ok_stop = set_screen_share(&core, false).await.expect("stop khi có call phải Ok");
+        assert_eq!(ok_stop["sharing_screen"], false);
+        assert!(matches!(cmd_rx.try_recv(), Ok(Cmd::ScreenShareStop)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

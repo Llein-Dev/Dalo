@@ -752,6 +752,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                     continue;
                 }
                 let target_mine = core.db.is_self_message(&target, &cli_target);
+                let is_historical = matches!(ws_cmd, 610 | 611);
                 core.emit(
                     "chat-event",
                     json!({
@@ -763,6 +764,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                         "icon": icon,
                         "uid": uid,
                         "sender_name": name,
+                        "historical": is_historical,
                         "removed": remove,
                         "target_mine": target_mine,
                     }),
@@ -901,12 +903,18 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                         );
                     }
                     if !recall_thread.is_empty() && recall_thread != "0" {
+                        let is_latest = core
+                            .db
+                            .latest_previews_batch(&[recall_thread.clone()])
+                            .get(&recall_thread)
+                            .is_some_and(|(mt, _, _, _, _)| mt == "chat.undo");
                         core.emit(
                             "chat-event",
                             json!({
                                 "type": "recall",
                                 "thread_id": recall_thread,
                                 "ids": ids,
+                                "is_latest": is_latest,
                             }),
                         );
                     }
@@ -975,12 +983,29 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             let ts = s("ts").parse::<i64>().unwrap_or(0);
             let msg_id = s("msgId");
             let cli_msg_id = s("cliMsgId");
-            let sender = s("dName");
+            let raw_dname = s("dName");
             // Nhớ tên người gửi: uidFrom "0" / me_global = MÌNH (`effective_me_uid`), không phải idTo.
             let person = if mine { effective_me_uid.clone() } else { from.clone() };
-            if !sender.is_empty() && !person.is_empty() && person != "0" {
-                core.db.remember_user(&person, &sender);
+            if !raw_dname.is_empty() && !person.is_empty() && person != "0" {
+                core.db.remember_user(&person, &raw_dname);
             }
+            // Tuyệt đối không đánh mất `uidFrom` khi push nhóm không kèm `dName`:
+            // ưu tiên tên đã biết trong DB, fallback về chính `from` để `resolve_unknown_senders`
+            // giải mã sang tên + avatar thật thay vì kẹt `? Thành viên`.
+            let sender = if mine {
+                raw_dname
+            } else if !raw_dname.is_empty() {
+                raw_dname
+            } else if !from.is_empty() && from != "0" {
+                core.db
+                    .user_names()
+                    .get(&from)
+                    .filter(|n| !n.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| from.clone())
+            } else {
+                String::new()
+            };
             let lower_text = text.to_lowercase();
             if lower_text.contains("đã trở thành bạn bè")
                 || lower_text.contains("đồng ý kết bạn")

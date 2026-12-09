@@ -97,6 +97,672 @@ pub enum FmtOp {
     SetColor(Option<String>),
 }
 
+/// Kết quả tách nội dung có định dạng từ clipboard HTML hoặc Markdown để dán vào chế độ Rich Text (`Aa`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedRichPaste {
+    pub text: String,
+    pub spans: Vec<RichSpan>,
+    pub line_lists: std::collections::BTreeMap<usize, u8>,
+}
+
+/// Dữ liệu trạng thái UI dùng chung cho Rich Text paste.
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_end) = input[i..].find(';') {
+                if rel_end > 1 && rel_end <= 12 {
+                    let ent = &input[i + 1..i + rel_end];
+                    let decoded = match ent {
+                        "amp" => Some("&".to_string()),
+                        "lt" => Some("<".to_string()),
+                        "gt" => Some(">".to_string()),
+                        "quot" => Some("\"".to_string()),
+                        "apos" | "#39" | "#x27" => Some("'".to_string()),
+                        "nbsp" => Some(" ".to_string()),
+                        "ndash" => Some("–".to_string()),
+                        "mdash" => Some("—".to_string()),
+                        "hellip" => Some("…".to_string()),
+                        "bull" => Some("•".to_string()),
+                        _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                            u32::from_str_radix(&ent[2..], 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                                .map(|c| c.to_string())
+                        }
+                        _ if ent.starts_with('#') => ent[1..]
+                            .parse::<u32>()
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string()),
+                        _ => None,
+                    };
+                    if let Some(rep) = decoded {
+                        out.push_str(&rep);
+                        i += rel_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Ánh xạ màu CSS (`#rrggbb`, `#rgb`, `rgb(r,g,b)`, tên màu) về 4 màu chữ Zalo RTF hỗ trợ
+/// (`db342e` đỏ, `f27806` cam, `f7b503` vàng, `15a85f` xanh lá). Bỏ qua màu đen/trắng/xám trung tính.
+fn map_css_color_to_zalo(raw: &str) -> Option<String> {
+    let s = raw.trim().to_ascii_lowercase();
+    if s.is_empty() || matches!(s.as_str(), "inherit" | "initial" | "unset" | "currentcolor" | "transparent") {
+        return None;
+    }
+    let rgb: Option<(u8, u8, u8)> = if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 3 {
+            let b = hex.as_bytes();
+            let h = |c: u8| -> Option<u8> {
+                let d = (c as char).to_digit(16)? as u8;
+                Some(d * 17)
+            };
+            Some((h(b[0])?, h(b[1])?, h(b[2])?))
+        } else if hex.len() >= 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some((r, g, b))
+        } else {
+            None
+        }
+    } else if s.starts_with("rgb(") || s.starts_with("rgba(") {
+        let inner = s
+            .split_once('(')
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(a, _)| a)?;
+        let nums: Vec<u8> = inner
+            .split([',', '/', ' '])
+            .filter(|t| !t.is_empty())
+            .take(3)
+            .filter_map(|t| t.trim().parse::<f32>().ok().map(|v| v.clamp(0.0, 255.0) as u8))
+            .collect();
+        if nums.len() == 3 {
+            Some((nums[0], nums[1], nums[2]))
+        } else {
+            None
+        }
+    } else {
+        match s.as_str() {
+            "red" | "crimson" | "firebrick" | "darkred" | "tomato" | "indianred" => {
+                return Some("db342e".to_string());
+            }
+            "orange" | "darkorange" | "orangered" | "coral" | "chocolate" => {
+                return Some("f27806".to_string());
+            }
+            "yellow" | "gold" | "goldenrod" | "amber" | "darkgoldenrod" => {
+                return Some("f7b503".to_string());
+            }
+            "green" | "darkgreen" | "forestgreen" | "seagreen" | "mediumseagreen" | "limegreen"
+            | "emerald" | "teal" | "olive" => {
+                return Some("15a85f".to_string());
+            }
+            _ => None,
+        }
+    };
+    let (r, g, b) = rgb?;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let chroma = max_c.saturating_sub(min_c);
+    // Bỏ qua chữ đen/trắng/xám trung tính (từ trang web sáng/tối) để không biến chữ thường thành chữ màu.
+    if chroma < 48 || max_c < 70 {
+        return None;
+    }
+    // Bỏ qua nhóm xanh dương thuần (link mặc định / theme accent) nếu không nằm trong 4 màu Zalo.
+    if b > r.saturating_add(45) && b > g.saturating_add(30) {
+        return None;
+    }
+    const PALETTE: &[(&str, (i32, i32, i32))] = &[
+        ("db342e", (0xdb, 0x34, 0x2e)),
+        ("f27806", (0xf2, 0x78, 0x06)),
+        ("f7b503", (0xf7, 0xb5, 0x03)),
+        ("15a85f", (0x15, 0xa8, 0x5f)),
+    ];
+    let mut best = ("db342e", i32::MAX);
+    for &(code, (pr, pg, pb)) in PALETTE {
+        let dr = r as i32 - pr;
+        let dg = g as i32 - pg;
+        let db = b as i32 - pb;
+        let d2 = dr * dr + dg * dg + db * db;
+        if d2 < best.1 {
+            best = (code, d2);
+        }
+    }
+    Some(best.0.to_string())
+}
+
+fn extract_html_attr(attrs: &str, name: &str) -> Option<String> {
+    let low = attrs.to_ascii_lowercase();
+    let needle = format!("{name}=");
+    let mut pos = 0usize;
+    while let Some(rel) = low[pos..].find(&needle) {
+        let idx = pos + rel;
+        let ok_boundary = idx == 0
+            || attrs.as_bytes()[idx - 1].is_ascii_whitespace()
+            || attrs.as_bytes()[idx - 1] == b'/';
+        if !ok_boundary {
+            pos = idx + needle.len();
+            continue;
+        }
+        let val_start = idx + needle.len();
+        let rest = attrs[val_start..].trim_start();
+        if let Some(q) = rest.as_bytes().first().copied().filter(|&b| b == b'"' || b == b'\'') {
+            let after_q = &rest[1..];
+            if let Some(end) = after_q.find(q as char) {
+                return Some(decode_html_entities(&after_q[..end]));
+            }
+        } else {
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '>')
+                .unwrap_or(rest.len());
+            return Some(decode_html_entities(&rest[..end]));
+        }
+        break;
+    }
+    None
+}
+
+fn apply_inline_css_to_style(css: &str, style: &mut RichTextStyle) {
+    for decl in css.split(';') {
+        let Some((k_raw, v_raw)) = decl.split_once(':') else {
+            continue;
+        };
+        let k = k_raw.trim().to_ascii_lowercase();
+        let v = v_raw
+            .trim()
+            .trim_end_matches("!important")
+            .trim()
+            .to_ascii_lowercase();
+        match k.as_str() {
+            "font-weight" => {
+                if v == "bold" || v == "bolder" {
+                    style.bold = true;
+                } else if v == "normal" || v == "lighter" {
+                    style.bold = false;
+                } else if let Ok(n) = v.parse::<u16>() {
+                    style.bold = n >= 600;
+                }
+            }
+            "font-style" => {
+                if v.contains("italic") || v.contains("oblique") {
+                    style.italic = true;
+                } else if v == "normal" {
+                    style.italic = false;
+                }
+            }
+            "text-decoration" | "text-decoration-line" => {
+                if v.contains("underline") {
+                    style.underline = true;
+                }
+                if v.contains("line-through") {
+                    style.strike = true;
+                }
+                if v == "none" {
+                    style.underline = false;
+                    style.strike = false;
+                }
+            }
+            "font-size" => {
+                let px_val = if let Some(n) = v.strip_suffix("px") {
+                    n.trim().parse::<f32>().ok()
+                } else if let Some(n) = v.strip_suffix("pt") {
+                    n.trim().parse::<f32>().ok().map(|pt| pt * 1.3333)
+                } else if let Some(n) = v.strip_suffix("rem").or_else(|| v.strip_suffix("em")) {
+                    n.trim().parse::<f32>().ok().map(|em| em * 14.0)
+                } else {
+                    None
+                };
+                if let Some(px_v) = px_val {
+                    if px_v >= 17.5 {
+                        style.font_size = Some(18);
+                    } else if px_v <= 12.0 {
+                        style.font_size = Some(13);
+                    }
+                }
+            }
+            "color" => {
+                if let Some(c) = map_css_color_to_zalo(&v) {
+                    style.color = Some(c);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Phân tích HTML từ clipboard (`text/html`) sang văn bản thuần + `RichSpan` + `line_lists`
+/// tương thích 100% với Zalo RTF (`b/i/u/s`, `f_18/f_13`, `c_*`, `lst_1/lst_2`).
+pub fn parse_html_to_rich_paste(raw_html: &str) -> Option<ParsedRichPaste> {
+    let mut frag = raw_html;
+    if let Some(s) = frag.find("<!--StartFragment-->") {
+        let after = &frag[s + "<!--StartFragment-->".len()..];
+        frag = if let Some(e) = after.find("<!--EndFragment-->") {
+            &after[..e]
+        } else {
+            after
+        };
+    }
+
+    let mut out_text = String::new();
+    let mut spans: Vec<RichSpan> = Vec::new();
+    let mut line_lists: std::collections::BTreeMap<usize, u8> = std::collections::BTreeMap::new();
+    let mut style_stack: Vec<(String, RichTextStyle)> =
+        vec![(String::new(), RichTextStyle::default())];
+    let mut list_stack: Vec<(u8, usize)> = Vec::new();
+    let mut skip_depth: usize = 0;
+    let mut pre_depth: usize = 0;
+
+    let push_newline = |text: &mut String| {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+    };
+
+    let bytes = frag.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            // Bỏ qua HTML comment `<!-- ... -->`.
+            if frag[i..].starts_with("<!--") {
+                if let Some(end) = frag[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            let Some(rel_gt) = frag[i..].find('>') else {
+                break;
+            };
+            let tag_inner = frag[i + 1..i + rel_gt].trim();
+            i += rel_gt + 1;
+            if tag_inner.is_empty() || tag_inner.starts_with('!') || tag_inner.starts_with('?') {
+                continue;
+            }
+
+            let is_close = tag_inner.starts_with('/');
+            let is_self_close = tag_inner.ends_with('/');
+            let body = tag_inner
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .trim();
+            let (raw_name, attrs) = match body.find(|c: char| c.is_ascii_whitespace()) {
+                Some(sp) => (&body[..sp], body[sp..].trim()),
+                None => (body, ""),
+            };
+            let tag = raw_name.to_ascii_lowercase();
+
+            if matches!(
+                tag.as_str(),
+                "head" | "style" | "script" | "title" | "noscript" | "svg"
+            ) {
+                if is_close {
+                    skip_depth = skip_depth.saturating_sub(1);
+                } else if !is_self_close {
+                    skip_depth += 1;
+                }
+                continue;
+            }
+            if skip_depth > 0 || matches!(tag.as_str(), "meta" | "link" | "base") {
+                continue;
+            }
+
+            if tag == "br" {
+                out_text.push('\n');
+                continue;
+            }
+
+            let is_block = matches!(
+                tag.as_str(),
+                "p" | "div"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "blockquote"
+                    | "pre"
+                    | "tr"
+                    | "section"
+                    | "article"
+                    | "header"
+                    | "footer"
+            );
+
+            if is_close {
+                if tag == "pre" {
+                    pre_depth = pre_depth.saturating_sub(1);
+                }
+                if matches!(tag.as_str(), "ul" | "ol") {
+                    list_stack.pop();
+                    push_newline(&mut out_text);
+                } else if tag == "li" || is_block {
+                    push_newline(&mut out_text);
+                }
+                // Đóng thẻ khớp gần nhất trong style_stack.
+                if let Some(pos) = style_stack.iter().rposition(|(t, _)| t == &tag) {
+                    if pos > 0 {
+                        style_stack.truncate(pos);
+                    }
+                }
+                continue;
+            }
+
+            if tag == "pre" {
+                pre_depth += 1;
+            }
+            if tag == "ul" {
+                push_newline(&mut out_text);
+                list_stack.push((1, 0));
+            } else if tag == "ol" {
+                push_newline(&mut out_text);
+                list_stack.push((2, 0));
+            } else if tag == "li" {
+                push_newline(&mut out_text);
+                let line_idx = out_text.bytes().filter(|&b| b == b'\n').count();
+                let (mode, prefix) = if let Some(top) = list_stack.last_mut() {
+                    top.1 += 1;
+                    if top.0 == 2 {
+                        (2u8, format!("{}. ", top.1))
+                    } else {
+                        (1u8, "• ".to_string())
+                    }
+                } else {
+                    (1u8, "• ".to_string())
+                };
+                line_lists.insert(line_idx, mode);
+                out_text.push_str(&prefix);
+            } else if is_block && !out_text.is_empty() && !out_text.ends_with('\n') {
+                out_text.push('\n');
+            } else if tag == "td" || tag == "th" {
+                if !out_text.is_empty()
+                    && !out_text.ends_with('\n')
+                    && !out_text.ends_with('\t')
+                    && !out_text.ends_with(' ')
+                {
+                    out_text.push_str("  ");
+                }
+            }
+
+            let mut next_style = style_stack
+                .last()
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            match tag.as_str() {
+                "b" | "strong" => next_style.bold = true,
+                "i" | "em" | "cite" => next_style.italic = true,
+                "u" | "ins" => next_style.underline = true,
+                "s" | "del" | "strike" => next_style.strike = true,
+                "h1" | "h2" | "h3" => {
+                    next_style.bold = true;
+                    next_style.font_size = Some(18);
+                }
+                "h4" | "h5" | "h6" => {
+                    next_style.bold = true;
+                }
+                "small" | "sub" | "sup" => {
+                    next_style.font_size = Some(13);
+                }
+                "font" => {
+                    if let Some(col) = extract_html_attr(attrs, "color") {
+                        if let Some(mapped) = map_css_color_to_zalo(&col) {
+                            next_style.color = Some(mapped);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(css) = extract_html_attr(attrs, "style") {
+                apply_inline_css_to_style(&css, &mut next_style);
+            }
+            if !is_self_close && !matches!(tag.as_str(), "img" | "hr" | "input" | "col") {
+                style_stack.push((tag, next_style));
+            }
+        } else {
+            let next_lt = frag[i..].find('<').map(|d| i + d).unwrap_or(bytes.len());
+            let raw_chunk = &frag[i..next_lt];
+            i = next_lt;
+            if skip_depth > 0 {
+                continue;
+            }
+            let decoded = decode_html_entities(raw_chunk);
+            let normalized = if pre_depth > 0 {
+                decoded.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                let mut buf = String::with_capacity(decoded.len());
+                let mut prev_ws = out_text.is_empty()
+                    || out_text.ends_with('\n')
+                    || out_text.ends_with(' ');
+                for ch in decoded.chars() {
+                    if ch.is_whitespace() {
+                        if !prev_ws {
+                            buf.push(' ');
+                            prev_ws = true;
+                        }
+                    } else {
+                        buf.push(ch);
+                        prev_ws = false;
+                    }
+                }
+                buf
+            };
+            if normalized.is_empty() {
+                continue;
+            }
+            let start = out_text.len();
+            out_text.push_str(&normalized);
+            let end = out_text.len();
+            let cur_style = style_stack
+                .last()
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default();
+            if !cur_style.is_empty() && start < end {
+                if let Some(last) = spans.last_mut() {
+                    if last.end == start && last.style == cur_style {
+                        last.end = end;
+                    } else {
+                        spans.push(RichSpan {
+                            start,
+                            end,
+                            style: cur_style,
+                        });
+                    }
+                } else {
+                    spans.push(RichSpan {
+                        start,
+                        end,
+                        style: cur_style,
+                    });
+                }
+            }
+        }
+    }
+
+    // Cắt khoảng trắng/xuống dòng thừa ở cuối cùng và kẹp lại span tương ứng.
+    let trimmed_len = out_text.trim_end_matches(['\n', ' ', '\t']).len();
+    out_text.truncate(trimmed_len);
+    if out_text.is_empty() {
+        return None;
+    }
+    let mut fmt_tmp = ComposerFmt {
+        spans,
+        line_lists,
+        ..Default::default()
+    };
+    fmt_tmp.normalize_spans(out_text.len());
+    let total_lines = out_text.split('\n').count();
+    fmt_tmp.line_lists.retain(|&l, _| l < total_lines);
+
+    if fmt_tmp.spans.is_empty() && fmt_tmp.line_lists.is_empty() {
+        return None;
+    }
+    Some(ParsedRichPaste {
+        text: out_text,
+        spans: fmt_tmp.spans,
+        line_lists: fmt_tmp.line_lists,
+    })
+}
+
+/// Fallback nhận diện định dạng Markdown phổ biến (`# Tiêu đề`, `**đậm**`, `*nghiêng*`,
+/// `~~gạch~~`, `- mục`, `1. mục`) khi dán text thuần vào chế độ Rich Text (`Aa`).
+pub fn parse_markdown_to_rich_paste(raw: &str) -> Option<ParsedRichPaste> {
+    let clean = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if clean.trim().is_empty() {
+        return None;
+    }
+    let mut out_text = String::with_capacity(clean.len());
+    let mut spans: Vec<RichSpan> = Vec::new();
+    let mut line_lists: std::collections::BTreeMap<usize, u8> = std::collections::BTreeMap::new();
+    let mut num_counter = 0usize;
+
+    for (line_idx, raw_line) in clean.split('\n').enumerate() {
+        if line_idx > 0 {
+            out_text.push('\n');
+        }
+        let trimmed_start = raw_line.trim_start();
+        let mut line_base_style = RichTextStyle::default();
+        let body = if let Some(rest) = trimmed_start
+            .strip_prefix("### ")
+            .or_else(|| trimmed_start.strip_prefix("## "))
+            .or_else(|| trimmed_start.strip_prefix("# "))
+        {
+            num_counter = 0;
+            line_base_style.bold = true;
+            line_base_style.font_size = Some(18);
+            rest
+        } else if let Some(rest) = trimmed_start
+            .strip_prefix("- ")
+            .or_else(|| trimmed_start.strip_prefix("* "))
+            .or_else(|| trimmed_start.strip_prefix("• "))
+        {
+            num_counter = 0;
+            line_lists.insert(line_idx, 1);
+            out_text.push_str("• ");
+            rest
+        } else {
+            let b = trimmed_start.as_bytes();
+            let mut d = 0usize;
+            while d < b.len() && b[d].is_ascii_digit() {
+                d += 1;
+            }
+            if d > 0 && d + 1 < b.len() && b[d] == b'.' && b[d + 1] == b' ' {
+                num_counter += 1;
+                line_lists.insert(line_idx, 2);
+                out_text.push_str(&format!("{num_counter}. "));
+                &trimmed_start[d + 2..]
+            } else {
+                num_counter = 0;
+                raw_line
+            }
+        };
+
+        // Parse inline `**bold**`, `__bold__`, `~~strike~~`, `*italic*` trên 1 dòng.
+        let mut i = 0usize;
+        let bytes = body.as_bytes();
+        while i < bytes.len() {
+            let rest = &body[i..];
+            let matched = if rest.starts_with("**") {
+                rest[2..].find("**").filter(|&e| e > 0).map(|e| (2, e, 1u8))
+            } else if rest.starts_with("__") {
+                rest[2..].find("__").filter(|&e| e > 0).map(|e| (2, e, 1u8))
+            } else if rest.starts_with("~~") {
+                rest[2..].find("~~").filter(|&e| e > 0).map(|e| (2, e, 2u8))
+            } else if rest.starts_with('*') && !rest.starts_with("* ") {
+                let prev_ok = i == 0 || !body[..i].chars().last().is_some_and(char::is_alphanumeric);
+                if prev_ok {
+                    rest[1..]
+                        .find('*')
+                        .filter(|&e| e > 0 && !rest[1..1 + e].starts_with(' '))
+                        .map(|e| (1, e, 3u8))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((delim_len, inner_len, kind)) = matched {
+                let inner = &rest[delim_len..delim_len + inner_len];
+                let start = out_text.len();
+                out_text.push_str(inner);
+                let end = out_text.len();
+                let mut st = line_base_style.clone();
+                match kind {
+                    1 => st.bold = true,
+                    2 => st.strike = true,
+                    3 => st.italic = true,
+                    _ => {}
+                }
+                if !st.is_empty() && start < end {
+                    spans.push(RichSpan {
+                        start,
+                        end,
+                        style: st,
+                    });
+                }
+                i += delim_len * 2 + inner_len;
+            } else {
+                let ch = rest.chars().next().unwrap();
+                let start = out_text.len();
+                out_text.push(ch);
+                let end = out_text.len();
+                if !line_base_style.is_empty() {
+                    if let Some(last) = spans.last_mut() {
+                        if last.end == start && last.style == line_base_style {
+                            last.end = end;
+                        } else {
+                            spans.push(RichSpan {
+                                start,
+                                end,
+                                style: line_base_style.clone(),
+                            });
+                        }
+                    } else {
+                        spans.push(RichSpan {
+                            start,
+                            end,
+                            style: line_base_style.clone(),
+                        });
+                    }
+                }
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    let mut fmt_tmp = ComposerFmt {
+        spans,
+        line_lists,
+        ..Default::default()
+    };
+    fmt_tmp.normalize_spans(out_text.len());
+    let total_lines = out_text.split('\n').count();
+    fmt_tmp.line_lists.retain(|&l, _| l < total_lines);
+
+    if fmt_tmp.spans.is_empty() && fmt_tmp.line_lists.is_empty() {
+        return None;
+    }
+    Some(ParsedRichPaste {
+        text: out_text,
+        spans: fmt_tmp.spans,
+        line_lists: fmt_tmp.line_lists,
+    })
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ComposerFmt {
     /// Kiểu đang bật cho ký tự MỚI gõ tiếp tại con trỏ (khi không bôi đen vùng chọn).
@@ -609,6 +1275,107 @@ impl ComposerFmt {
         self.line_lists.retain(|&l, _| l < total_lines);
     }
 
+    /// Chèn đoạn nội dung đã tách định dạng (`ParsedRichPaste`) vào vị trí vùng chọn/con trỏ `range`
+    /// trong `old_text`, giữ nguyên định dạng xung quanh và ghép chuẩn `spans` + `line_lists`.
+    /// Trả `(new_text, new_cursor_byte_offset)`.
+    pub fn insert_rich_paste(
+        &mut self,
+        old_text: &str,
+        range: std::ops::Range<usize>,
+        paste: &ParsedRichPaste,
+    ) -> (String, usize) {
+        let old_start = clamp_char_boundary(old_text, range.start.min(range.end));
+        let old_end = clamp_char_boundary(old_text, range.start.max(range.end));
+        let mut new_text =
+            String::with_capacity(old_text.len() - (old_end - old_start) + paste.text.len());
+        new_text.push_str(&old_text[..old_start]);
+        new_text.push_str(&paste.text);
+        new_text.push_str(&old_text[old_end..]);
+
+        let new_start = old_start;
+        let new_end = old_start + paste.text.len();
+        let delta = (new_end as isize) - (old_end as isize);
+
+        // 1. Dời/cắt các span hiện có xung quanh vùng thay thế.
+        let old_spans = std::mem::take(&mut self.spans);
+        let mut next_spans: Vec<RichSpan> = Vec::with_capacity(old_spans.len() + paste.spans.len());
+        for sp in old_spans {
+            if sp.end <= old_start {
+                next_spans.push(sp);
+            } else if sp.start >= old_end {
+                let ns = (sp.start as isize + delta).max(0) as usize;
+                let ne = (sp.end as isize + delta).max(ns as isize) as usize;
+                if ns < ne {
+                    next_spans.push(RichSpan {
+                        start: ns,
+                        end: ne,
+                        style: sp.style,
+                    });
+                }
+            } else {
+                if sp.start < old_start {
+                    next_spans.push(RichSpan {
+                        start: sp.start,
+                        end: old_start,
+                        style: sp.style.clone(),
+                    });
+                }
+                if sp.end > old_end {
+                    let ne = (sp.end as isize + delta).max(new_end as isize) as usize;
+                    if new_end < ne {
+                        next_spans.push(RichSpan {
+                            start: new_end,
+                            end: ne,
+                            style: sp.style,
+                        });
+                    }
+                }
+            }
+        }
+        // 2. Ghép toàn bộ span của đoạn vừa dán vào đúng offset `new_start`.
+        for sp in &paste.spans {
+            let s = new_start + sp.start;
+            let e = (new_start + sp.end).min(new_end);
+            if s < e && !sp.style.is_empty() {
+                next_spans.push(RichSpan {
+                    start: s,
+                    end: e,
+                    style: sp.style.clone(),
+                });
+            }
+        }
+        self.spans = next_spans;
+        self.normalize_spans(new_text.len());
+
+        // 3. Dời `line_lists` hiện có và chèn danh sách từ nội dung vừa dán.
+        let start_line = old_text[..old_start].bytes().filter(|&b| b == b'\n').count();
+        let old_nl = old_text[old_start..old_end]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let new_nl = paste.text.bytes().filter(|&b| b == b'\n').count();
+        let line_delta = (new_nl as isize) - (old_nl as isize);
+        let old_lists = std::mem::take(&mut self.line_lists);
+        let mut next_lists = std::collections::BTreeMap::new();
+        for (l, mode) in old_lists {
+            if l < start_line {
+                next_lists.insert(l, mode);
+            } else if l > start_line + old_nl {
+                let nl = (l as isize + line_delta).max(0) as usize;
+                next_lists.insert(nl, mode);
+            } else if l == start_line && !paste.line_lists.contains_key(&0) {
+                next_lists.insert(l, mode);
+            }
+        }
+        for (&rel_l, &mode) in &paste.line_lists {
+            next_lists.insert(start_line + rel_l, mode);
+        }
+        let total_lines = new_text.split('\n').count();
+        next_lists.retain(|&l, _| l < total_lines);
+        self.line_lists = next_lists;
+        (new_text, new_end)
+    }
+
     /// Trả về trạng thái định dạng hiển thị trên thanh công cụ tại vùng chọn / con trỏ hiện tại.
     pub fn active_style_for_range(
         &self,
@@ -1062,6 +1829,7 @@ pub struct CallUi {
     pub state: String,
     pub video: bool,
     pub cam_on: bool,
+    pub sharing_screen: bool,
     pub peer_cam_on: bool,
     pub peer_muted: bool,
     pub muted: bool,
@@ -1258,4 +2026,76 @@ pub enum AppEvent {
     MediaCacheUpdated(String),
     ComposerInsertText(String),
     ComposerSetDraft(String),
+    FocusComposer,
+}
+
+#[cfg(test)]
+mod rich_paste_tests {
+    use super::{parse_html_to_rich_paste, parse_markdown_to_rich_paste, ComposerFmt};
+
+    #[test]
+    fn html_paste_preserves_bold_italic_underline_strike_color_heading_and_lists() {
+        let html = r#"<!--StartFragment--><h2>Báo cáo</h2><p>Chữ <b>đậm</b>, <i>nghiêng</i>, <u>gạch chân</u>, <s>gạch ngang</s> và <span style="color:#ff1122;font-weight:700">đỏ đậm</span>.</p><ul><li>Mục A</li><li>Mục B</li></ul><ol><li>Bước 1</li><li>Bước 2</li></ol><!--EndFragment-->"#;
+        let parsed = parse_html_to_rich_paste(html).expect("phải tách được rich paste từ HTML");
+        assert!(parsed.text.contains("Báo cáo\n"));
+        assert!(parsed.text.contains("• Mục A\n• Mục B\n1. Bước 1\n2. Bước 2"));
+        assert!(parsed
+            .spans
+            .iter()
+            .any(|s| &parsed.text[s.start..s.end] == "Báo cáo" && s.style.bold && s.style.font_size == Some(18)));
+        assert!(parsed
+            .spans
+            .iter()
+            .any(|s| &parsed.text[s.start..s.end] == "đậm" && s.style.bold));
+        assert!(parsed
+            .spans
+            .iter()
+            .any(|s| &parsed.text[s.start..s.end] == "nghiêng" && s.style.italic));
+        assert!(parsed
+            .spans
+            .iter()
+            .any(|s| &parsed.text[s.start..s.end] == "gạch chân" && s.style.underline));
+        assert!(parsed
+            .spans
+            .iter()
+            .any(|s| &parsed.text[s.start..s.end] == "gạch ngang" && s.style.strike));
+        assert!(parsed
+            .spans
+            .iter()
+            .any(|s| &parsed.text[s.start..s.end] == "đỏ đậm"
+                && s.style.bold
+                && s.style.color.as_deref() == Some("db342e")));
+        assert_eq!(parsed.line_lists.get(&2), Some(&1));
+        assert_eq!(parsed.line_lists.get(&3), Some(&1));
+        assert_eq!(parsed.line_lists.get(&4), Some(&2));
+        assert_eq!(parsed.line_lists.get(&5), Some(&2));
+
+        let mut fmt = ComposerFmt::default();
+        let prefix = "Mở đầu: ";
+        let (merged, cur) = fmt.insert_rich_paste(prefix, prefix.len()..prefix.len(), &parsed);
+        assert!(merged.starts_with("Mở đầu: Báo cáo"));
+        assert_eq!(cur, merged.len());
+        let json = fmt
+            .to_zalo_styles_json(&merged)
+            .expect("phải xuất được styles JSON chuẩn Zalo")
+            .to_string();
+        assert!(json.contains("\"b\"") || json.contains("b,"));
+        assert!(json.contains("c_db342e"));
+        assert!(json.contains("lst_1"));
+        assert!(json.contains("lst_2"));
+    }
+
+    #[test]
+    fn markdown_paste_fallback_preserves_formatting_and_ignores_plain_text() {
+        assert!(parse_markdown_to_rich_paste("Xin chào bình thường").is_none());
+        let md = "# Kế hoạch\n- Việc **quan trọng**\n- Kiểm tra *nhanh* và ~~cũ~~";
+        let parsed = parse_markdown_to_rich_paste(md).expect("phải parse được Markdown");
+        assert!(parsed.text.contains("Kế hoạch\n• Việc quan trọng\n• Kiểm tra nhanh và cũ"));
+        assert!(parsed.spans.iter().any(|s| s.style.bold && s.style.font_size == Some(18)));
+        assert!(parsed.spans.iter().any(|s| &parsed.text[s.start..s.end] == "quan trọng" && s.style.bold));
+        assert!(parsed.spans.iter().any(|s| &parsed.text[s.start..s.end] == "nhanh" && s.style.italic));
+        assert!(parsed.spans.iter().any(|s| &parsed.text[s.start..s.end] == "cũ" && s.style.strike));
+        assert_eq!(parsed.line_lists.get(&1), Some(&1));
+        assert_eq!(parsed.line_lists.get(&2), Some(&1));
+    }
 }
