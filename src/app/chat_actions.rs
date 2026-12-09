@@ -497,7 +497,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
     let res = spawn_bg(api::threads()).await;
     match res {
         Ok(Ok(mut list)) => {
-            let (first_to_open, active_1v1) = cx.update(|cx| {
+            let (first_to_open, active_1v1, reload_active) = cx.update(|cx| {
                 let prev_presence: HashMap<String, String> = store
                     .read(cx)
                     .threads
@@ -511,6 +511,19 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     .iter()
                     .filter_map(|t| t.last_reaction.clone().map(|r| (t.id.clone(), r)))
                     .collect();
+                let prev_last_ts: HashMap<String, i64> = store
+                    .read(cx)
+                    .threads
+                    .iter()
+                    .map(|t| (t.id.clone(), t.last_ts))
+                    .collect();
+                let active_max_msg_ts: i64 = store
+                    .read(cx)
+                    .messages
+                    .iter()
+                    .map(|m| m.ts)
+                    .max()
+                    .unwrap_or(0);
                 for t in &mut list {
                     if t.presence.is_empty() {
                         if let Some(p) = prev_presence.get(&t.id) {
@@ -520,12 +533,28 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     if let Some(r) = prev_reactions.get(&t.id) {
                         t.last_reaction = Some(r.clone());
                     }
+                    // Nếu hội thoại có tin mới hơn mốc trước đó (vừa sync từ get-last-msgs /
+                    // group/history vào SQLite) -> huỷ cache RAM để lần mở tới đọc bản mới nhất.
+                    let prev_ts = prev_last_ts.get(&t.id).copied().unwrap_or(0);
+                    if t.last_ts > prev_ts {
+                        api::invalidate_thread_msg_cache(&t.id);
+                    }
                 }
                 let active = store.read(cx).active.clone();
                 let active_exists = active
                     .as_ref()
                     .map(|a| list.iter().any(|t| &t.id == a))
                     .unwrap_or(false);
+                let reload_active = active.as_ref().and_then(|aid| {
+                    let t = list.iter().find(|t| &t.id == aid)?;
+                    let prev_ts = prev_last_ts.get(aid).copied().unwrap_or(0);
+                    if t.last_ts > prev_ts || t.last_ts > active_max_msg_ts {
+                        api::invalidate_thread_msg_cache(aid);
+                        Some(aid.clone())
+                    } else {
+                        None
+                    }
+                });
                 let active_1v1 = active.as_ref().and_then(|aid| {
                     list.iter()
                         .find(|t| &t.id == aid && !t.group && !t.oa && !t.cloud)
@@ -554,29 +583,49 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 api::prewarm_top_threads(prewarm_ids);
                 load_notifications_now(store.clone(), cx);
                 refresh_hidden_msgs_now(store.clone(), cx);
-                (first_to_open, active_1v1)
+                (first_to_open, active_1v1, reload_active)
             });
 
             if let Some(first_id) = first_to_open {
                 cx.update(|cx| select_thread(store.clone(), first_id, cx));
-            } else if let Some(uid_refresh) = active_1v1 {
-                let store_p = store.clone();
-                cx.spawn(async move |cx: &mut AsyncApp| {
-                    let uid_bg = uid_refresh.clone();
-                    if let Ok(Some(p)) =
-                        spawn_bg(async move { api::friend_last_online(&uid_bg).await }).await
-                    {
-                        store_p.update(cx, |s, cx| {
-                            if let Some(t) = s.threads.iter_mut().find(|t| t.id == uid_refresh) {
-                                if t.presence != p {
-                                    t.presence = p;
-                                    cx.notify();
+            } else {
+                if let Some(aid_reload) = reload_active {
+                    let store_r = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let aid_bg = aid_reload.clone();
+                        if let Ok(Ok(fresh)) =
+                            spawn_bg(async move { api::history_local_fresh_async(&aid_bg).await })
+                                .await
+                        {
+                            store_r.update(cx, |s, cx| {
+                                if s.active.as_deref() == Some(aid_reload.as_str()) {
+                                    apply_loaded_messages(s, &aid_reload, fresh, false, cx);
                                 }
-                            }
-                        });
-                    }
-                })
-                .detach();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                if let Some(uid_refresh) = active_1v1 {
+                    let store_p = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let uid_bg = uid_refresh.clone();
+                        if let Ok(Some(p)) =
+                            spawn_bg(async move { api::friend_last_online(&uid_bg).await }).await
+                        {
+                            store_p.update(cx, |s, cx| {
+                                if let Some(t) = s.threads.iter_mut().find(|t| t.id == uid_refresh)
+                                {
+                                    if t.presence != p {
+                                        t.presence = p;
+                                        cx.notify();
+                                    }
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                }
             }
         }
         Ok(Err(e)) => {

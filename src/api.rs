@@ -1104,7 +1104,8 @@ pub fn message_from_row(v: &Value) -> Message {
     let mut sticker: Option<(i64, i64)> = None;
 
     // RTF / ZStyle (`action: "rtf"` + `params.styles[]` / nền ZStyle): giải mã trước RichCard.
-    let rtf = zalo_app::rtf::parse_rtf(&content);
+    // Truyền thêm cột `text` làm fallback vì DB nén đã lược bỏ `title`/`text` lặp lại khỏi JSON `content`.
+    let rtf = zalo_app::rtf::parse_rtf_with_fallback(&content, &text);
 
     // OA/ZInstant/action-list: giải mã model rich (đệ quy JSON lồng). Chat
     // text thường không vào đây; `rich_from_content` tự trả None khi content
@@ -1403,15 +1404,25 @@ pub fn message_from_row(v: &Value) -> Message {
                 let desc_v = parse_jsonish(&desc_raw);
                 let phone = str_of(&desc_v, "phone");
                 let qr = str_of(&desc_v, "qrCodeUrl");
-                let uid = match c.get("params") {
+                let caption = str_of(&desc_v, "caption");
+                let mut uid = match c.get("params") {
                     Some(Value::String(s)) => s.trim().to_string(),
                     Some(Value::Number(n)) => n.to_string(),
-                    _ => str_of(&desc_v, "uid"),
+                    _ => String::new(),
                 };
+                if uid.is_empty() || uid == "0" {
+                    uid = str_of(&desc_v, "uid");
+                }
+                if uid.is_empty() || uid == "0" {
+                    uid = str_of(&desc_v, "gUid");
+                }
                 let name = {
                     let t = str_of(&c, "title");
                     if t.is_empty() { "Danh thiếp".into() } else { t }
                 };
+                if !caption.trim().is_empty() {
+                    text = caption;
+                }
                 rich = None;
                 attachment = Some(Attachment {
                     kind: "contact".into(),
@@ -1426,8 +1437,15 @@ pub fn message_from_row(v: &Value) -> Message {
                 let data_url = params
                     .pointer("/pcItem/data_url")
                     .or_else(|| params.pointer("/item/data_url"))
+                    .or_else(|| params.pointer("/bubbleItem/data_url"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
+                    .to_string();
+                let custom_msg = params
+                    .pointer("/customMsg/msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
                     .to_string();
                 rich = None;
                 attachment = Some(Attachment {
@@ -1437,7 +1455,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     href: String::new(),
                     title: "Tài khoản ngân hàng".into(),
                     size: 0,
-                    detail: String::new(),
+                    detail: custom_msg,
                 });
             } else {
                 let thumb = str_of(&c, "thumb");
@@ -8140,5 +8158,63 @@ mod tests {
         assert!(thread_media_cache().lock().unwrap().is_empty());
         assert!(user_mini_cache().lock().unwrap().contains_key("u_keep"));
         clear_all_caches();
+    }
+
+    #[test]
+    fn message_from_row_handles_bankcard_contact_caption_and_compacted_rtf() {
+        // 1) zinstant.bankcard -> Attachment kind="bank" với data_url từ bubbleItem fallback.
+        let bank_row = json!({
+            "msg_type": "chat.webcontent",
+            "text": "[Tài khoản ngân hàng]",
+            "content": json!({
+                "action": "zinstant.bankcard",
+                "params": json!({
+                    "bubbleItem": {"data_url": "https://zinst-stc.zadn.vn/static/3m/11845/abc"},
+                    "customMsg": {"msg": "VCB 0123456789"}
+                }).to_string()
+            }).to_string(),
+        });
+        let m_bank = message_from_row(&bank_row);
+        let att_b = m_bank.attachment.expect("bank attachment");
+        assert_eq!(att_b.kind, "bank");
+        assert_eq!(att_b.url, "https://zinst-stc.zadn.vn/static/3m/11845/abc");
+        assert_eq!(att_b.detail, "VCB 0123456789");
+        assert!(m_bank.rich.is_none());
+
+        // 2) recommened.user -> lấy đủ phone, qrCodeUrl, gUid fallback và caption.
+        let contact_row = json!({
+            "msg_type": "chat.recommended",
+            "text": "[Danh thiếp]",
+            "content": json!({
+                "action": "recommened.user",
+                "title": "Nguyễn Văn A",
+                "thumb": "https://s120-ava-talk.zadn.vn/a.jpg",
+                "description": json!({
+                    "phone": "0901234567",
+                    "qrCodeUrl": "https://qr-talk.zdn.vn/1/qr.jpg",
+                    "gUid": "987654321",
+                    "caption": "Số liên hệ anh A nhé"
+                }).to_string()
+            }).to_string(),
+        });
+        let m_c = message_from_row(&contact_row);
+        let att_c = m_c.attachment.expect("contact attachment");
+        assert_eq!(att_c.kind, "contact");
+        assert_eq!(att_c.detail, "0901234567");
+        assert_eq!(att_c.url, "https://qr-talk.zdn.vn/1/qr.jpg");
+        assert_eq!(att_c.href, "987654321");
+        assert_eq!(m_c.text, "Số liên hệ anh A nhé");
+
+        // 3) Compacted RTF (`action:"rtf"` không có `title` trong JSON, nội dung ở cột `text`).
+        let rtf_row = json!({
+            "msg_type": "webchat",
+            "text": "Thông báo khẩn",
+            "content": r#"{"action":"rtf","params":"{\"styles\":[{\"start\":0,\"len\":9,\"st\":\"b,c_db342e\"}],\"ver\":0}","remains":[]}"#,
+        });
+        let m_r = message_from_row(&rtf_row);
+        let doc = m_r.rtf.expect("compacted rtf parsed via text fallback");
+        assert_eq!(doc.lines[0].runs[0].text, "Thông báo");
+        assert!(doc.lines[0].runs[0].bold);
+        assert_eq!(doc.lines[0].runs[0].color.as_deref(), Some("#db342e"));
     }
 }

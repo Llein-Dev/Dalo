@@ -1394,10 +1394,31 @@ fn merge_call_content(old: &str, new: &str) -> String {
         .is_ok()
     }
 
-    /// Mốc tin cuối đã có cho từng hội thoại (`{"threadId":"msgId"}`).
-    /// Quét danh sách `thread_id` duy nhất qua index `idx_messages_thread` rồi đọc đúng 1 dòng mới nhất
-    /// mỗi hội thoại qua `idx_messages_thread_ts_id` (~3ms thay vì 266ms trên 740k tin).
+    /// Giới hạn mặc định gửi lên `GET /api/preloadconvers/get-last-msgs`:
+    /// tối đa 60 hội thoại mới nhất và <= 2600 byte JSON thô để sau AES+Base64
+    /// query string luôn < 4 KB (tránh lỗi HTTP 414 URI Too Long của Nginx Zalo).
+    pub const LOCAL_MSG_MAP_MAX_THREADS: usize = 60;
+    pub const LOCAL_MSG_MAP_MAX_BYTES: usize = 2600;
+
+    /// Mốc tin cuối đã có cho tối đa 60 hội thoại gần nhất (`{"threadId":"msgId"}`).
     pub fn local_msg_map(&self) -> String {
+        self.local_latest_ts_and_msg_map(
+            Self::LOCAL_MSG_MAP_MAX_THREADS,
+            Self::LOCAL_MSG_MAP_MAX_BYTES,
+        )
+        .0
+    }
+
+    /// Trả đồng thời:
+    /// 1) Chuỗi JSON `{"threadId":"msgId"}` đã giới hạn theo `max_threads` hội thoại
+    ///    hoạt động gần nhất (và ngân sách byte `max_json_bytes`) để tránh HTTP 414.
+    /// 2) Bảng `thread_id -> latest_ts` cục bộ cho toàn bộ hội thoại trong DB để
+    ///    đối chiếu phát hiện hội thoại vừa có tin mới trên server cần đồng bộ nền.
+    pub fn local_latest_ts_and_msg_map(
+        &self,
+        max_threads: usize,
+        max_json_bytes: usize,
+    ) -> (String, std::collections::HashMap<String, i64>) {
         self.with_read(|conn| {
             let mut tids: Vec<String> = Vec::new();
             if let Ok(mut st) = conn.prepare_cached("SELECT DISTINCT thread_id FROM messages") {
@@ -1405,23 +1426,44 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     tids = rows.flatten().collect();
                 }
             }
-            let mut map = serde_json::Map::with_capacity(tids.len());
+            let mut local_ts = std::collections::HashMap::with_capacity(tids.len());
+            let mut candidates: Vec<(i64, String, String)> = Vec::with_capacity(tids.len());
             if let Ok(mut st_last) = conn.prepare_cached(
-                "SELECT msg_id FROM messages WHERE thread_id = ?1 ORDER BY ts DESC, id DESC LIMIT 1",
+                "SELECT ts, msg_id FROM messages WHERE thread_id = ?1 ORDER BY ts DESC, id DESC LIMIT 1",
             ) {
                 for tid in tids {
-                    if let Ok(Some(mid)) = st_last.query_row(rusqlite::params![&tid], |r| {
-                        r.get::<_, Option<String>>(0)
+                    if let Ok((ts, mid_opt)) = st_last.query_row(rusqlite::params![&tid], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
                     }) {
-                        if !mid.trim().is_empty() {
-                            map.insert(tid, Value::String(mid));
+                        if ts > 0 {
+                            local_ts.insert(tid.clone(), ts);
+                        }
+                        if let Some(mid) = mid_opt {
+                            if !mid.trim().is_empty() {
+                                candidates.push((ts, tid, mid));
+                            }
                         }
                     }
                 }
             }
-            serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+            // Ưu tiên hội thoại mới nhất (ts giảm dần), tie-break theo tid để kết quả ổn định.
+            candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let cap = max_threads.min(candidates.len());
+            let mut map = serde_json::Map::with_capacity(cap);
+            // Ước lượng độ dài JSON (`{` + `"k":"v",` + `}`) để giữ chặt trong ngân sách byte.
+            let mut est_bytes: usize = 2;
+            for (_, tid, mid) in candidates.into_iter().take(cap) {
+                let entry_bytes = tid.len() + mid.len() + 6;
+                if !map.is_empty() && est_bytes + entry_bytes > max_json_bytes {
+                    break;
+                }
+                est_bytes += entry_bytes;
+                map.insert(tid, Value::String(mid));
+            }
+            let json = serde_json::to_string(&map).unwrap_or_else(|_| "{}".into());
+            (json, local_ts)
         })
-        .unwrap_or_else(|_| "{}".into())
+        .unwrap_or_else(|_| ("{}".into(), std::collections::HashMap::new()))
     }
 
     /// Tin mới nhất còn hiển thị của thread để làm preview khi server không trả
@@ -6923,5 +6965,42 @@ mod tests {
             .unwrap();
         assert_eq!(cnt, 1);
         assert_eq!(content, "");
+    }
+
+    #[test]
+    fn local_msg_map_caps_recent_threads_and_byte_budget() {
+        let dir = TempDir::new("db-lmm-cap");
+        let db = Db::open(&dir.0.join("z.db")).unwrap();
+        for i in 1..=120usize {
+            let tid = format!("22361031018426{:04}", i);
+            let mid = format!("7890123456{:04}", i);
+            db.cache_message(
+                &tid,
+                "them",
+                "U",
+                "hi",
+                (i as i64) * 1000,
+                Some(&mid),
+                None,
+                "webchat",
+                "",
+            );
+        }
+        let (json, ts_map) = db.local_latest_ts_and_msg_map(
+            Db::LOCAL_MSG_MAP_MAX_THREADS,
+            Db::LOCAL_MSG_MAP_MAX_BYTES,
+        );
+        assert_eq!(ts_map.len(), 120, "bảng ts cục bộ phải giữ đủ toàn bộ 120 hội thoại");
+        assert!(
+            json.len() <= Db::LOCAL_MSG_MAP_MAX_BYTES,
+            "JSON gửi GET query phải nằm trong ngân sách byte: len={}",
+            json.len()
+        );
+        let parsed: serde_json::Map<String, Value> = serde_json::from_str(&json).unwrap();
+        assert!(parsed.len() <= Db::LOCAL_MSG_MAP_MAX_THREADS);
+        assert!(!parsed.is_empty());
+        // Hội thoại mới nhất (#120) phải có mặt, hội thoại cũ nhất (#1) bị cắt bỏ.
+        assert!(parsed.contains_key("223610310184260120"));
+        assert!(!parsed.contains_key("223610310184260001"));
     }
 }

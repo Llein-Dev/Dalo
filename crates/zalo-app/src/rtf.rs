@@ -108,6 +108,12 @@ pub fn sanitize_bg_css(raw: &str) -> Option<String> {
 /// Phân tích `content` JSON của tin nhắn sang `RtfDocument` nếu là `action: "rtf"`,
 /// có `styles[]`, hoặc có ZStyle `background`/`bgColor`/`html` nhẹ.
 pub fn parse_rtf(content: &str) -> Option<RtfDocument> {
+    parse_rtf_with_fallback(content, "")
+}
+
+/// Như [`parse_rtf`] nhưng fallback sang cột `messages.text` khi `content` JSON đã được
+/// tối ưu lưu trữ (lược bỏ `title`/`text` lặp lại, chỉ giữ `action:"rtf"` và `params.styles[]`).
+pub fn parse_rtf_with_fallback(content: &str, fallback_text: &str) -> Option<RtfDocument> {
     let t = content.trim();
     if !t.starts_with('{') {
         return None;
@@ -184,6 +190,7 @@ pub fn parse_rtf(content: &str) -> Option<RtfDocument> {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| (!fallback_text.trim().is_empty()).then_some(fallback_text))
         .unwrap_or("");
 
     if raw_text.is_empty() {
@@ -376,5 +383,20 @@ mod tests {
         );
         assert!(sanitize_bg_css("url(javascript:alert(1))").is_none());
         assert!(sanitize_bg_css("#fff; position:fixed").is_none());
+    }
+
+    #[test]
+    fn parses_compacted_rtf_using_fallback_text_column() {
+        // Dạng thật trong DB sau khi nén cột `content` (bỏ `title`, giữ `action:"rtf"` + `params.styles`).
+        let raw = r#"{"action":"rtf","params":"{\"styles\":[{\"start\":0,\"len\":4,\"st\":\"b,c_db342e\"}],\"ver\":0}","remains":[]}"#;
+        assert!(parse_rtf(raw).is_none());
+        let doc = parse_rtf_with_fallback(raw, "Chú ý quan trọng").expect("fallback rtf parsed");
+        assert_eq!(doc.lines.len(), 1);
+        assert_eq!(doc.lines[0].runs.len(), 2);
+        assert_eq!(doc.lines[0].runs[0].text, "Chú ");
+        assert!(doc.lines[0].runs[0].bold);
+        assert_eq!(doc.lines[0].runs[0].color.as_deref(), Some("#db342e"));
+        assert_eq!(doc.lines[0].runs[1].text, "ý quan trọng");
+        assert!(!doc.lines[0].runs[1].bold);
     }
 }

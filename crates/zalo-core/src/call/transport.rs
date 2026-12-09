@@ -14,8 +14,8 @@ use crate::error::{Result, ZaloApiError};
 
 use super::relay::RelayClient;
 use super::rtp::{
-    parse_rtp, RtpPacket, RtpPacketizer, AUDIO_CLOCK, PT_H264, PT_H264_PARAM, PT_HEVC,
-    PT_HEVC_PARAM, PT_OPUS, VIDEO_CLOCK,
+    parse_rtp, parse_rtp_twcc_seq, RtpPacket, RtpPacketizer, AUDIO_CLOCK, PT_H264, PT_H264_PARAM,
+    PT_HEVC, PT_HEVC_PARAM, PT_OPUS, PT_VIDEO_STATS, VIDEO_CLOCK,
 };
 use super::srtp::SrtpKey;
 use super::zrtc::{TYPE_AUDIO, TYPE_VIDEO};
@@ -290,6 +290,15 @@ impl RxStats {
         }
     }
 
+    fn matches_seq_window(&self, ssrc: u32, seq: u16, window: u16) -> bool {
+        if !self.started || self.ssrc != ssrc {
+            return false;
+        }
+        let fwd = seq.wrapping_sub(self.max_seq);
+        let bwd = self.max_seq.wrapping_sub(seq);
+        fwd <= window || bwd <= window
+    }
+
     fn on_packet(&mut self, ssrc: u32, seq: u16, ts: u32, elapsed_ms: f64) {
         if !self.started {
             self.started = true;
@@ -467,6 +476,8 @@ pub struct MediaTransport {
     rx_video_pkts: AtomicU32,
     rx_audio_second: AtomicU32,
     last_pli_at: Mutex<Option<Instant>>,
+    last_rx_video_at: Mutex<Option<Instant>>,
+    skipped_video_seqs: Mutex<VecDeque<u64>>,
     started_at: Instant,
     /// Đếm gói thô nhận được (chẩn đoán chiều vào).
     dbg_seen: AtomicU32,
@@ -545,6 +556,8 @@ impl MediaTransport {
             rx_video_pkts: AtomicU32::new(0),
             rx_audio_second: AtomicU32::new(0),
             last_pli_at: Mutex::new(None),
+            last_rx_video_at: Mutex::new(None),
+            skipped_video_seqs: Mutex::new(VecDeque::with_capacity(64)),
             started_at: Instant::now(),
             dbg_seen: AtomicU32::new(0),
             rx_raw_pkts: std::sync::atomic::AtomicU64::new(0),
@@ -898,6 +911,23 @@ impl MediaTransport {
         self.rx_video_pkts.load(Ordering::Relaxed) > 0
     }
 
+    /// Thời gian im lặng kể từ gói RTP video hợp lệ cuối cùng (`None` nếu chưa nhận gói video nào).
+    pub fn rx_video_idle_for(&self) -> Option<Duration> {
+        self.last_rx_video_at
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed()))
+    }
+
+    /// Lấy các chỉ số `(roc << 16) | seq` của gói `PT 100` dùng chung không gian `video_seq`
+    /// để `H264Assembler` không báo giả mất mảnh khi gói stats/probe xen giữa 1 khung hình lớn.
+    pub fn take_video_skipped_seqs(&self) -> Vec<u64> {
+        let Ok(mut q) = self.skipped_video_seqs.lock() else {
+            return Vec::new();
+        };
+        q.drain(..).collect()
+    }
+
     /// Tổng `(rx_total_pkt, tx_total_pkt)` của cuộc gọi (cho signal `406 logendcall`).
     pub fn stats(&self) -> (u32, u32) {
         (
@@ -1022,28 +1052,13 @@ impl MediaTransport {
             return Ok(None);
         }
         let header_pt = srtp[1] & 0x7f;
-        // Lọc sớm theo PT trên plaintext RTP header (tránh gói PT 100 FEC làm lệch ROC của Audio/Video).
-        // Group call (`Zavi` SFU) dùng thêm `PT 61` (`groupcall.codec = 61`) và `PT 109` cho Opus.
-        if !matches!(
-            header_pt,
-            PT_OPUS | 61 | 109 | PT_H264 | PT_H264_PARAM | PT_HEVC | PT_HEVC_PARAM
-        ) {
-            self.rx_drop_pt.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut g) = self.last_rx_diag.lock() {
-                *g = format!("drop_pt={header_pt}");
-            }
-            return Ok(None);
-        }
         let header_seq = u16::from_be_bytes([srtp[2], srtp[3]]);
+        let header_ts = u32::from_be_bytes([srtp[4], srtp[5], srtp[6], srtp[7]]);
         let header_ssrc = u32::from_be_bytes([srtp[8], srtp[9], srtp[10], srtp[11]]);
-        let is_video = matches!(
-            header_pt,
-            PT_H264 | PT_H264_PARAM | PT_HEVC | PT_HEVC_PARAM
-        );
 
         let is_multi = self.multi_ssrc.load(Ordering::Relaxed);
         let expected_ssrc = *self.ssrc_in.lock().unwrap();
-        // Lọc gói tự dội của chính mình trước khi giải mã; KHÔNG loại gói âm thanh đối phương
+        // Lọc gói tự dội của chính mình trước khi ghi TWCC / giải mã; KHÔNG loại gói âm thanh đối phương
         // chỉ vì lệch `expected_ssrc` trước khi xác thực HMAC-SHA1-80 SRTP (vì relay/mobile đôi khi
         // đổi SSRC động — chỉ học lại SSRC sau khi HMAC giải mã thành công).
         if header_ssrc == 0
@@ -1057,6 +1072,58 @@ impl MediaTransport {
             }
             return Ok(None);
         }
+
+        // Lọc sớm theo PT trên plaintext RTP header (tránh gói PT 100 stats/probe/FEC làm lệch ROC
+        // giải mã Audio/Video). TUY NHIÊN phải trích `ID 5 (tw_seq)` đưa vào TWCC TRƯỚC khi bỏ qua:
+        // Zalo ZRTC (`gccSuspendVideoLowBitrate: true`) dùng `PT 100` mang `tw_seq` để thăm dò băng thông
+        // khi tạm ngưng video — nếu bỏ qua không ghi TWCC, đối phương thấy 100% gói probe bị mất và
+        // khoá cứng video mãi mãi.
+        // Group call (`Zavi` SFU) dùng thêm `PT 61` (`groupcall.codec = 61`) và `PT 109` cho Opus.
+        if !matches!(
+            header_pt,
+            PT_OPUS | 61 | 109 | PT_H264 | PT_H264_PARAM | PT_HEVC | PT_HEVC_PARAM
+        ) {
+            let elapsed_ms = self.started_at.elapsed().as_secs_f64() * 1000.0;
+            let mut recorded_twcc = false;
+            if let Some(tw_seq) = parse_rtp_twcc_seq(srtp) {
+                if self.peer_ssrc.load(Ordering::Relaxed) == 0 {
+                    self.peer_ssrc.store(header_ssrc, Ordering::Relaxed);
+                }
+                self.twcc.lock().unwrap().add(tw_seq, elapsed_ms);
+                recorded_twcc = true;
+            }
+            // Nếu `PT 100` dùng chung SSRC & cửa sổ `video_seq` với luồng video đang chạy,
+            // ghi nhận vào `video_rx_stats` (tránh báo giả `fraction_lost` trong RTCP RR)
+            // và báo `H264Assembler` bỏ qua lỗ 1-seq này khi ghép khung hình lớn.
+            if header_pt == PT_VIDEO_STATS {
+                let mut vstats = self.video_rx_stats.lock().unwrap();
+                if vstats.matches_seq_window(header_ssrc, header_seq, 64) {
+                    vstats.on_packet(header_ssrc, header_seq, header_ts, elapsed_ms);
+                    drop(vstats);
+                    let vroc = self.video_rx_roc.lock().unwrap().estimate(header_seq);
+                    let idx = ((vroc as u64) << 16) | (header_seq as u64);
+                    if let Ok(mut q) = self.skipped_video_seqs.lock() {
+                        if q.len() >= 128 {
+                            q.pop_front();
+                        }
+                        q.push_back(idx);
+                    }
+                }
+            }
+            self.rx_drop_pt.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut g) = self.last_rx_diag.lock() {
+                *g = if recorded_twcc {
+                    format!("drop_pt={header_pt}(twcc)")
+                } else {
+                    format!("drop_pt={header_pt}")
+                };
+            }
+            return Ok(None);
+        }
+        let is_video = matches!(
+            header_pt,
+            PT_H264 | PT_H264_PARAM | PT_HEVC | PT_HEVC_PARAM
+        );
 
         let roc = if is_video {
             self.video_rx_roc.lock().unwrap().estimate(header_seq)
@@ -1254,6 +1321,9 @@ impl MediaTransport {
         if is_video {
             self.peer_video_ssrc.store(p.ssrc, Ordering::Relaxed);
             self.rx_video_pkts.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut g) = self.last_rx_video_at.lock() {
+                *g = Some(Instant::now());
+            }
             self.video_rx_stats
                 .lock()
                 .unwrap()
@@ -1522,5 +1592,63 @@ mod tests {
             .unprotect(&buf[RELAY_OUT_HEADER..n], 0)
             .expect("peer must decrypt TX with promoted ALT_KEY");
         assert_eq!(parse_rtp(&dec).unwrap().payload, vec![0xbe, 0xef]);
+    }
+
+    #[test]
+    fn pt100_probe_records_twcc_and_video_skipped_seq_without_false_loss() {
+        let relay_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        relay_sock
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let relay_addr = relay_sock.local_addr().unwrap();
+
+        let mut client = RelayClient::bind().unwrap();
+        client.set_stream_id([0xaa, 0xbb, 0xcc, 0xdd]);
+        client.set_server(relay_addr);
+        let client_addr =
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), client.local_port().unwrap());
+
+        let transport =
+            MediaTransport::new(Arc::new(client), relay_addr, TEST_KEY, 1001, 1001).unwrap();
+        transport.set_remote(TEST_KEY, 2002).unwrap();
+        let k = SrtpKey::from_session_blob(TEST_KEY).unwrap();
+
+        // 1) Gói video H.264 seq=10, tw_seq=500 -> khởi tạo video_rx_stats & peer_video_ssrc.
+        let v1 = build_rtp_packet(PT_H264, false, 10, 90_000, 2002, 500, &[0x1c, 0x80, 1, 2]);
+        let mut w1 = vec![0x0e];
+        w1.extend_from_slice(&k.protect(&v1, 0).unwrap());
+        relay_sock.send_to(&w1, client_addr).unwrap();
+        assert!(transport.try_recv_packet().unwrap().is_some());
+        assert!(transport.rx_video_idle_for().is_some());
+
+        // 2) Gói PT 100 stats/probe dùng chung video_seq=11, tw_seq=501 (mã hoá SRTP):
+        //    Phải ghi tw_seq=501 vào TWCC, đưa seq=11 vào skipped_video_seqs, và không làm mất video_rx_stats.
+        let p100 = build_rtp_packet(PT_VIDEO_STATS, false, 11, 90_000, 2002, 501, &[0xde, 0xad]);
+        let mut w2 = vec![0x0e];
+        w2.extend_from_slice(&k.protect(&p100, 0).unwrap());
+        relay_sock.send_to(&w2, client_addr).unwrap();
+        assert!(transport.try_recv_packet().unwrap().is_none());
+        assert!(transport.rx_diag_summary().contains("drop_pt=100(twcc)"));
+        assert_eq!(transport.take_video_skipped_seqs(), vec![11]);
+
+        // 3) Gói video H.264 tiếp theo seq=12, tw_seq=502 -> nhận bình thường, không hỏng ROC.
+        let v2 = build_rtp_packet(PT_H264, true, 12, 90_000, 2002, 502, &[0x1c, 0x40, 3, 4]);
+        let mut w3 = vec![0x0e];
+        w3.extend_from_slice(&k.protect(&v2, 0).unwrap());
+        relay_sock.send_to(&w3, client_addr).unwrap();
+        let got = transport.try_recv_packet().unwrap().unwrap();
+        assert_eq!(got.seq, 12);
+
+        // 4) Kiểm tra send_twcc() phải gửi gói TWCC phủ cả 3 tw_seq 500..=502 (không báo mất 501).
+        transport.send_twcc();
+        let mut buf = [0u8; 2048];
+        let (n, _) = relay_sock.recv_from(&mut buf).unwrap();
+        assert_eq!(buf[0], TYPE_AUDIO_RTCP);
+        let rtcp = &buf[RELAY_OUT_HEADER..n];
+        assert_eq!(rtcp[0], 0x8f); // V=2, FMT=15 (TWCC)
+        assert_eq!(rtcp[1], 205); // RTPFB
+        let base_seq = u16::from_be_bytes([rtcp[12], rtcp[13]]);
+        let pkt_count = u16::from_be_bytes([rtcp[14], rtcp[15]]);
+        assert_eq!((base_seq, pkt_count), (500, 3));
     }
 }

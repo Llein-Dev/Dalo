@@ -2523,11 +2523,14 @@ async fn media_loop(
 
     let stop = Arc::new(AtomicBool::new(false));
     let video_active = Arc::new(AtomicBool::new(video));
+    let peer_video_expected = Arc::new(AtomicBool::new(video));
+    let reset_video_asm = Arc::new(AtomicBool::new(false));
     let cam_on_flag = Arc::new(AtomicBool::new(video && !cam_start_off));
     // Luồng bảo trì ZRTC + RTCP đúng chu kỳ `zcall-engine::MediaRunner::start`:
     // - ticks >= 2 (1 lần): `send_req_forward_camera(cam_on, 0)` (không tự tắt cam khi video call!)
-    // - ticks % 15 == 0 (1.5s): `send_twcc()`
+    // - ticks % 2 == 0 (200ms): `send_twcc()` — phản hồi GCC dày và đều để đối phương không khoá video
     // - ticks % 2 == 0 (200ms, khi video đang bật hoặc vừa nâng cấp): `send_video_rtcp()`
+    // - ticks % 25 == 0 (2.5s): tự gửi PLI khôi phục nếu hình đối phương bị đứng > 2.5s
     // - ticks % 10 == 0 (1s): `send_req_forward_status` + `send_rtcp_reports()`
     // - ticks % 20 == 0 (2s): `send_keepalive`
     // - ticks % 60 == 0 (6s): `send_stream_register`
@@ -2537,6 +2540,7 @@ async fn media_loop(
         let stop = stop.clone();
         let cam_flag = cam_on_flag.clone();
         let vid_flag = video_active.clone();
+        let peer_vid_flag = peer_video_expected.clone();
         let session_ctl = session.clone();
         let t0 = std::time::Instant::now();
         std::thread::spawn(move || {
@@ -2558,11 +2562,19 @@ async fn media_loop(
                 if is_vid && !transport.has_rx_video() && matches!(ticks, 3 | 10 | 20 | 35 | 55) {
                     transport.send_pli();
                 }
-                if ticks % 15 == 0 {
+                if ticks % 2 == 0 {
                     transport.send_twcc();
                 }
                 if is_vid && ticks % 2 == 0 {
                     transport.send_video_rtcp();
+                }
+                if is_vid && ticks % 25 == 0 && peer_vid_flag.load(Ordering::Relaxed) {
+                    if transport
+                        .rx_video_idle_for()
+                        .is_some_and(|idle| idle >= Duration::from_millis(2500))
+                    {
+                        transport.send_pli();
+                    }
                 }
                 if ticks % 10 == 0 {
                     if has_relay {
@@ -2662,6 +2674,8 @@ async fn media_loop(
         let relay_in = relay.clone();
         let peer_ended = peer_ended.clone();
         let core_rx = core.clone();
+        let peer_vid_rx = peer_video_expected.clone();
+        let reset_asm_rx = reset_video_asm.clone();
         let mut asm = H264Assembler::default();
         std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -2670,6 +2684,7 @@ async fn media_loop(
                     break;
                 }
                 if let Some(peer_cam) = relay_in.take_peer_camera_state() {
+                    peer_vid_rx.store(peer_cam, Ordering::Relaxed);
                     core_rx.emit(
                         "call-peer-cam",
                         json!({"call_id": call_id, "on": peer_cam, "cam_on": peer_cam}),
@@ -2678,10 +2693,19 @@ async fn media_loop(
                 if relay_in.take_keyframe_request() {
                     transport.send_pli();
                 }
+                if reset_asm_rx.swap(false, Ordering::Relaxed) {
+                    asm.reset();
+                }
                 // `RelayClient` đã có `SO_RCVTIMEO = 200ms`; không sleep 2ms khi gặp RTCP/P2P (`Ok(None)`).
                 let Ok(Some((pkt, roc))) = transport.try_recv_packet_with_roc() else {
+                    for skipped in transport.take_video_skipped_seqs() {
+                        asm.note_skipped_seq(skipped);
+                    }
                     continue;
                 };
+                for skipped in transport.take_video_skipped_seqs() {
+                    asm.note_skipped_seq(skipped);
+                }
                 recvd.fetch_add(1, Ordering::Relaxed);
                 match pkt.payload_type {
                     PT_OPUS | 61 | 109 => {
@@ -2695,7 +2719,10 @@ async fn media_loop(
                         }
                         if let Some(tx) = &video_out {
                             for f in frames {
-                                let _ = tx.try_send((f.annexb, f.hevc));
+                                if tx.try_send((f.annexb, f.hevc)).is_err() {
+                                    // Kênh decode đầy làm rơi delta frame → xin ngay keyframe IDR mới.
+                                    transport.send_pli();
+                                }
                             }
                         }
                     }
@@ -2909,6 +2936,7 @@ async fn media_loop(
                             .or_else(|| find_u64_rec(&ev.data, &["type", "status", "isOnCam", "videoState"]))
                             .map(|t| t != 0);
                         if let Some(on) = peer_cam_on {
+                            peer_video_expected.store(on, Ordering::Relaxed);
                             if on && !video_active.load(Ordering::Relaxed) {
                                 video_active.store(true, Ordering::Relaxed);
                                 transport.send_pli();
@@ -2926,6 +2954,40 @@ async fn media_loop(
                                 "call-peer-cam",
                                 json!({"call_id": call_id, "on": on, "cam_on": on}),
                             );
+                        }
+                    } else if ev.act == "share_screen" {
+                        let sharing = find_u64_rec(&ev.params, &["status", "type", "state"])
+                            .or_else(|| find_u64_rec(&ev.data, &["status", "type", "state"]))
+                            .map(|t| t != 0)
+                            .unwrap_or(true);
+                        log(
+                            &core,
+                            format!("peer share_screen status={sharing} params={}", ev.params),
+                        );
+                        peer_video_expected.store(sharing, Ordering::Relaxed);
+                        reset_video_asm.store(true, Ordering::Relaxed);
+                        if sharing {
+                            if !video_active.load(Ordering::Relaxed) {
+                                video_active.store(true, Ordering::Relaxed);
+                                emit(&core, json!({
+                                    "state": "connected",
+                                    "call_id": call_id,
+                                    "peer_uid": peer,
+                                    "video": true,
+                                    "muted": is_muted,
+                                    "cam_on": cam_on,
+                                    "speaker_off": speaker_off,
+                                }));
+                            }
+                            transport.send_pli();
+                            core.emit(
+                                "call-peer-cam",
+                                json!({"call_id": call_id, "on": true, "cam_on": true, "screen_share": true}),
+                            );
+                        } else {
+                            // Đối phương dừng chia sẻ màn hình (có thể chuyển lại về camera hoặc tắt hình):
+                            // xin keyframe mới để chuyển luồng mượt không bị đơ khung cuối.
+                            transport.send_pli();
                         }
                     } else if matches!(
                         ev.act.as_str(),
@@ -2956,6 +3018,7 @@ async fn media_loop(
                             send_request_audio2video(&core, &sig, &ctx, &snap, &peer, call_id, 1).await;
                         }
                         video_active.store(true, Ordering::Relaxed);
+                        peer_video_expected.store(true, Ordering::Relaxed);
                         transport.send_pli();
                         emit(&core, json!({
                             "state": "connected",

@@ -3,7 +3,7 @@
 //! Chỉ dùng khi hai bên đã bật video (`callType=1` trong offer/answer). Nếu
 //! không có `ffmpeg` hoặc camera thì chỉ log rồi tiếp tục gọi thoại.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -759,11 +759,13 @@ fn video_pipe_with_id(
     // Ưu tiên `LiveVideoDecoder` FFI (`libavcodec` + `libswscale`, 0-frame buffering,
     // an toàn stride 64-byte cho mobile dọc 360x640, tự chuyển H.264 ↔ HEVC).
     if let Ok(initial_dec) = LiveVideoDecoder::new(false) {
-        let (tx, rx) = sync_channel::<(Vec<u8>, bool)>(16);
+        let (tx, rx) = sync_channel::<(Vec<u8>, bool)>(32);
+        // 1-1 / share màn hình giải mã tới Full HD 1920px để chữ sắc nét;
+        // gọi nhóm nhiều ô giữ 960px để tiết kiệm CPU/VRAM.
+        let max_dim: u32 = if extra.is_some() { 960 } else { 1920 };
         std::thread::spawn(move || {
             let mut dec = initial_dec;
             let mut last = Instant::now() - Duration::from_secs(1);
-            let mut seq: u64 = 0;
             while !stop.load(Ordering::Relaxed) {
                 let Ok((annexb, hevc)) = rx.recv_timeout(Duration::from_millis(200)) else {
                     if stop.load(Ordering::Relaxed) {
@@ -776,7 +778,7 @@ fn video_pipe_with_id(
                         dec = next;
                     }
                 }
-                let Some(df) = dec.decode_rgba_scaled(&annexb, 960) else {
+                let Some(df) = dec.decode_rgba_scaled(&annexb, max_dim) else {
                     continue;
                 };
                 // Giới hạn ~30 fps (33ms) — trên Linux lưu thẳng RGB 0ms, không nén JPEG.
@@ -942,6 +944,9 @@ pub struct H264Assembler {
     last_hevc_sps: Vec<u8>,
     last_hevc_pps: Vec<u8>,
     last_emitted_idx: Option<u64>,
+    /// Các `ext_seq` đã xác nhận là gói `PT 100` (stats/probe) dùng chung không gian seq video,
+    /// giúp `is_contiguous` không vứt nguyên khung share màn hình lớn khi `PT 100` xen giữa.
+    skipped_seqs: BTreeSet<u64>,
 }
 
 #[derive(Default)]
@@ -981,6 +986,44 @@ fn has_valid_fragment_end(first: &[u8], last: &[u8]) -> bool {
 }
 
 impl H264Assembler {
+    /// Ghi nhận 1 `ext_seq` thuộc gói non-media (`PT 100`) xen trong không gian `video_seq`.
+    pub fn note_skipped_seq(&mut self, idx: u64) {
+        self.skipped_seqs.insert(idx);
+        while self.skipped_seqs.len() > 256 {
+            let Some(&oldest) = self.skipped_seqs.iter().next() else {
+                break;
+            };
+            self.skipped_seqs.remove(&oldest);
+        }
+    }
+
+    /// Xoá buffer khung hình đang ghép dở (khi đối phương bật/tắt share màn hình hoặc đổi luồng).
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.last_ts = None;
+        self.last_emitted_idx = None;
+        self.skipped_seqs.clear();
+    }
+
+    fn is_unit_contiguous(&self, u: &PendingUnit) -> bool {
+        let Some(&min_i) = u.packets.keys().next() else {
+            return false;
+        };
+        let Some(&max_i) = u.packets.keys().next_back() else {
+            return false;
+        };
+        let span = max_i.saturating_sub(min_i) + 1;
+        let len = u.packets.len() as u64;
+        if span == len {
+            return true;
+        }
+        let missing = span.saturating_sub(len);
+        if missing > 8 || self.skipped_seqs.is_empty() {
+            return false;
+        }
+        (min_i..=max_i).all(|s| u.packets.contains_key(&s) || self.skipped_seqs.contains(&s))
+    }
+
     pub fn push(&mut self, pkt: RtpPacket, roc: u32) -> (Vec<VideoFrame>, bool) {
         let (out, gap, _) = self.push_with_loss(pkt, roc);
         (out, gap)
@@ -1026,8 +1069,7 @@ impl H264Assembler {
                         return None;
                     }
                     let min_i = *u.packets.keys().next()?;
-                    let max_i = *u.packets.keys().next_back()?;
-                    let contiguous = (max_i - min_i + 1) == u.packets.len() as u64;
+                    let contiguous = self.is_unit_contiguous(u);
                     let first = u.packets.values().next()?;
                     let last = u.packets.values().next_back()?;
                     if contiguous
@@ -1109,7 +1151,7 @@ impl H264Assembler {
     fn assemble(&mut self, unit: PendingUnit, complete: bool) -> Option<(Option<VideoFrame>, bool)> {
         let min_i = *unit.packets.keys().next()?;
         let max_i = *unit.packets.keys().next_back()?;
-        let contiguous = (max_i - min_i + 1) == unit.packets.len() as u64;
+        let contiguous = self.is_unit_contiguous(&unit);
         let first = unit.packets.values().next()?;
         let last = unit.packets.values().next_back()?;
         let is_hevc = matches!(first.payload_type, PT_HEVC | PT_HEVC_PARAM);
@@ -1479,5 +1521,41 @@ mod tests {
         // Camera thực tế chạy 10 fps (cách 100ms) → giữ nguyên wall-clock, không ép về 50ms.
         let t2 = smooth_capture_us(Some(t1), 215_000, step);
         assert_eq!(t2, 215_000);
+    }
+
+    #[test]
+    fn h264_assembler_handles_interleaved_pt100_skipped_seq() {
+        let mut asm = H264Assembler::default();
+        let p1 = RtpPacket {
+            payload_type: 97,
+            marker: false,
+            seq: 100,
+            timestamp: 90_000,
+            ssrc: 2002,
+            ext_counter: 1,
+            payload: vec![0x1c, 0x80, 0x00, 0x00, 0x00, 0x01, 0x41, 0x9a],
+        };
+        let (out1, _) = asm.push(p1, 0);
+        assert!(out1.is_empty());
+
+        // Gói PT=100 xen giữa ở seq=101:
+        asm.note_skipped_seq(101);
+
+        let p2 = RtpPacket {
+            payload_type: 97,
+            marker: true,
+            seq: 102,
+            timestamp: 90_000,
+            ssrc: 2002,
+            ext_counter: 3,
+            payload: vec![0x1c, 0x40, 0xaa, 0xbb],
+        };
+        let (out2, gap2) = asm.push(p2, 0);
+        assert_eq!(out2.len(), 1, "khung có PT=100 xen giữa vẫn phải ghép đủ thay vì bị vứt");
+        assert!(!gap2);
+        assert_eq!(
+            out2[0].annexb,
+            vec![0x00, 0x00, 0x00, 0x01, 0x41, 0x9a, 0xaa, 0xbb]
+        );
     }
 }

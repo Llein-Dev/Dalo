@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, BoxShadow, ElementId, Entity, FontWeight, Hsla, ImageSource,
-    MouseButton, ObjectFit, SharedString, Window, div, img, point, px,
+    AnyElement, App, AsyncApp, Background, BoxShadow, ElementId, Entity, FontWeight, Hsla,
+    ImageSource, MouseButton, ObjectFit, SharedString, Window, div, img, linear_color_stop,
+    linear_gradient, point, px,
 };
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
@@ -53,6 +54,16 @@ fn file_disk_checked() -> &'static RwLock<HashSet<String>> {
 
 fn poll_fetched_once() -> &'static RwLock<HashSet<i64>> {
     static SET: OnceLock<RwLock<HashSet<i64>>> = OnceLock::new();
+    SET.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn bankcard_cache() -> &'static RwLock<HashMap<String, Option<BankCardInfo>>> {
+    static MAP: OnceLock<RwLock<HashMap<String, Option<BankCardInfo>>>> = OnceLock::new();
+    MAP.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn bankcard_inflight() -> &'static RwLock<HashSet<String>> {
+    static SET: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| RwLock::new(HashSet::new()))
 }
 
@@ -363,6 +374,147 @@ const VN_BANKS: &[(&str, &str, &str, &[&str])] = &[
     ("963388", "TIMO", "Timo Digital Bank", &["timo"]),
 ];
 
+fn lookup_bank_by_bin(bin: &str) -> Option<(&'static str, &'static str)> {
+    let b = bin.trim();
+    VN_BANKS
+        .iter()
+        .find(|&&(code, _, _, _)| code == b)
+        .map(|&(_, short, full, _)| (short, full))
+}
+
+fn decode_basic_html_entities(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_string()
+}
+
+/// Giải mã HTML template `zinstant.bankcard` (Zalo PC/Mobile) thành [`BankCardInfo`].
+pub fn parse_bankcard_html(html: &str) -> Option<BankCardInfo> {
+    let extract_by_marker = |needle: &str| -> String {
+        let Some(pos) = html.find(needle) else {
+            return String::new();
+        };
+        let after = &html[pos + needle.len()..];
+        let Some(gt) = after.find('>') else {
+            return String::new();
+        };
+        let rest = &after[gt + 1..];
+        let end = rest.find('<').unwrap_or(rest.len());
+        decode_basic_html_entities(&rest[..end])
+    };
+    let bin = extract_by_marker("id=\"bank_bin\"");
+    let number = extract_by_marker("number_text");
+    let mut name = extract_by_marker("bank_info");
+    if name.is_empty() {
+        name = extract_by_marker("normal_text");
+    }
+    let mut holder = extract_by_marker("account_name");
+    if holder.is_empty() {
+        holder = extract_by_marker("owner_name");
+    }
+    if holder.is_empty() {
+        holder = extract_by_marker("holder_name");
+    }
+    if !bin.is_empty() || !number.is_empty() {
+        let (short, fallback_name) =
+            lookup_bank_by_bin(&bin).unwrap_or(("BANK", tr("Ngân hàng", "Bank")));
+        let bank_name = if name.is_empty() {
+            fallback_name.to_string()
+        } else {
+            name
+        };
+        return Some(BankCardInfo {
+            bin,
+            short_name: short.to_string(),
+            bank_name,
+            account_no: number,
+            holder,
+        });
+    }
+    // Fallback cuối: nếu template đổi tên class, trích text trần để nhận diện cú pháp ngân hàng.
+    let mut plain = String::with_capacity(html.len().min(512));
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => {
+                in_tag = true;
+                plain.push('\n');
+            }
+            '>' => in_tag = false,
+            _ if !in_tag => plain.push(ch),
+            _ => {}
+        }
+        if plain.len() >= 512 {
+            break;
+        }
+    }
+    parse_bank_syntax(&decode_basic_html_entities(&plain))
+}
+
+#[derive(Clone)]
+enum BankCardLoad {
+    Loading,
+    Ready(BankCardInfo),
+    Failed,
+}
+
+fn resolve_bankcard_for_store(
+    store: &Entity<AppStore>,
+    data_url: &str,
+    cx: &mut App,
+) -> BankCardLoad {
+    let url = data_url.trim();
+    if url.is_empty() {
+        return BankCardLoad::Failed;
+    }
+    if let Ok(cache) = bankcard_cache().read() {
+        if let Some(entry) = cache.get(url) {
+            return match entry {
+                Some(info) => BankCardLoad::Ready(info.clone()),
+                None => BankCardLoad::Failed,
+            };
+        }
+    }
+    let should_spawn = bankcard_inflight()
+        .write()
+        .map(|mut set| set.insert(url.to_string()))
+        .unwrap_or(false);
+    if should_spawn {
+        let url_bg = url.to_string();
+        let url_key = url.to_string();
+        let weak = store.downgrade();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let parsed = spawn_bg(async move {
+                let html =
+                    zalo_app::rich::fetch_zinstant_payload(&url_bg, &api::rich_cache_dir())
+                        .await
+                        .ok()?;
+                parse_bankcard_html(&html)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Ok(mut cache) = bankcard_cache().write() {
+                if cache.len() >= 128 {
+                    cache.clear();
+                }
+                cache.insert(url_key.clone(), parsed);
+            }
+            if let Ok(mut set) = bankcard_inflight().write() {
+                set.remove(&url_key);
+            }
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+    }
+    BankCardLoad::Loading
+}
+
 /// Nhận diện cú pháp tài khoản ngân hàng Việt Nam trong tin text.
 pub fn parse_bank_syntax(text: &str) -> Option<BankCardInfo> {
     let trimmed = text.trim();
@@ -459,16 +611,33 @@ pub fn decor_class_of(raw: &str) -> Option<&'static str> {
 
 fn decor_accent_color(cls: &str) -> Hsla {
     if cls.ends_with("deco-0") {
-        hex(0x3b82f6)
-    } else if cls.ends_with("deco-1") {
         hex(0xec4899)
-    } else if cls.ends_with("deco-2") {
+    } else if cls.ends_with("deco-1") {
         hex(0x10b981)
-    } else if cls.ends_with("deco-3") {
+    } else if cls.ends_with("deco-2") {
         hex(0xf59e0b)
-    } else {
+    } else if cls.ends_with("deco-3") {
         hex(0x8b5cf6)
+    } else {
+        hex(0x38bdf8)
     }
+}
+
+/// Nền gradient kiểu chữ (`decorInfo` / Typo Zalo) khớp `.msg-decor.deco-0..4` trên `main`.
+fn decor_bubble_background(cls: &str, is_dark: bool) -> Background {
+    let alpha = if is_dark { 0.28 } else { 0.16 };
+    let (c1, c2) = if cls.ends_with("deco-0") {
+        (hexa(0xff729f, alpha), hexa(0x7289ff, alpha))
+    } else if cls.ends_with("deco-1") {
+        (hexa(0x2ecc71, alpha), hexa(0x22a6f2, alpha))
+    } else if cls.ends_with("deco-2") {
+        (hexa(0xffb347, alpha), hexa(0xff6384, alpha))
+    } else if cls.ends_with("deco-3") {
+        (hexa(0xa46cff, alpha), hexa(0x409eff, alpha))
+    } else {
+        (hexa(0x38bdf8, alpha), hexa(0x6366f1, alpha))
+    };
+    linear_gradient(135.0, linear_color_stop(c1, 0.0), linear_color_stop(c2, 1.0))
 }
 
 fn urlencoding(s: &str) -> String {
@@ -1274,18 +1443,21 @@ pub fn render_message_row(
                 footer = footer.child(render_tick(&msg, pal));
             }
 
-            // Nền bong bóng (khớp 1:1 main:assets/app.css: incoming `pal.surface2`, outgoing `pal.mine`)
+            // Nền bong bóng (khớp 1:1 main:assets/app.css: incoming `pal.surface2`, outgoing `pal.mine`,
+            // và nền gradient nổi bật cho tin Kiểu chữ `decorInfo`).
             let decor_cls = if !is_recalled && !is_sticker_row && !is_poll && !is_media_only {
                 decor_class_of(&msg.raw)
             } else {
                 None
             };
-            let bubble_bg = if is_sticker_row || is_poll || is_media_only {
-                gpui::transparent_black()
+            let bubble_bg: Background = if is_sticker_row || is_poll || is_media_only {
+                gpui::transparent_black().into()
+            } else if let Some(dc) = decor_cls {
+                decor_bubble_background(dc, pal.is_dark)
             } else if *mine {
-                pal.mine
+                pal.mine.into()
             } else {
-                pal.surface2
+                pal.surface2.into()
             };
             let bubble_border = if is_flashing {
                 pal.accent2
@@ -2055,7 +2227,17 @@ fn render_bubble_body(
         match att.kind.as_str() {
             "image" | "gif" | "video" => {
                 let caption = api::photo_caption_of(msg);
-                return render_media_bubble(store, msg, att, &caption, bubble_max_w, pal, font_px, cx);
+                return render_media_bubble(
+                    store,
+                    msg,
+                    att,
+                    &caption,
+                    bubble_max_w,
+                    pal,
+                    lang,
+                    font_px,
+                    cx,
+                );
             }
             "file" => {
                 return render_file_bubble(store, idx, msg, att, inner_text_max_w, pal, lang, cx);
@@ -2117,7 +2299,10 @@ fn render_bubble_body(
                 }
             }
             "contact" => {
-                return render_contact_bubble(store, att, pal, lang, cx);
+                return render_contact_bubble(store, msg, att, pal, lang, cx);
+            }
+            "bank" => {
+                return render_zinstant_bank_bubble(store, att, pal, lang, cx);
             }
             "call" => {
                 return render_call_bubble(store, msg, att, is_group, pal, lang);
@@ -2142,18 +2327,25 @@ fn render_bubble_body(
         msg.text.clone()
     };
 
+    let decor_active = decor_class_of(&msg.raw).is_some();
+    let eff_font_px = if decor_active {
+        (font_px + 2.5).min(20.0)
+    } else {
+        font_px
+    };
     let mut col = div()
         .max_w(px(inner_text_max_w))
         .min_w(px(0.0))
         .flex()
         .flex_col()
-        .gap(px(4.0));
+        .gap(px(4.0))
+        .when(decor_active, |el| el.font_weight(FontWeight::SEMIBOLD));
     col = col.child(render_mention_rich_text(
         store,
         &text,
         &msg.mentions,
         members,
-        font_px,
+        eff_font_px,
         inner_text_max_w,
         pal.text,
         pal,
@@ -2355,12 +2547,14 @@ fn render_media_bubble(
     caption: &str,
     bubble_max_w: f32,
     pal: Palette,
+    lang: Lang,
     font_px: f32,
     cx: &mut App,
 ) -> AnyElement {
     let ms = m::media_src(&att.kind, &att.thumb, &att.url, &att.href);
     let is_video = att.kind == "video" || ms.video;
     let is_gif = att.kind == "gif";
+    let is_doodle = msg.kind == "chat.doodle";
     let thumb_url = if is_video && !ms.poster.is_empty() {
         ms.poster.clone()
     } else if !ms.preview.is_empty() {
@@ -2401,6 +2595,7 @@ fn render_media_bubble(
         .or(raw_dims);
     let is_hd = !is_video
         && !is_gif
+        && !is_doodle
         && raw_dims
             .or(natural_dims)
             .is_some_and(|(dw, dh)| dw >= 1200 || dh >= 1200);
@@ -2415,15 +2610,39 @@ fn render_media_bubble(
     let r_bot = if has_caption { px(0.0) } else { px(13.0) };
 
     let img_body: AnyElement = if let Some(arc_img) = loaded_img {
-        img(ImageSource::Render(arc_img))
-            .w(px(w))
-            .h(px(h))
-            .rounded_tl(r_top)
-            .rounded_tr(r_top)
-            .rounded_bl(r_bot)
-            .rounded_br(r_bot)
-            .object_fit(ObjectFit::Cover)
-            .into_any_element()
+        if is_doodle {
+            // Hình vẽ tay (PNG nền trong suốt): lót nền giấy trắng + Contain để nét vẽ đen
+            // luôn rõ nét ở Dark mode và không bị cắt mất mép nét vẽ.
+            div()
+                .w(px(w))
+                .h(px(h))
+                .p(px(6.0))
+                .rounded_tl(r_top)
+                .rounded_tr(r_top)
+                .rounded_bl(r_bot)
+                .rounded_br(r_bot)
+                .bg(hex(0xffffff))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(ImageSource::Render(arc_img))
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        } else {
+            img(ImageSource::Render(arc_img))
+                .w(px(w))
+                .h(px(h))
+                .rounded_tl(r_top)
+                .rounded_tr(r_top)
+                .rounded_bl(r_bot)
+                .rounded_br(r_bot)
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        }
     } else {
         div()
             .w(px(w))
@@ -2432,7 +2651,7 @@ fn render_media_bubble(
             .rounded_tr(r_top)
             .rounded_bl(r_bot)
             .rounded_br(r_bot)
-            .bg(pal.surface2)
+            .bg(if is_doodle { hex(0xf8fafc) } else { pal.surface2 })
             .flex()
             .items_center()
             .justify_center()
@@ -2519,7 +2738,7 @@ fn render_media_bubble(
                 .bg(gpui::transparent_black())
                 .hover(|s| s.bg(hexa(0x000000, 0.12))),
         );
-        if is_gif || is_hd {
+        if is_gif || is_hd || is_doodle {
             stage = stage.child(
                 div()
                     .absolute()
@@ -2532,7 +2751,13 @@ fn render_media_bubble(
                     .text_size(px(10.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hex(0xffffff))
-                    .child(if is_gif { "GIF" } else { "HD" }),
+                    .child(if is_gif {
+                        "GIF"
+                    } else if is_doodle {
+                        t(lang, "Vẽ tay", "Doodle")
+                    } else {
+                        "HD"
+                    }),
             );
         }
     }
@@ -3527,6 +3752,7 @@ fn render_location_bubble(
 
 fn render_contact_bubble(
     store: &Entity<AppStore>,
+    msg: &api::Message,
     att: &api::Attachment,
     pal: Palette,
     lang: Lang,
@@ -3536,13 +3762,51 @@ fn render_contact_bubble(
     let uid = att.href.trim().to_string();
     let qr_url = att.url.trim().to_string();
     let name = att.title.clone();
-    let seed = hash_u64(&format!("{}-{}-{}", name, uid, phone));
+    let has_uid = !uid.is_empty() && uid != "0";
+    let caption = {
+        let c = msg.text.trim();
+        if !c.is_empty()
+            && !is_placeholder_text(c)
+            && c != name.trim()
+            && c != "[Danh thiếp]"
+            && c != "Danh thiếp"
+        {
+            c.to_string()
+        } else {
+            String::new()
+        }
+    };
+    let seed = hash_u64(&format!("{}-{}-{}-{}", msg.id, name, uid, phone));
 
-    let mut top = div()
+    let st_prof = store.clone();
+    let uid_prof = uid.clone();
+    let name_prof = name.clone();
+    let thumb_prof = att.thumb.clone();
+    let person_head = div()
+        .id(ElementId::Name(SharedString::from(format!("vc-hd-{seed:x}"))))
+        .flex_1()
+        .min_w(px(0.0))
         .flex()
         .items_center()
         .gap(px(10.0))
-        .child(render_avatar(store, &att.thumb, &name, 44.0, false, pal, cx))
+        .when(has_uid, |el| {
+            el.cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    social_actions::open_person_card(
+                        st_prof.clone(),
+                        api::GroupMember {
+                            uid: uid_prof.clone(),
+                            name: name_prof.clone(),
+                            avatar: thumb_prof.clone(),
+                            ..Default::default()
+                        },
+                        cx,
+                    );
+                })
+        })
+        .child(render_avatar(store, &att.thumb, &name, 46.0, false, pal, cx))
         .child(
             div()
                 .flex_1()
@@ -3579,6 +3843,8 @@ fn render_contact_bubble(
                 }),
         );
 
+    let mut top = div().flex().items_center().gap(px(10.0)).child(person_head);
+
     if !qr_url.is_empty() {
         let st_qr = store.clone();
         let q = qr_url.clone();
@@ -3586,8 +3852,16 @@ fn render_contact_bubble(
             div()
                 .id(ElementId::Name(SharedString::from(format!("vc-qr-{seed:x}"))))
                 .cursor_pointer()
-                .rounded(px(6.0))
-                .overflow_hidden()
+                .rounded(px(7.0))
+                .bg(hex(0xffffff))
+                .p(px(3.0))
+                .border_1()
+                .border_color(hexa(0x0f172a, 0.08))
+                .flex_shrink_0()
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Xem mã QR danh thiếp", "View contact QR code"))
+                        .build(window, cx)
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -3597,92 +3871,218 @@ fn render_contact_bubble(
                         cx,
                     );
                 })
-                .child(render_async_img(store, &qr_url, 96, 0, 46.0, 46.0, 6.0, pal, cx)),
+                .child(render_async_img(store, &qr_url, 128, 0, 56.0, 56.0, 4.0, pal, cx)),
         );
     }
 
-    let mut acts = div()
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .pt(px(8.0))
-        .border_t_1()
-        .border_color(pal.border);
-
-    if !phone.is_empty() {
-        let st_cp = store.clone();
-        let p = phone;
-        acts = acts.child(
-            div()
-                .id(ElementId::Name(SharedString::from(format!("vc-cp-{seed:x}"))))
-                .flex_1()
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(pal.surface2)
-                .border_1()
-                .border_color(pal.border)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(5.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.text)
-                .cursor_pointer()
-                .hover(move |s| s.bg(pal.surface3))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    chat_actions::copy_text(st_cp.clone(), p.clone(), cx);
-                })
-                .child(icon(IconKind::Copy, 12.0, pal.text2))
-                .child(t(lang, "Sao chép SĐT", "Copy phone")),
-        );
-    }
-
-    if !uid.is_empty() && uid != "0" {
-        let st_chat = store.clone();
-        let target = uid;
-        acts = acts.child(
-            div()
-                .id(ElementId::Name(SharedString::from(format!("vc-msg-{seed:x}"))))
-                .flex_1()
-                .py(px(6.0))
-                .rounded(px(8.0))
-                .bg(pal.accent)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(5.0))
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(pal.accent_ink)
-                .cursor_pointer()
-                .hover(move |s| s.bg(pal.accent2))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    chat_actions::open_direct_chat(st_chat.clone(), target.clone(), cx);
-                })
-                .child(icon(IconKind::Chat, 12.0, pal.accent_ink))
-                .child(t(lang, "Nhắn tin", "Message")),
-        );
-    }
-
-    div()
-        .w(px(278.0))
+    let mut wrap = div()
+        .w(px(292.0))
         .max_w_full()
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .child(top)
-        .child(acts)
-        .into_any_element()
+        .child(top);
+
+    if !caption.is_empty() {
+        wrap = wrap.child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.text2)
+                .child(caption),
+        );
+    }
+
+    if !phone.is_empty() || has_uid {
+        let mut acts = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .pt(px(8.0))
+            .border_t_1()
+            .border_color(pal.border);
+
+        if !phone.is_empty() {
+            let st_cp = store.clone();
+            let p = phone;
+            acts = acts.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("vc-cp-{seed:x}"))))
+                    .flex_1()
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        chat_actions::copy_text(st_cp.clone(), p.clone(), cx);
+                    })
+                    .child(icon(IconKind::Copy, 12.0, pal.text2))
+                    .child(t(lang, "Sao chép SĐT", "Copy phone")),
+            );
+        }
+
+        if has_uid {
+            let st_chat = store.clone();
+            let target = uid;
+            acts = acts.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!("vc-msg-{seed:x}"))))
+                    .flex_1()
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(5.0))
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.accent_ink)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.accent2))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        chat_actions::open_direct_chat(st_chat.clone(), target.clone(), cx);
+                    })
+                    .child(icon(IconKind::Chat, 12.0, pal.accent_ink))
+                    .child(t(lang, "Nhắn tin", "Message")),
+            );
+        }
+
+        wrap = wrap.child(acts);
+    }
+
+    wrap.into_any_element()
 }
 
 // ---------------------------------------------------------------------------
-// Bank Card Bubble (VietQR)
+// Bank Card Bubble (ZInstant `zinstant.bankcard` + VietQR từ text)
 // ---------------------------------------------------------------------------
+
+fn render_zinstant_bank_bubble(
+    store: &Entity<AppStore>,
+    att: &api::Attachment,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let fallback_parsed = parse_bank_syntax(&att.detail);
+    match resolve_bankcard_for_store(store, &att.url, cx) {
+        BankCardLoad::Ready(info) => render_bank_card(store, &info, pal, lang, cx),
+        BankCardLoad::Loading => {
+            if let Some(info) = fallback_parsed {
+                return render_bank_card(store, &info, pal, lang, cx);
+            }
+            div()
+                .w(px(286.0))
+                .max_w_full()
+                .p(px(10.0))
+                .rounded(px(11.0))
+                .bg(if pal.is_dark {
+                    hexa(0x0b1628, 0.72)
+                } else {
+                    hex(0xeff6ff)
+                })
+                .border_1()
+                .border_color(hexa(0x0068ff, if pal.is_dark { 0.30 } else { 0.22 }))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .size(px(34.0))
+                        .rounded(px(8.0))
+                        .bg(pal.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.accent_fg)
+                        .child("QR"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(t(lang, "Tài khoản ngân hàng", "Bank account")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(pal.muted)
+                                .child(t(
+                                    lang,
+                                    "Đang tải thông tin chuyển khoản…",
+                                    "Loading transfer details…",
+                                )),
+                        ),
+                )
+                .into_any_element()
+        }
+        BankCardLoad::Failed => {
+            if let Some(info) = fallback_parsed {
+                return render_bank_card(store, &info, pal, lang, cx);
+            }
+            let detail_txt = if !att.detail.trim().is_empty() {
+                att.detail.trim().to_string()
+            } else {
+                t(
+                    lang,
+                    "Không tải được thẻ tài khoản (đã hết hạn hoặc lỗi mạng)",
+                    "Could not load bank card details",
+                )
+                .to_string()
+            };
+            div()
+                .w(px(286.0))
+                .max_w_full()
+                .p(px(10.0))
+                .rounded(px(11.0))
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.border_strong)
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .child(t(lang, "Tài khoản ngân hàng", "Bank account")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .child(detail_txt),
+                )
+                .into_any_element()
+        }
+    }
+}
 
 fn render_bank_card(
     store: &Entity<AppStore>,
@@ -3692,23 +4092,73 @@ fn render_bank_card(
     cx: &mut App,
 ) -> AnyElement {
     let qr_url = bank.vietqr_url();
-    let seed = hash_u64(&format!("{}-{}", bank.bin, bank.account_no));
+    let seed = hash_u64(&format!("{}-{}-{}", bank.bin, bank.account_no, bank.holder));
     let st_cp = store.clone();
+    let st_cp_all = store.clone();
     let acc_copy = bank.account_no.clone();
+    let full_copy = if bank.holder.trim().is_empty() {
+        format!("{} {}", bank.short_name, bank.account_no)
+    } else {
+        format!("{} {} - {}", bank.short_name, bank.account_no, bank.holder.trim())
+    };
 
-    let mut row = div()
-        .mt(px(4.0))
-        .p(px(10.0))
-        .rounded(px(11.0))
-        .bg(if pal.is_dark {
-            hexa(0x0b0f17, 0.65)
-        } else {
-            pal.surface2
-        })
-        .border_1()
-        .border_color(pal.border_strong)
+    let card_bg = if pal.is_dark {
+        linear_gradient(
+            150.0,
+            linear_color_stop(hexa(0x0c1b33, 0.92), 0.0),
+            linear_color_stop(hexa(0x0a1324, 0.96), 1.0),
+        )
+    } else {
+        linear_gradient(
+            150.0,
+            linear_color_stop(hex(0xeff6ff), 0.0),
+            linear_color_stop(hex(0xe0eeff), 1.0),
+        )
+    };
+
+    let head = div()
         .flex()
         .items_center()
+        .gap(px(8.0))
+        .child(
+            div()
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .bg(pal.accent)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(pal.accent_ink)
+                .flex_shrink_0()
+                .child(bank.short_name.clone()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .truncate()
+                        .child(bank.bank_name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(pal.muted)
+                        .child(t(lang, "Chuyển khoản nhanh VietQR", "VietQR Quick Transfer")),
+                ),
+        );
+
+    let mut body = div()
+        .flex()
+        .items_center()
+        .justify_between()
         .gap(px(10.0))
         .child(
             div()
@@ -3716,84 +4166,50 @@ fn render_bank_card(
                 .min_w(px(0.0))
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(2.5))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(5.0))
-                                .bg(pal.accent_soft)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(pal.accent_fg)
-                                .child(bank.short_name.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text2)
-                                .truncate()
-                                .child(bank.bank_name.clone()),
-                        ),
+                        .text_size(px(10.5))
+                        .text_color(pal.muted)
+                        .child(t(lang, "Số tài khoản", "Account number")),
                 )
                 .child(
                     div()
-                        .text_size(px(14.5))
+                        .text_size(px(15.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(pal.text)
                         .child(bank.account_no.clone()),
                 )
-                .when(!bank.holder.is_empty(), |el| {
+                .when(!bank.holder.trim().is_empty(), |el| {
                     el.child(
                         div()
                             .text_size(px(11.5))
-                            .text_color(pal.muted)
-                            .child(bank.holder.clone()),
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text2)
+                            .truncate()
+                            .child(bank.holder.trim().to_string()),
                     )
-                })
-                .child(
-                    div()
-                        .id(ElementId::Name(SharedString::from(format!("bnk-cp-{seed:x}"))))
-                        .mt(px(3.0))
-                        .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded(px(7.0))
-                        .bg(pal.surface3)
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(pal.text)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(pal.accent_soft))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            chat_actions::copy_text(st_cp.clone(), acc_copy.clone(), cx);
-                        })
-                        .child(icon(IconKind::Copy, 11.5, pal.text2))
-                        .child(t(lang, "Sao chép STK", "Copy account")),
-                ),
+                }),
         );
 
     if !qr_url.is_empty() {
         let st_lb = store.clone();
         let q = qr_url.clone();
-        row = row.child(
+        body = body.child(
             div()
                 .id(ElementId::Name(SharedString::from(format!("bnk-qr-{seed:x}"))))
                 .cursor_pointer()
                 .rounded(px(8.0))
                 .overflow_hidden()
                 .bg(hex(0xffffff))
-                .p(px(3.0))
+                .p(px(4.0))
+                .border_1()
+                .border_color(hexa(0x0f172a, 0.08))
+                .flex_shrink_0()
+                .tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Phóng to mã VietQR để quét", "Enlarge VietQR to scan"))
+                        .build(window, cx)
+                })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -3803,11 +4219,89 @@ fn render_bank_card(
                         cx,
                     );
                 })
-                .child(render_async_img(store, &qr_url, 120, 0, 68.0, 68.0, 6.0, pal, cx)),
+                .child(render_async_img(store, &qr_url, 180, 0, 82.0, 82.0, 5.0, pal, cx)),
         );
     }
 
-    row.into_any_element()
+    let acts = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .pt(px(7.0))
+        .border_t_1()
+        .border_color(hexa(0x0068ff, if pal.is_dark { 0.22 } else { 0.16 }))
+        .child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("bnk-cp-{seed:x}"))))
+                .flex_1()
+                .py(px(5.5))
+                .px(px(8.0))
+                .rounded(px(7.5))
+                .bg(pal.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.accent_ink)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::copy_text(st_cp.clone(), acc_copy.clone(), cx);
+                })
+                .child(icon(IconKind::Copy, 11.5, pal.accent_ink))
+                .child(t(lang, "Chép STK", "Copy account")),
+        )
+        .child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!("bnk-cpa-{seed:x}"))))
+                .flex_1()
+                .py(px(5.5))
+                .px(px(8.0))
+                .rounded(px(7.5))
+                .bg(if pal.is_dark {
+                    hexa(0xffffff, 0.08)
+                } else {
+                    hexa(0xffffff, 0.85)
+                })
+                .border_1()
+                .border_color(hexa(0x0068ff, if pal.is_dark { 0.24 } else { 0.18 }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(5.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent_soft))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::copy_text(st_cp_all.clone(), full_copy.clone(), cx);
+                })
+                .child(t(lang, "Chép tất cả", "Copy all")),
+        );
+
+    div()
+        .w(px(300.0))
+        .max_w_full()
+        .mt(px(2.0))
+        .p(px(11.0))
+        .rounded(px(12.0))
+        .bg(card_bg)
+        .border_1()
+        .border_color(hexa(0x0068ff, if pal.is_dark { 0.32 } else { 0.24 }))
+        .flex()
+        .flex_col()
+        .gap(px(8.0))
+        .child(head)
+        .child(body)
+        .child(acts)
+        .into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -4701,6 +5195,131 @@ fn render_system_note(
 // ZStyle / RTF Document (`m.rtf`)
 // ---------------------------------------------------------------------------
 
+fn extract_card_bg_gradient(bg: &str) -> Option<Background> {
+    let low = bg.to_ascii_lowercase();
+    if low.starts_with("linear-gradient(") {
+        let mut colors: Vec<Hsla> = Vec::new();
+        for tok in bg.split(|c: char| matches!(c, '(' | ')' | ',' | ' ')) {
+            let t = tok.trim();
+            if t.starts_with('#') {
+                if let Some(c) = parse_hex_color(t) {
+                    colors.push(c);
+                }
+            }
+        }
+        if colors.len() >= 2 {
+            return Some(linear_gradient(
+                135.0,
+                linear_color_stop(colors[0], 0.0),
+                linear_color_stop(*colors.last().unwrap(), 1.0),
+            ));
+        }
+    }
+    extract_card_bg_color(bg).map(Into::into)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_rtf_run_into_row(
+    mut row: gpui::Div,
+    store: &Entity<AppStore>,
+    run: &zalo_app::rtf::RtfRun,
+    fsz: f32,
+    fg: Hsla,
+    run_bg: Option<Hsla>,
+    pal: Palette,
+    seed: u64,
+    line_idx: usize,
+    tok_idx: &mut usize,
+    cx: &mut App,
+) -> gpui::Div {
+    let line_h = px((fsz * 1.38).round());
+    let emoji_px = (fsz * 1.24).round().clamp(16.0, 26.0);
+    for part in api::tokenize_emoji(&run.text) {
+        match part {
+            api::EmojiPart::Emoji { pos } => {
+                row = row.child(render_async_emoji_sprite(store, &pos, emoji_px, pal, cx));
+                *tok_idx += 1;
+            }
+            api::EmojiPart::Text(seg) => {
+                for piece in split_urls(&seg) {
+                    match piece {
+                        TextLinkPart::Plain(plain) => {
+                            if plain.is_empty() {
+                                continue;
+                            }
+                            for chunk in plain.split_inclusive(' ') {
+                                let mut el = div()
+                                    .max_w_full()
+                                    .min_w(px(0.0))
+                                    .text_size(px(fsz))
+                                    .line_height(line_h)
+                                    .text_color(fg);
+                                if run.bold {
+                                    el = el.font_weight(FontWeight::BOLD);
+                                }
+                                if run.italic {
+                                    el = el.italic();
+                                }
+                                if run.underline {
+                                    el = el.underline();
+                                }
+                                if run.strike {
+                                    el = el.line_through();
+                                }
+                                if let Some(bg) = run_bg {
+                                    el = el.px(px(2.5)).rounded(px(4.0)).bg(bg);
+                                }
+                                row = row.child(el.child(chunk.to_string()));
+                            }
+                        }
+                        TextLinkPart::Url(url) => {
+                            let link_fg = pal.accent_fg;
+                            let link_hover_bg = pal.accent_soft;
+                            for (ci, uchunk) in split_url_wrap_chunks(url).into_iter().enumerate() {
+                                let url_owned = url.to_string();
+                                let link_id = ElementId::Name(SharedString::from(format!(
+                                    "rtf-lnk-{seed:x}-{line_idx}-{}-{ci}",
+                                    *tok_idx
+                                )));
+                                let mut el = div()
+                                    .id(link_id)
+                                    .max_w_full()
+                                    .min_w(px(0.0))
+                                    .rounded(px(3.0))
+                                    .text_color(link_fg)
+                                    .text_size(px(fsz))
+                                    .line_height(line_h)
+                                    .underline()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(link_hover_bg))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        crate::app::open_external(&url_owned);
+                                    });
+                                if run.bold {
+                                    el = el.font_weight(FontWeight::BOLD);
+                                }
+                                if run.italic {
+                                    el = el.italic();
+                                }
+                                if run.strike {
+                                    el = el.line_through();
+                                }
+                                row = row.child(el.child(uchunk.to_string()));
+                            }
+                        }
+                    }
+                    *tok_idx += 1;
+                }
+            }
+        }
+    }
+    row
+}
+
 fn render_rtf_document(
     store: &Entity<AppStore>,
     doc: &zalo_app::rtf::RtfDocument,
@@ -4710,7 +5329,7 @@ fn render_rtf_document(
     lang: Lang,
     cx: &mut App,
 ) -> AnyElement {
-    let card_bg = doc.card_bg.as_deref().and_then(extract_card_bg_color);
+    let card_bg = doc.card_bg.as_deref().and_then(extract_card_bg_gradient);
     let default_fg = doc
         .card_fg
         .as_deref()
@@ -4723,9 +5342,14 @@ fn render_rtf_document(
             }
         });
 
-    let mut wrap = div().flex().flex_col().gap(px(4.0));
+    let mut wrap = div()
+        .max_w(px(inner_text_max_w))
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.5));
     if let Some(bg) = card_bg {
-        wrap = wrap.p(px(10.0)).rounded(px(11.0)).bg(bg);
+        wrap = wrap.p(px(11.0)).rounded(px(11.0)).bg(bg);
     }
 
     if doc.urgency > 0 {
@@ -4752,18 +5376,36 @@ fn render_rtf_document(
         );
     }
 
+    let seed = {
+        let mut h = DefaultHasher::new();
+        doc.lines.len().hash(&mut h);
+        for l in &doc.lines {
+            for r in &l.runs {
+                r.text.hash(&mut h);
+            }
+        }
+        h.finish()
+    };
+
     let mut ord_counter = 0usize;
-    for line in &doc.lines {
+    for (line_idx, line) in doc.lines.iter().enumerate() {
         if line.list == zalo_app::rtf::RtfListKind::Ordered {
             ord_counter += 1;
         } else {
             ord_counter = 0;
         }
 
+        if line.runs.is_empty() {
+            wrap = wrap.child(div().h(px(8.0)));
+            continue;
+        }
+
         let mut row = div()
             .flex()
             .flex_wrap()
             .items_baseline()
+            .max_w_full()
+            .min_w(px(0.0))
             .pl(px(line.indent as f32));
 
         match line.list {
@@ -4771,8 +5413,9 @@ fn render_rtf_document(
                 row = row.child(
                     div()
                         .pr(px(6.0))
+                        .text_size(px(base_font_px))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(default_fg)
+                        .text_color(pal.accent_fg)
                         .child("•"),
                 );
             }
@@ -4780,19 +5423,16 @@ fn render_rtf_document(
                 row = row.child(
                     div()
                         .pr(px(6.0))
+                        .text_size(px(base_font_px))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(default_fg)
+                        .text_color(pal.accent_fg)
                         .child(format!("{ord_counter}.")),
                 );
             }
             zalo_app::rtf::RtfListKind::None => {}
         }
 
-        if line.runs.is_empty() {
-            wrap = wrap.child(div().h(px(10.0)));
-            continue;
-        }
-
+        let mut tok_idx = 0usize;
         for run in &line.runs {
             let fg = run
                 .color
@@ -4800,31 +5440,20 @@ fn render_rtf_document(
                 .and_then(parse_hex_color)
                 .unwrap_or(default_fg);
             let fsz = run.font_size.map(|s| s as f32).unwrap_or(base_font_px);
-            let mut span = div().text_size(px(fsz)).text_color(fg);
-            if run.bold {
-                span = span.font_weight(FontWeight::BOLD);
-            }
-            if run.italic {
-                span = span.italic();
-            }
-            if run.underline {
-                span = span.underline();
-            }
-            if run.strike {
-                span = span.line_through();
-            }
-            if let Some(bg) = run.bg_color.as_deref().and_then(parse_hex_color) {
-                span = span.px(px(3.0)).rounded(px(4.0)).bg(bg);
-            }
-            row = row.child(span.child(render_bubble_rich_text(
+            let run_bg = run.bg_color.as_deref().and_then(parse_hex_color);
+            row = push_rtf_run_into_row(
+                row,
                 store,
-                &run.text,
+                run,
                 fsz,
-                inner_text_max_w,
                 fg,
+                run_bg,
                 pal,
+                seed,
+                line_idx,
+                &mut tok_idx,
                 cx,
-            )));
+            );
         }
 
         wrap = wrap.child(row);
@@ -5344,4 +5973,30 @@ fn render_mention_rich_text(
     }
 
     col.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bankcard_html_extracts_bin_account_bank_and_holder() {
+        let html = r#"<div class="bank_card"><span id="bank_bin">970436</span><div class="bank_info">Vietcombank</div><div class="number_text">0123456789</div><div class="account_name">NGUYEN VAN A</div></div>"#;
+        let card = parse_bankcard_html(html).expect("bankcard parsed");
+        assert_eq!(card.bin, "970436");
+        assert_eq!(card.short_name, "VCB");
+        assert_eq!(card.bank_name, "Vietcombank");
+        assert_eq!(card.account_no, "0123456789");
+        assert_eq!(card.holder, "NGUYEN VAN A");
+        assert!(card.vietqr_url().contains("970436-0123456789-compact.png"));
+    }
+
+    #[test]
+    fn parse_bankcard_html_falls_back_to_plain_text_bank_syntax() {
+        let html = "<html><body><p>MB Bank</p><p>9988776655</p><p>TRAN VAN B</p></body></html>";
+        let card = parse_bankcard_html(html).expect("fallback syntax parsed");
+        assert_eq!(card.bin, "970422");
+        assert_eq!(card.short_name, "MB");
+        assert_eq!(card.account_no, "9988776655");
+    }
 }

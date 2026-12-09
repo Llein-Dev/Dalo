@@ -8,6 +8,7 @@ use super::transport::ntp_now;
 pub const PT_OPUS: u8 = 112;
 pub const PT_H264: u8 = 97;
 pub const PT_H264_PARAM: u8 = 98;
+pub const PT_VIDEO_STATS: u8 = 100;
 pub const PT_HEVC_PARAM: u8 = 121;
 pub const PT_HEVC: u8 = 122;
 
@@ -559,6 +560,42 @@ fn split_annexb_units(buf: &[u8]) -> Vec<&[u8]> {
         }
     }
     out
+}
+
+/// Trích nhanh 16-bit Transport-Wide CC sequence (`RFC 8285 0xbede`, `ID = 5`, `len = 2`)
+/// trực tiếp từ plaintext RTP header (an toàn trên gói SRTP chưa giải mã, kể cả `PT 100` probe/stats).
+pub fn parse_rtp_twcc_seq(pkt: &[u8]) -> Option<u16> {
+    if pkt.len() < 12 || (pkt[0] >> 6) != 2 || (pkt[0] & 0x10) == 0 {
+        return None;
+    }
+    let hl = 12 + 4 * (pkt[0] & 0x0f) as usize;
+    if pkt.len() < hl + 4 {
+        return None;
+    }
+    let profile = u16::from_be_bytes([pkt[hl], pkt[hl + 1]]);
+    let words = u16::from_be_bytes([pkt[hl + 2], pkt[hl + 3]]) as usize;
+    let ext_end = hl + 4 + 4 * words;
+    if profile != 0xbede || pkt.len() < ext_end {
+        return None;
+    }
+    let mut o = hl + 4;
+    while o < ext_end {
+        let b = pkt[o];
+        if b == 0 {
+            o += 1;
+            continue;
+        }
+        let id = b >> 4;
+        let len = ((b & 0x0f) + 1) as usize;
+        if id == 15 || o + 1 + len > ext_end {
+            break;
+        }
+        if id == 5 && len == 2 {
+            return Some(u16::from_be_bytes([pkt[o + 1], pkt[o + 2]]));
+        }
+        o += 1 + len;
+    }
+    None
 }
 
 pub fn parse_rtp(pkt: &[u8]) -> Result<RtpPacket> {

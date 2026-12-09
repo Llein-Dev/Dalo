@@ -48,6 +48,10 @@ pub struct AppCore {
     last_status: Arc<Mutex<Value>>,
     /// Mốc `typing_start` cuối theo thread (debounce 4s phía gửi).
     typing_last: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    /// Mốc gọi `request_old_messages` gần nhất theo WS cmd (510 = 1:1, 511 = nhóm) để debounce 20s.
+    old_msg_req_last: Arc<Mutex<std::collections::HashMap<u16, std::time::Instant>>>,
+    /// Cooldown đồng bộ nền `/api/group/history` theo nhóm (30s) để tránh gọi lặp mỗi chu kỳ 45s.
+    group_hist_cool: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     /// Kênh gửi lệnh qua WS realtime (cmd, subCmd, body). `None` khi chưa có
     /// kết nối; `request_old_reactions` dùng kênh này để không cần await.
     pub(crate) ws_out:
@@ -105,6 +109,8 @@ impl AppCore {
             qr_generation: Arc::new(AtomicU64::new(0)),
             last_status: Arc::new(Mutex::new(serde_json::json!({"state": "idle"}))),
             typing_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            old_msg_req_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            group_hist_cool: Arc::new(Mutex::new(std::collections::HashMap::new())),
             ws_out: Arc::new(Mutex::new(None)),
             live_started: Arc::new(AtomicBool::new(false)),
             live_generation: Arc::new(AtomicU64::new(0)),
@@ -152,6 +158,12 @@ impl AppCore {
             m.clear();
         }
         if let Ok(mut m) = self.typing_last.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.old_msg_req_last.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.group_hist_cool.lock() {
             m.clear();
         }
         self.board_migrated.store(false, Ordering::SeqCst);
@@ -207,6 +219,23 @@ impl AppCore {
     /// backfill nữa vì tên đã persist.
     pub(crate) fn mark_group_enrich(&self, gid: &str) {
         if let Ok(mut m) = Self::lock(&self.group_enrich_cool) {
+            m.insert(gid.to_string(), std::time::Instant::now());
+        }
+    }
+
+    /// Nhóm này vừa được silent catchup `/api/group/history` trong vòng 30s gần đây?
+    pub(crate) fn group_hist_cooling(&self, gid: &str) -> bool {
+        match Self::lock(&self.group_hist_cool) {
+            Ok(m) => m
+                .get(gid)
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(30)),
+            Err(_) => false,
+        }
+    }
+
+    /// Đánh dấu mốc vừa gọi silent catchup `/api/group/history` cho nhóm `gid`.
+    pub(crate) fn mark_group_hist(&self, gid: &str) {
+        if let Ok(mut m) = Self::lock(&self.group_hist_cool) {
             m.insert(gid.to_string(), std::time::Instant::now());
         }
     }
@@ -328,6 +357,60 @@ impl AppCore {
         }
     }
 
+    /// Yêu cầu server đẩy lại hàng đợi tin nhắn gần đây qua WS (cmd 510 cho 1-1, 511 cho nhóm,
+    /// subCmd 1) — dùng cho đồng bộ ngầm (silent sync) khi mở hội thoại hoặc phát hiện tin mới
+    /// mà không gây popup xác nhận trên điện thoại. Có debounce 20s theo loại cmd.
+    pub fn request_old_messages(&self, is_group: bool) -> Result<Value, String> {
+        self.request_old_messages_with_cooldown(is_group, std::time::Duration::from_secs(20))
+    }
+
+    pub(crate) fn request_old_messages_with_cooldown(
+        &self,
+        is_group: bool,
+        min_interval: std::time::Duration,
+    ) -> Result<Value, String> {
+        let cmd = old_message_cmd(is_group);
+        if !min_interval.is_zero() {
+            if let Ok(m) = Self::lock(&self.old_msg_req_last) {
+                if m.get(&cmd).is_some_and(|t| t.elapsed() < min_interval) {
+                    return Ok(serde_json::json!({"sent": false, "debounced": true, "cmd": cmd}));
+                }
+            }
+        }
+        let tx = {
+            let slot = Self::lock(&self.ws_out)?;
+            slot.clone()
+        };
+        let Some(tx) = tx else {
+            return Ok(serde_json::json!({"sent": false, "cmd": cmd}));
+        };
+        let req_id = format!(
+            "old_{cmd}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        );
+        // `WsConnection::send_cmd` đã tự gắn 4-byte header `[1, cmd_lo, cmd_hi, sub]`,
+        // nên payload gửi vào `ws_out` phải là JSON phẳng giống `open_queues` trong `live.rs`.
+        let body = serde_json::json!({
+            "first": true,
+            "reqId": req_id,
+            "lastId": "0",
+            "preIds": [],
+        })
+        .to_string();
+        match tx.send((cmd, 1, body)) {
+            Ok(()) => {
+                if let Ok(mut m) = Self::lock(&self.old_msg_req_last) {
+                    m.insert(cmd, std::time::Instant::now());
+                }
+                Ok(serde_json::json!({"sent": true, "cmd": cmd}))
+            }
+            Err(_) => Ok(serde_json::json!({"sent": false, "cmd": cmd, "reason": "ws đã đóng"})),
+        }
+    }
+
     pub(crate) fn http_client(&self) -> Result<HttpClient, String> {
         let mut client = Self::lock(&self.client)?;
         if client.is_none() {
@@ -383,6 +466,11 @@ impl AppCore {
 /// `requestOldReactions` dùng 610 cho chat 1-1, 611 cho nhóm (zca-js listen.js).
 pub(crate) fn old_reaction_cmd(is_group: bool) -> u16 {
     if is_group { 611 } else { 610 }
+}
+
+/// Queue kéo tin nhắn gần đây/offline qua WS: 510 cho chat 1-1, 511 cho nhóm.
+pub(crate) fn old_message_cmd(is_group: bool) -> u16 {
+    if is_group { 511 } else { 510 }
 }
 
 /// `$XDG_DATA_HOME/me.zalo.lite.unofficial` hoặc `$HOME/.local/share/...`.
@@ -471,6 +559,59 @@ mod tests {
     fn old_reaction_cmd_picks_direct_or_group() {
         assert_eq!(old_reaction_cmd(false), 610);
         assert_eq!(old_reaction_cmd(true), 611);
+    }
+
+    #[test]
+    fn old_message_cmd_picks_direct_or_group() {
+        assert_eq!(old_message_cmd(false), 510);
+        assert_eq!(old_message_cmd(true), 511);
+    }
+
+    #[tokio::test]
+    async fn request_old_messages_sends_flat_payload_and_debounces() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-old-msg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), ev_tx).expect("AppCore::new");
+        // Offline -> sent:false, không ghi debounce.
+        let off = core.request_old_messages(false).expect("offline vẫn Ok");
+        assert_eq!(off["sent"], false);
+
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        core.set_ws_out(ws_tx);
+
+        // Lần 1 (1:1 -> cmd 510) phải gửi JSON phẳng khớp `open_queues`.
+        let r1 = core.request_old_messages(false).expect("online Ok");
+        assert_eq!(r1["sent"], true);
+        assert_eq!(r1["cmd"], 510);
+        let (cmd, sub, body) = ws_rx.try_recv().expect("phải nhận lệnh WS 510");
+        assert_eq!((cmd, sub), (510, 1));
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["first"], true);
+        assert_eq!(v["lastId"], "0");
+        assert!(v["reqId"].as_str().is_some_and(|s| s.starts_with("old_510_")));
+        assert!(v.get("version").is_none(), "send_cmd tự gắn header, body phải phẳng");
+
+        // Lần 2 ngay lập tức cùng loại (510) -> bị debounce.
+        let r2 = core.request_old_messages(false).expect("debounce Ok");
+        assert_eq!(r2["sent"], false);
+        assert_eq!(r2["debounced"], true);
+        assert!(ws_rx.try_recv().is_err());
+
+        // Loại khác (nhóm -> cmd 511) vẫn gửi bình thường.
+        let r3 = core.request_old_messages(true).expect("group Ok");
+        assert_eq!(r3["sent"], true);
+        assert_eq!(r3["cmd"], 511);
+        let (gcmd, gsub, _) = ws_rx.try_recv().expect("phải nhận lệnh WS 511");
+        assert_eq!((gcmd, gsub), (511, 1));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

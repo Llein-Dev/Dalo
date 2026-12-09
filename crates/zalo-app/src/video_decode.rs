@@ -13,6 +13,7 @@ use std::sync::OnceLock;
 
 const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
 const SWS_BILINEAR: c_int = 2;
+const SWS_BICUBIC: c_int = 4;
 const AV_LOG_ERROR: c_int = 16;
 const SWS_ROW_ALIGN: usize = 64;
 const SWS_TAIL_PADDING: usize = 256;
@@ -597,6 +598,11 @@ impl LiveVideoDecoder {
                         (fp.format, false)
                     };
 
+                let sws_flags = if dst_w != src_w || dst_h != src_h {
+                    SWS_BICUBIC
+                } else {
+                    SWS_BILINEAR
+                };
                 let ctx = (sws.sws_get_cached_context)(
                     self.sws_ctx,
                     src_w,
@@ -605,7 +611,7 @@ impl LiveVideoDecoder {
                     dst_w,
                     dst_h,
                     self.ffi.pix_fmt_rgba,
-                    SWS_BILINEAR,
+                    sws_flags,
                     ptr::null_mut(),
                     ptr::null_mut(),
                     ptr::null(),

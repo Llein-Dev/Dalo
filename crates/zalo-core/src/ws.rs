@@ -53,13 +53,23 @@ impl WsCodec {
             self.key = Some(B64.decode(k).map_err(|e| ZaloApiError::Crypto(format!("ws key: {e}")))?);
         }
         let encrypt = env.get("encrypt").and_then(|e| e.as_i64()).unwrap_or(0);
-        let data = env.get("data").and_then(|d| d.as_str()).unwrap_or("");
-        self.decode_event(encrypt, data)
+        match env.get("data") {
+            Some(Value::String(data)) => self.decode_event(encrypt, data),
+            Some(Value::Object(_)) | Some(Value::Array(_)) if encrypt == 0 => Ok(env),
+            _ if encrypt == 0 => Ok(serde_json::json!({})),
+            _ => self.decode_event(encrypt, ""),
+        }
     }
 
     fn decode_event(&self, encrypt: i64, data: &str) -> Result<Value> {
         match encrypt {
-            0 => Ok(serde_json::from_str(data)?),
+            0 => {
+                if data.trim().is_empty() {
+                    Ok(serde_json::json!({}))
+                } else {
+                    Ok(serde_json::from_str(data)?)
+                }
+            }
             1 => {
                 let raw = decode_b64(data)?;
                 let out = inflate(&raw)
@@ -133,6 +143,14 @@ fn gcm_decrypt16(key: &[u8], buf: &[u8]) -> Result<Vec<u8>> {
 
 pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Kết quả mỗi lượt đọc WebSocket: phân biệt rõ event ứng dụng với tín hiệu sống (Ping/Pong)
+/// để vòng `live.rs` cập nhật watchdog phát hiện socket half-open chính xác.
+pub enum WsPoll {
+    Event(Value),
+    Alive,
+    Closed,
+}
+
 pub struct WsConnection {
     stream: WsStream,
     codec: WsCodec,
@@ -161,15 +179,15 @@ impl WsConnection {
                 .parse()
                 .map_err(|e| ZaloApiError::Message(format!("ws ua: {e}")))?,
         );
-        let (stream, _) = connect_async(req)
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(req))
             .await
+            .map_err(|_| ZaloApiError::Message("ws connect timeout (15s)".into()))?
             .map_err(|e| ZaloApiError::Message(format!("ws connect: {e}")))?;
         Ok(Self { stream, codec: WsCodec::new() })
     }
 
-    /// Đọc event kế tiếp; `Ok(None)` khi connection đóng.
     /// Gửi lệnh dạng `[0x01, cmd_lo, cmd_hi, sub]` + JSON (giống client web;
-    /// cmd là **little-endian**: 510 → `01 fe 01 01`).
+    /// cmd là **little-endian**: 510 → `01 fe 01 01`, heartbeat `cmd=2, sub=1` → `01 02 00 01`).
     pub async fn send_cmd(&mut self, cmd: u16, sub: u8, body: &str) -> Result<()> {
         let mut buf = Vec::with_capacity(4 + body.len());
         buf.extend_from_slice(&[0x01, (cmd & 0xff) as u8, (cmd >> 8) as u8, sub]);
@@ -180,24 +198,48 @@ impl WsConnection {
             .map_err(|e| ZaloApiError::Message(format!("ws send: {e}")))
     }
 
-    pub async fn next_event(&mut self) -> Result<Option<Value>> {
+    /// Gửi WebSocket control frame `Ping` để kiểm chứng đường truyền còn sống (tránh socket half-open).
+    pub async fn send_ping(&mut self) -> Result<()> {
+        self.stream
+            .send(Message::Ping(Vec::new()))
+            .await
+            .map_err(|e| ZaloApiError::Message(format!("ws ping: {e}")))
+    }
+
+    /// Đọc 1 bước từ socket, trả `WsPoll::Alive` khi nhận Ping/Pong để cập nhật mốc liveness.
+    pub async fn next_poll(&mut self) -> Result<WsPoll> {
         loop {
             match self.stream.next().await {
-                Some(Ok(Message::Binary(b))) => return self.codec.decode(&b).map(Some),
+                Some(Ok(Message::Binary(b))) => return self.codec.decode(&b).map(WsPoll::Event),
                 Some(Ok(Message::Text(t))) => {
                     if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                        return Ok(Some(v));
+                        return Ok(WsPoll::Event(v));
                     }
+                    return Ok(WsPoll::Alive);
                 }
                 Some(Ok(Message::Ping(p))) => {
                     self.stream
                         .send(Message::Pong(p))
                         .await
                         .map_err(|e| ZaloApiError::Message(format!("ws pong: {e}")))?;
+                    return Ok(WsPoll::Alive);
                 }
-                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
-                Some(Ok(Message::Close(_))) | None => return Ok(None),
+                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
+                    return Ok(WsPoll::Alive);
+                }
+                Some(Ok(Message::Close(_))) | None => return Ok(WsPoll::Closed),
                 Some(Err(e)) => return Err(ZaloApiError::Message(format!("ws: {e}"))),
+            }
+        }
+    }
+
+    /// Đọc event kế tiếp; `Ok(None)` khi connection đóng.
+    pub async fn next_event(&mut self) -> Result<Option<Value>> {
+        loop {
+            match self.next_poll().await? {
+                WsPoll::Event(v) => return Ok(Some(v)),
+                WsPoll::Alive => continue,
+                WsPoll::Closed => return Ok(None),
             }
         }
     }
@@ -313,5 +355,13 @@ mod tests {
         let mut raw2 = vec![1, 2, 0, 1];
         raw2.extend_from_slice(second.as_bytes());
         assert_eq!(codec.decode(&raw2).unwrap()["n"], 1);
+    }
+
+    #[test]
+    fn decode_empty_heartbeat_ack_without_error() {
+        let mut raw = vec![1, 2, 0, 1];
+        raw.extend_from_slice(br#"{"encrypt":0,"data":""}"#);
+        let v = decode_frame(&raw).expect("heartbeat ack with empty data must not break WS loop");
+        assert!(v.is_object());
     }
 }

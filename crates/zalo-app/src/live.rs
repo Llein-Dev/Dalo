@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use zalo_core::context::{PC_API_TYPE, PC_API_VERSION, PC_USER_AGENT};
-use zalo_core::ws::WsConnection;
+use zalo_core::ws::{WsConnection, WsPoll};
 
 use crate::chat::{
     decode_action_text, deleted_ids_from_content, media_label, parse_jsonish,
@@ -23,10 +23,17 @@ use crate::chat::{
 };
 use crate::core::AppCore;
 
-const MIN_BACKOFF_SECS: u64 = 5;
+const MIN_BACKOFF_SECS: u64 = 2;
 const MAX_BACKOFF_SECS: u64 = 30;
-/// Kiểm tra generation định kỳ để logout dừng listener kể cả khi WS im lặng.
+/// Kiểm tra generation & watchdog liveness định kỳ để dừng/reconnect ngay kể cả khi WS im lặng.
 const GEN_POLL: Duration = Duration::from_millis(500);
+/// Chu kỳ gửi gói keepalive ứng dụng Zalo (`cmd=2, sub=1`, `{"eventId": ts_ms}`) để push router
+/// không đánh dấu phiên WS là stale và ngừng đẩy tin realtime (Zalo Web gửi mỗi ~2–3 phút).
+const ZALO_HEARTBEAT_SECS: u64 = 90;
+/// Nếu không nhận bất kỳ frame nào trong 30s, chủ động gửi WebSocket Ping kiểm chứng đường truyền.
+const WS_PING_IDLE_SECS: u64 = 30;
+/// Nếu im lặng hoàn toàn (kể cả không có Pong) quá 75s -> coi như socket half-open/chết, ngắt nối lại.
+const WS_DEAD_TIMEOUT_SECS: u64 = 75;
 /// Mã lỗi phiên hết hạn (giống API HTTP; WS event cũng có `error_code` top-level).
 const SESSION_EXPIRED_CODE: i64 = 600;
 
@@ -161,6 +168,10 @@ async fn session_loop(
         std::collections::HashMap::new();
     let mut received = false;
     let mut cmd_open = true;
+    let mut last_rx = Instant::now();
+    let mut last_hb_sent = Instant::now();
+    let mut last_ping_sent: Option<Instant> = None;
+    let mut hb_interval = Duration::from_secs(ZALO_HEARTBEAT_SECS);
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     core.set_ws_out(cmd_tx);
     let outcome = loop {
@@ -168,16 +179,45 @@ async fn session_loop(
         tokio::pin!(gen_poll);
         tokio::select! {
             _ = &mut gen_poll => {
-                // Timeout chỉ để kiểm tra generation; connection vẫn sống.
                 if core.current_live_generation() != generation {
                     break Outcome::Stopped;
+                }
+                let idle = last_rx.elapsed();
+                if idle >= Duration::from_secs(WS_DEAD_TIMEOUT_SECS) {
+                    eprintln!(
+                        "[live] WS quá {}s không có phản hồi (socket treo/half-open) -> tự kết nối lại",
+                        idle.as_secs()
+                    );
+                    break Outcome::Closed { received };
+                }
+                // Heartbeat ứng dụng Zalo (`cmd=2, sub=1`) giữ phiên hoạt động trên push router.
+                if opened && last_hb_sent.elapsed() >= hb_interval {
+                    let hb_body = json!({ "eventId": now_ms() }).to_string();
+                    if let Err(e) = conn.send_cmd(2, 1, &hb_body).await {
+                        eprintln!("[live] gửi heartbeat cmd=2 sub=1 lỗi: {e} -> tự kết nối lại");
+                        break Outcome::Closed { received };
+                    }
+                    last_hb_sent = Instant::now();
+                }
+                // WebSocket Ping khi im lặng >= 30s để buộc phát hiện đứt mạng / NAT timeout sớm.
+                if idle >= Duration::from_secs(WS_PING_IDLE_SECS)
+                    && last_ping_sent
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(WS_PING_IDLE_SECS))
+                {
+                    if let Err(e) = conn.send_ping().await {
+                        eprintln!("[live] gửi WS Ping lỗi: {e} -> tự kết nối lại");
+                        break Outcome::Closed { received };
+                    }
+                    last_ping_sent = Some(Instant::now());
                 }
             }
             cmd = cmd_rx.recv(), if cmd_open => {
                 match cmd {
                     Some((cmd, sub, body)) => {
-                        // Lệnh từ UI (vd. requestOldReactions): nếu socket đã đứt thì thoát
-                        // session_loop để reconnect sạch, không lặp lỗi Broken pipe.
+                        // Lệnh từ UI (vd. requestOldReactions, requestOldMessages): nếu là lệnh
+                        // queue có `reqId` thì đăng ký vào `pending_queues` để tự kéo trang tiếp
+                        // khi server trả `more: 1`. Socket đứt -> thoát session_loop để reconnect sạch.
+                        register_pending_queue(&mut pending_queues, cmd, sub, &body);
                         if let Err(e) = conn.send_cmd(cmd, sub, &body).await {
                             eprintln!("[live] gửi lệnh cmd={cmd} sub={sub} lỗi: {e}");
                             break Outcome::Closed { received };
@@ -186,9 +226,15 @@ async fn session_loop(
                     None => cmd_open = false,
                 }
             }
-            next = conn.next_event() => {
+            next = conn.next_poll() => {
                 match next {
-                    Ok(Some(v)) => {
+                    Ok(WsPoll::Alive) => {
+                        last_rx = Instant::now();
+                        last_ping_sent = None;
+                    }
+                    Ok(WsPoll::Event(v)) => {
+                        last_rx = Instant::now();
+                        last_ping_sent = None;
                         received = true;
                         if is_session_expired(&v) {
                             eprintln!("[live] WS báo phiên hết hạn");
@@ -197,6 +243,10 @@ async fn session_loop(
                         }
                         if !opened && v.pointer("/data/qCmds").is_some() {
                             opened = true;
+                            if let Some(secs) = server_heartbeat_secs(&v) {
+                                hb_interval = Duration::from_secs(secs);
+                            }
+                            last_hb_sent = Instant::now();
                             open_queues(conn, &v, &mut nreq, &mut pending_queues).await;
                         }
                         if let Some((qcmd, qsub, qbody)) =
@@ -213,7 +263,14 @@ async fn session_loop(
                         crate::call_engine::handle_ws_event(core, &v);
                         crate::group_engine::handle_ws_event(core, &v);
                     }
-                    Ok(None) | Err(_) => break Outcome::Closed { received },
+                    Ok(WsPoll::Closed) => {
+                        eprintln!("[live] WS đóng kết nối -> sẽ tự kết nối lại");
+                        break Outcome::Closed { received };
+                    }
+                    Err(e) => {
+                        eprintln!("[live] WS đọc lỗi: {e} -> sẽ tự kết nối lại");
+                        break Outcome::Closed { received };
+                    }
                 }
             }
         }
@@ -222,6 +279,20 @@ async fn session_loop(
         core.clear_ws_out();
     }
     outcome
+}
+
+/// Đọc chu kỳ heartbeat server gợi ý (nếu có trong handshake `qCmds`), chuẩn hoá về `30..=150s`.
+fn server_heartbeat_secs(v: &Value) -> Option<u64> {
+    let raw = v
+        .pointer("/data/pingInterval")
+        .or_else(|| v.pointer("/data/keepAlive"))
+        .or_else(|| v.pointer("/data/ping_interval"))
+        .and_then(|x| x.as_u64())?;
+    let secs = if raw >= 1000 { raw / 1000 } else { raw };
+    if secs == 0 {
+        return None;
+    }
+    Some(secs.clamp(30, 150))
 }
 
 /// Ghi nhận `actionId` reaction đã xử lý trong phiên (`true` = mới, `false` = đã xử lý).
@@ -253,6 +324,39 @@ struct QueueReq {
 }
 
 const MAX_QUEUE_PAGES: u32 = 25;
+
+/// Đăng ký một lệnh queue gửi qua `ws_out` (510/511/513/516/518/610/611) vào `pending_queues`
+/// để `next_queue_page` tự phân trang nếu server trả `more: 1`.
+fn register_pending_queue(
+    pending: &mut std::collections::HashMap<String, QueueReq>,
+    cmd: u16,
+    sub: u8,
+    body: &str,
+) {
+    if !matches!(cmd, 510 | 511 | 513 | 516 | 518 | 610 | 611) {
+        return;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(body) else {
+        return;
+    };
+    let req_id = id_str(v.get("reqId").or_else(|| v.pointer("/data/reqId")));
+    if req_id.is_empty() {
+        return;
+    }
+    let last_id = {
+        let lid = id_str(v.get("lastId").or_else(|| v.pointer("/data/lastId")));
+        if lid.is_empty() { "0".to_string() } else { lid }
+    };
+    pending.insert(
+        req_id,
+        QueueReq {
+            cmd,
+            sub,
+            page: 0,
+            last_id,
+        },
+    );
+}
 
 /// Mở các queue server yêu cầu (`qCmds`/`ctrl_qCmds`) để nhận push realtime.
 async fn open_queues(
@@ -1704,6 +1808,35 @@ mod tests {
     }
 
     #[test]
+    fn register_pending_queue_tracks_ws_out_old_messages_for_pagination() {
+        let mut pending = std::collections::HashMap::new();
+        let body = json!({
+            "first": true,
+            "reqId": "old_510_12345",
+            "lastId": "0",
+            "preIds": []
+        })
+        .to_string();
+        register_pending_queue(&mut pending, 510, 1, &body);
+        assert!(pending.contains_key("old_510_12345"));
+
+        let mut nreq = 0u32;
+        let resp = json!({
+            "data": {
+                "reqId": "old_510_12345",
+                "more": 1,
+                "lastActionId": "777001"
+            }
+        });
+        let (cmd, sub, next_body) = next_queue_page(&mut pending, &resp, &mut nreq)
+            .expect("phải tự kéo trang 2 cho lệnh 510 gửi qua ws_out");
+        assert_eq!((cmd, sub), (510, 1));
+        let parsed: Value = serde_json::from_str(&next_body).unwrap();
+        assert_eq!(parsed["first"], false);
+        assert_eq!(parsed["lastId"], "777001");
+    }
+
+    #[test]
     fn cloud_delete_from_phone_routes_to_cloud_thread_and_updates_preview() {
         let (core, mut rx, _dir) = core_with_events();
         core.db.cache_message(
@@ -1900,5 +2033,13 @@ mod tests {
         assert_eq!(hist.len(), 1);
         let db_content: Value = serde_json::from_str(hist[0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(db_content["mentions"][0]["uid"], "me1");
+    }
+
+    #[test]
+    fn server_heartbeat_secs_parses_ms_and_clamps() {
+        assert_eq!(server_heartbeat_secs(&json!({"data": {"pingInterval": 180000}})), Some(150));
+        assert_eq!(server_heartbeat_secs(&json!({"data": {"pingInterval": 60000}})), Some(60));
+        assert_eq!(server_heartbeat_secs(&json!({"data": {"keepAlive": 10}})), Some(30));
+        assert_eq!(server_heartbeat_secs(&json!({"data": {}})), None);
     }
 }

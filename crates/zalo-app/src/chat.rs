@@ -230,10 +230,15 @@ impl AppCore {
             std::collections::HashMap::new();
         let me_uid = ctx.uid.clone().unwrap_or_default();
         let db_lmm = self.db.clone();
-        let local_map = tokio::task::spawn_blocking(move || db_lmm.local_msg_map())
-            .await
-            .unwrap_or_else(|_| "{}".into());
-        if let Ok(p) = zalo_core::api::pc_get_with_cookies(
+        let (local_map, local_ts_before) = tokio::task::spawn_blocking(move || {
+            db_lmm.local_latest_ts_and_msg_map(
+                crate::db::Db::LOCAL_MSG_MAP_MAX_THREADS,
+                crate::db::Db::LOCAL_MSG_MAP_MAX_BYTES,
+            )
+        })
+        .await
+        .unwrap_or_else(|_| ("{}".into(), std::collections::HashMap::new()));
+        let preload_res = match zalo_core::api::pc_get_with_cookies(
             &ctx,
             &secret,
             "https://tt-convers-wpa.chat.zalo.me",
@@ -243,6 +248,33 @@ impl AppCore {
         )
         .await
         {
+            Ok(p) => Ok(p),
+            Err(e) => {
+                eprintln!(
+                    "[chat] get-last-msgs lỗi ({e}) -> thử lại với threadIdLocalMsgId rỗng"
+                );
+                match zalo_core::api::pc_get_with_cookies(
+                    &ctx,
+                    &secret,
+                    "https://tt-convers-wpa.chat.zalo.me",
+                    "/api/preloadconvers/get-last-msgs",
+                    &json!({"threadIdLocalMsgId": "{}", "imei": imei}),
+                    Some(&cookies),
+                )
+                .await
+                {
+                    Ok(p) => Ok(p),
+                    Err(e2) => {
+                        eprintln!("[chat] get-last-msgs fallback lỗi: {e2}");
+                        Err(e2)
+                    }
+                }
+            }
+        };
+        let mut stale_groups: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        let mut had_new_1v1 = false;
+        if let Ok(p) = preload_res {
             if let Some(arr) = p
                 .get("data")
                 .and_then(|d| d.get("clearUnreads"))
@@ -469,8 +501,55 @@ impl AppCore {
                     if count > 0 {
                         unread.insert(thread.clone());
                     }
+                    let prev_local_ts = local_ts_before.get(&thread).copied().unwrap_or(0);
+                    if ts > prev_local_ts {
+                        if key_is_group {
+                            stale_groups
+                                .entry(thread.clone())
+                                .and_modify(|cur| {
+                                    if ts > *cur {
+                                        *cur = ts;
+                                    }
+                                })
+                                .or_insert(ts);
+                        } else if !force_oa {
+                            had_new_1v1 = true;
+                        }
+                    }
                     last_by_thread.insert(thread, (text, ts, count));
                 }
+            }
+        }
+
+        // Silent catchup:
+        // - Nếu 1:1 có tin mới hơn mốc SQLite cục bộ -> kích hoạt kéo hàng đợi WS 510 (debounce 20s)
+        //   để lấp mọi tin chưa về qua push mà không cần xác nhận trên điện thoại.
+        // - Nếu nhóm có tin mới hơn mốc SQLite cục bộ -> kéo ngầm `/api/group/history` tối đa 5 nhóm
+        //   mới nhất (song song, timeout 4s, cooldown 30s/nhóm) để lấp khoảng trống giữa các tin.
+        if had_new_1v1 {
+            let _ = self.request_old_messages(false);
+        }
+        if !stale_groups.is_empty() {
+            let mut g_list: Vec<(i64, String)> = stale_groups
+                .into_iter()
+                .filter(|(gid, _)| !self.group_hist_cooling(gid))
+                .map(|(gid, ts)| (ts, gid))
+                .collect();
+            g_list.sort_by(|a, b| b.0.cmp(&a.0));
+            g_list.truncate(5);
+            if !g_list.is_empty() {
+                let mut set = tokio::task::JoinSet::new();
+                for (_, gid) in g_list {
+                    self.mark_group_hist(&gid);
+                    let core = self.clone();
+                    set.spawn(async move {
+                        let _ = core.sync_group_history_once(&gid, 40).await;
+                    });
+                }
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                    while set.join_next().await.is_some() {}
+                })
+                .await;
             }
         }
 
@@ -693,10 +772,30 @@ impl AppCore {
     }
 
     /// Đồng bộ nền lịch sử từ server cho hội thoại đang mở:
-    /// - Xin server đẩy lại reaction cũ (WS 610/611).
+    /// - Xin server đẩy lại reaction cũ (WS 610/611) và hàng đợi tin nhắn gần đây (WS 510/511,
+    ///   debounce 20s — chạy ngầm không bật popup điện thoại).
     /// - Nếu là nhóm, gọi `GET /api/group/history` và cache vào SQLite.
     /// Trả về `Ok(true)` nếu có thêm/cập nhật tin nhắn trong SQLite.
     pub async fn sync_history_remote(&self, thread_id: &str, limit: u32) -> Result<bool, String> {
+        let is_group = self.is_group(thread_id);
+        if let Err(e) = self.request_old_reactions(thread_id) {
+            eprintln!("[chat] requestOldReactions {thread_id}: {e}");
+        }
+        if let Err(e) = self.request_old_messages(is_group) {
+            eprintln!("[chat] requestOldMessages {thread_id}: {e}");
+        }
+        if !is_group {
+            return Ok(false);
+        }
+        self.sync_group_history_once(thread_id, limit).await
+    }
+
+    /// Kéo lịch sử nhóm qua `GET /api/group/history` và lưu trực tiếp vào SQLite.
+    pub(crate) async fn sync_group_history_once(
+        &self,
+        thread_id: &str,
+        limit: u32,
+    ) -> Result<bool, String> {
         let limit = limit.clamp(1, 200);
         let parts = self.session_parts()?;
         let mut ctx = parts.ctx;
@@ -705,13 +804,7 @@ impl AppCore {
         let secret = parts.secret;
         let cookies = parts.cookies;
 
-        if let Err(e) = self.request_old_reactions(thread_id) {
-            eprintln!("[chat] requestOldReactions {thread_id}: {e}");
-        }
-        if !self.is_group(thread_id) {
-            return Ok(false);
-        }
-        let fetch_count = limit.clamp(80, 100);
+        let fetch_count = limit.clamp(40, 100);
         let group_host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
             .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
         let Ok(v) = zalo_core::api::pc_get_with_cookies(
