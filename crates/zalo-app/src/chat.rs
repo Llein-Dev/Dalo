@@ -454,6 +454,14 @@ impl AppCore {
                             }
                             continue;
                         }
+                        // Bỏ qua mọi tin đã nằm trong tombstone xoá cục bộ/WS `chat.delete`
+                        // để `get-last-msgs` không bao giờ hồi sinh tin đã xoá hay làm nháy `My Documents`.
+                        if self.db.is_message_deleted(
+                            if mid.is_empty() { None } else { Some(mid.as_str()) },
+                            if cid.is_empty() { None } else { Some(cid.as_str()) },
+                        ) {
+                            continue;
+                        }
                         if msg_type == "chat.undo" {
                             let ids = recalled_ids_from_content(&content);
                             if !ids.is_empty() && self.db.recall_messages_by_ids(&ids) > 0 {
@@ -1921,9 +1929,21 @@ impl AppCore {
                 .unwrap_or_else(|| "https://tt-chat4-wpa.chat.zalo.me".to_string());
             (host, "/api/message/delete")
         };
-        zalo_core::api::pc_post(&ctx, &parts.secret, &host, path, &payload, Some(&parts.cookies))
-            .await
-            .map_err(|e| e.to_string())
+        let res = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &host,
+            path,
+            &payload,
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        // Xoá ngay trong SQLite + ghi tombstone `deleted_msg_ids` để đồng bộ mọi nơi
+        // và chặn `get-last-msgs` hồi sinh lại tin vừa xoá.
+        self.db
+            .delete_messages_by_ids(&[msg_id.to_string(), cli_msg_id.to_string()]);
+        Ok(res)
     }
 
     /// Tìm kiếm tin nhắn cục bộ trong SQLite (1 hội thoại hoặc toàn bộ DB).

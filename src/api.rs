@@ -2581,7 +2581,7 @@ pub fn format_last_online(last_raw: i64) -> Option<String> {
     let now = crate::ui::common::now_ms();
     let diff_s = ((now - last_ms).max(0)) / 1000;
     let en = crate::i18n::current().is_en();
-    if diff_s < 180 {
+    if diff_s < 300 {
         Some("online".to_string())
     } else if diff_s < 3600 {
         let mins = (diff_s / 60).max(1);
@@ -2695,6 +2695,44 @@ pub async fn friend_last_online_checked(uid: &str) -> Result<Option<String>, ()>
 /// Truy vấn trạng thái hoạt động / lần truy cập cuối của 1 người (`GET /api/social/profile/lastOnline`, 12090).
 pub async fn friend_last_online(uid: &str) -> Option<String> {
     friend_last_online_checked(uid).await.ok().flatten()
+}
+
+/// Kiểm tra chủ động trạng thái hoạt động (`lastOnline`, 12090) theo lô nhẹ cho top bạn bè
+/// trên sidebar (chạy song song từng đợt 5 người, bỏ qua người còn hạn cache 90s).
+pub async fn refresh_friends_presence_batch(uids: Vec<String>) -> Vec<(String, Option<String>)> {
+    let mut todo: Vec<String> = Vec::new();
+    for uid in uids {
+        if uid.trim().is_empty()
+            || cached_friend_presence(&uid).is_some()
+            || todo.iter().any(|x| x == &uid)
+        {
+            continue;
+        }
+        todo.push(uid);
+        if todo.len() >= 15 {
+            break;
+        }
+    }
+    if todo.is_empty() {
+        return Vec::new();
+    }
+    let mut results = Vec::with_capacity(todo.len());
+    for chunk in todo.chunks(5) {
+        let mut set = tokio::task::JoinSet::new();
+        for uid in chunk {
+            let u = uid.clone();
+            set.spawn(async move {
+                let res = friend_last_online_checked(&u).await;
+                (u, res)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((u, Ok(status_opt))) = joined {
+                results.push((u, status_opt));
+            }
+        }
+    }
+    results
 }
 
 pub fn star(tid: &str, ts: i64, text: &str) -> Result<(), String> {

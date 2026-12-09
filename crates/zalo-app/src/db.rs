@@ -45,6 +45,40 @@ pub struct Db {
     read_conn: Arc<Mutex<Option<rusqlite::Connection>>>,
     /// Đường dẫn DB hiện đang mở (`None` khi đang dùng DB trống trong RAM).
     current_path: Arc<Mutex<Option<PathBuf>>>,
+    /// Tombstone các `msg_id`/`cli_msg_id` đã bị xoá (lưu bền trong bảng `settings`
+    /// khóa `deleted_msg_ids`) để `get-last-msgs` không bao giờ hồi sinh tin đã xoá.
+    deleted_ids: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+fn load_deleted_ids_from_conn(conn: &rusqlite::Connection) -> std::collections::HashSet<String> {
+    conn.query_row(
+        "SELECT value FROM settings WHERE key = 'deleted_msg_ids'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|s| !s.trim().is_empty() && s != "0")
+    .collect()
+}
+
+fn persist_deleted_ids_in_conn(
+    conn: &rusqlite::Connection,
+    set: &std::collections::HashSet<String>,
+) {
+    // Giữ tối đa 2.000 ID mới nhất (sắp xếp giảm dần theo giá trị số/chuỗi) để không phình bảng settings.
+    let mut list: Vec<&String> = set.iter().collect();
+    list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| b.cmp(a)));
+    list.truncate(2000);
+    if let Ok(json) = serde_json::to_string(&list) {
+        let _ = conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('deleted_msg_ids', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![json],
+        );
+    }
 }
 
 /// Thư mục dữ liệu riêng cho từng tài khoản: `<data_dir>/accounts/<uid>`.
@@ -883,11 +917,13 @@ impl Db {
     pub fn open(data_dir: &Path) -> Result<Self, String> {
         let path = data_dir.join("zalo-lite.db");
         let conn = open_connection_at(&path)?;
+        let deleted = load_deleted_ids_from_conn(&conn);
         let rc = open_read_connection_at(&path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(rc)),
             current_path: Arc::new(Mutex::new(Some(path))),
+            deleted_ids: Arc::new(Mutex::new(deleted)),
         })
     }
 
@@ -900,11 +936,13 @@ impl Db {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![uid.trim()],
         );
+        let deleted = load_deleted_ids_from_conn(&conn);
         let rc = open_read_connection_at(&path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             read_conn: Arc::new(Mutex::new(rc)),
             current_path: Arc::new(Mutex::new(Some(path))),
+            deleted_ids: Arc::new(Mutex::new(deleted)),
         })
     }
 
@@ -957,10 +995,14 @@ impl Db {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![uid.trim()],
         );
+        let deleted = load_deleted_ids_from_conn(&new_conn);
         let new_rc = open_read_connection_at(&path);
         *guard = new_conn;
         *rg = new_rc;
         *pg = Some(path);
+        if let Ok(mut dg) = self.deleted_ids.lock() {
+            *dg = deleted;
+        }
         Ok(())
     }
 
@@ -978,6 +1020,9 @@ impl Db {
         }
         if let Ok(mut pg) = self.current_path.lock() {
             *pg = None;
+        }
+        if let Ok(mut dg) = self.deleted_ids.lock() {
+            dg.clear();
         }
         Ok(())
     }
@@ -1181,6 +1226,10 @@ fn merge_call_content(old: &str, new: &str) -> String {
         };
         let clean_mid = valid_msg_id(msg_id);
         let clean_cid = valid_msg_id(cli_msg_id);
+        // Không bao giờ hồi sinh tin đã nằm trong tombstone xoá (`deleted_msg_ids`).
+        if self.is_message_deleted(clean_mid, clean_cid) {
+            return false;
+        }
         let maybe_upgrade_sender = |conn: &rusqlite::Connection, row_id: i64, new_sender: &str| -> bool {
             let new_s = new_sender.trim();
             if new_s.is_empty() {
@@ -1564,25 +1613,61 @@ fn merge_call_content(old: &str, new: &str) -> String {
         deleted_msg_ids_from_conn(&conn, thread_id)
     }
 
-    /// Xoá các tin theo `msg_id` hoặc `cli_msg_id` và cập nhật lại preview `conversations`
-    /// cho các hội thoại bị ảnh hưởng. Trả số dòng đã xoá.
+    /// Kiểm tra nhanh (O(1) trong RAM) xem `msg_id` hoặc `cli_msg_id` đã bị xoá chưa.
+    pub fn is_message_deleted(&self, msg_id: Option<&str>, cli_msg_id: Option<&str>) -> bool {
+        let Ok(dg) = self.deleted_ids.lock() else {
+            return false;
+        };
+        if dg.is_empty() {
+            return false;
+        }
+        if let Some(m) = valid_msg_id(msg_id) {
+            if dg.contains(m) {
+                return true;
+            }
+        }
+        if let Some(c) = valid_msg_id(cli_msg_id) {
+            if dg.contains(c) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Xoá các tin theo `msg_id` hoặc `cli_msg_id`, lưu tombstone bền để `get-last-msgs`
+    /// không hồi sinh tin đã xoá, và cập nhật lại preview `conversations`. Trả số dòng đã xoá.
     pub fn delete_messages_by_ids(&self, ids: &[String]) -> usize {
         let Ok(conn) = self.lock() else {
             return 0;
         };
         let mut touched_threads = std::collections::HashSet::new();
+        let mut tombstones: Vec<String> = Vec::new();
         let mut removed = 0;
         for id in ids {
             let id = id.trim();
             if id.is_empty() || id == "0" {
                 continue;
             }
+            tombstones.push(id.to_string());
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT DISTINCT thread_id FROM messages WHERE msg_id = ?1 OR cli_msg_id = ?1",
+                "SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, '')
+                 FROM messages WHERE msg_id = ?1 OR cli_msg_id = ?1",
             ) {
-                if let Ok(rows) = stmt.query_map(rusqlite::params![id], |r| r.get::<_, String>(0)) {
-                    for tid in rows.flatten() {
+                if let Ok(rows) = stmt.query_map(rusqlite::params![id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (tid, mid, cid) in rows.flatten() {
                         touched_threads.insert(tid);
+                        if !mid.trim().is_empty() && mid != "0" {
+                            tombstones.push(mid);
+                        }
+                        if !cid.trim().is_empty() && cid != "0" {
+                            tombstones.push(cid);
+                        }
                     }
                 }
             }
@@ -1591,6 +1676,19 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 rusqlite::params![id],
             ) {
                 removed += n;
+            }
+        }
+        if !tombstones.is_empty() {
+            if let Ok(mut dg) = self.deleted_ids.lock() {
+                let mut added = false;
+                for tid_del in tombstones {
+                    if dg.insert(tid_del) {
+                        added = true;
+                    }
+                }
+                if added {
+                    persist_deleted_ids_in_conn(&conn, &dg);
+                }
             }
         }
         for tid in touched_threads {
@@ -7047,5 +7145,29 @@ mod tests {
         let hist = db.history("g1", None, None, 10).unwrap();
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0]["sender"], "Nguyễn Văn A");
+    }
+
+    #[test]
+    fn deleted_message_tombstone_blocks_resurrection_across_reopen() {
+        let dir = TempDir::new("db-delete-tombstone");
+        {
+            let db = Db::open(&dir.0).unwrap();
+            assert!(db.cache_message("cloud1", "me", "", "file.txt", 1000, Some("m1"), Some("c1"), "share.file", ""));
+            assert!(db.cache_message("cloud1", "me", "", "secret-del", 2000, Some("m2"), Some("c2"), "webchat", ""));
+            assert_eq!(db.delete_messages_by_ids(&["m2".to_string()]), 1);
+            assert!(db.is_message_deleted(Some("m2"), None));
+            assert!(db.is_message_deleted(None, Some("c2")));
+            // Hồi sinh lại bằng msg_id hoặc cli_msg_id đều phải bị chặn.
+            assert!(!db.cache_message("cloud1", "me", "", "secret-del", 2000, Some("m2"), Some("c2"), "webchat", ""));
+            assert!(!db.cache_message("cloud1", "me", "", "secret-del", 2000, None, Some("c2"), "webchat", ""));
+        }
+        // Mở lại DB mới — tombstone trong settings vẫn phải có hiệu lực.
+        let db2 = Db::open(&dir.0).unwrap();
+        assert!(db2.is_message_deleted(Some("m2"), None));
+        assert!(db2.is_message_deleted(None, Some("c2")));
+        assert!(!db2.cache_message("cloud1", "me", "", "secret-del", 2000, Some("m2"), Some("c2"), "webchat", ""));
+        let hist = db2.history("cloud1", None, None, 10).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["text"], "file.txt");
     }
 }

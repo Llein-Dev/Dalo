@@ -2218,7 +2218,16 @@ fn render_bubble_body(
                 .collect()
         };
         if photos.len() > 1 {
-            return render_photo_album(store, &photos, bubble_max_w, pal, font_px, cx);
+            return render_photo_album(
+                store,
+                &photos,
+                members,
+                idx,
+                bubble_max_w,
+                pal,
+                font_px,
+                cx,
+            );
         }
     }
 
@@ -2232,6 +2241,8 @@ fn render_bubble_body(
                     msg,
                     att,
                     &caption,
+                    members,
+                    idx,
                     bubble_max_w,
                     pal,
                     lang,
@@ -2545,6 +2556,8 @@ fn render_media_bubble(
     msg: &api::Message,
     att: &api::Attachment,
     caption: &str,
+    members: &[api::GroupMember],
+    msg_idx: usize,
     bubble_max_w: f32,
     pal: Palette,
     lang: Lang,
@@ -2770,13 +2783,16 @@ fn render_media_bubble(
                 .px(px(12.0))
                 .pt(px(9.0))
                 .pb(px(2.0))
-                .child(render_bubble_rich_text(
+                .child(render_mention_rich_text(
                     store,
                     caption,
+                    &msg.mentions,
+                    members,
                     font_px,
                     (w - 24.0).max(140.0),
                     pal.text,
                     pal,
+                    msg_idx,
                     cx,
                 )),
         );
@@ -2827,9 +2843,12 @@ fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_photo_album(
     store: &Entity<AppStore>,
     photos: &[api::Message],
+    members: &[api::GroupMember],
+    msg_idx: usize,
     bubble_max_w: f32,
     pal: Palette,
     font_px: f32,
@@ -2852,6 +2871,7 @@ fn render_photo_album(
         .gap(px(GAP));
 
     let mut album_caption = String::new();
+    let mut album_mentions: Vec<api::MentionSpan> = Vec::new();
     let mut cursor = 0usize;
     for (row_idx, (row_cols, row_h)) in row_plan.into_iter().enumerate() {
         if cursor >= count || row_cols == 0 {
@@ -2879,6 +2899,7 @@ fn render_photo_album(
             let cap = api::photo_caption_of(pm);
             if !cap.trim().is_empty() && !is_placeholder_text(&cap) {
                 album_caption = cap;
+                album_mentions = pm.mentions.clone();
             }
             let Some(att) = pm.attachment.as_ref() else {
                 continue;
@@ -3021,13 +3042,16 @@ fn render_photo_album(
                 .px(px(12.0))
                 .pt(px(9.0))
                 .pb(px(2.0))
-                .child(render_bubble_rich_text(
+                .child(render_mention_rich_text(
                     store,
                     &album_caption,
+                    &album_mentions,
+                    members,
                     font_px,
                     (total_w - 24.0).max(140.0),
                     pal.text,
                     pal,
+                    msg_idx,
                     cx,
                 )),
         );
@@ -5979,7 +6003,7 @@ fn render_mention_rich_text(
                             .max_w_full()
                             .min_w(px(0.0))
                             .rounded(px(3.0))
-                            .when(is_mention_hovered, move |el| el.underline().bg(hover_bg))
+                            .when(is_mention_hovered, move |el| el.bg(hover_bg))
                             .text_size(px(font_px))
                             .line_height(line_h)
                             .font_weight(if is_all {

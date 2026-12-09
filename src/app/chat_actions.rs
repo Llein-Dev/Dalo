@@ -501,7 +501,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
     let res = spawn_bg(api::threads()).await;
     match res {
         Ok(Ok(mut list)) => {
-            let (first_to_open, active_1v1, reload_active) = cx.update(|cx| {
+            let (first_to_open, active_1v1, reload_active, presence_uids) = cx.update(|cx| {
                 let active = store.read(cx).active.clone();
                 let prev_presence: HashMap<String, String> = store
                     .read(cx)
@@ -617,6 +617,18 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     None
                 };
                 let prewarm_ids: Vec<String> = list.iter().take(6).map(|t| t.id.clone()).collect();
+                let mut presence_uids: Vec<String> = Vec::new();
+                if let Some(ref aid) = active_1v1 {
+                    presence_uids.push(aid.clone());
+                }
+                for t in list.iter().filter(|t| !t.group && !t.oa && !t.cloud && !t.hidden) {
+                    if !presence_uids.iter().any(|u| u == &t.id) {
+                        presence_uids.push(t.id.clone());
+                    }
+                    if presence_uids.len() >= 15 {
+                        break;
+                    }
+                }
                 let labels = api::cached_labels().labels;
                 store.update(cx, |s, cx| {
                     let changed = s.threads != list
@@ -636,8 +648,37 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 api::prewarm_top_threads(prewarm_ids);
                 load_notifications_now(store.clone(), cx);
                 refresh_hidden_msgs_now(store.clone(), cx);
-                (first_to_open, active_1v1, reload_active)
+                (first_to_open, active_1v1, reload_active, presence_uids)
             });
+
+            if !presence_uids.is_empty() {
+                let store_p = store.clone();
+                cx.spawn(async move |cx: &mut AsyncApp| {
+                    if let Ok(updates) =
+                        spawn_bg(async move { api::refresh_friends_presence_batch(presence_uids).await })
+                            .await
+                    {
+                        if !updates.is_empty() {
+                            store_p.update(cx, |s, cx| {
+                                let mut any_changed = false;
+                                for (uid, status_opt) in updates {
+                                    let next = status_opt.unwrap_or_default();
+                                    if let Some(t) = s.threads.iter_mut().find(|t| t.id == uid) {
+                                        if t.presence != next {
+                                            t.presence = next;
+                                            any_changed = true;
+                                        }
+                                    }
+                                }
+                                if any_changed {
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
+                })
+                .detach();
+            }
 
             if let Some(first_id) = first_to_open {
                 cx.update(|cx| select_thread(store.clone(), first_id, cx));
@@ -659,28 +700,7 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     })
                     .detach();
                 }
-                if let Some(uid_refresh) = active_1v1 {
-                    let store_p = store.clone();
-                    cx.spawn(async move |cx: &mut AsyncApp| {
-                        let uid_bg = uid_refresh.clone();
-                        if let Ok(Ok(status_opt)) =
-                            spawn_bg(async move { api::friend_last_online_checked(&uid_bg).await })
-                                .await
-                        {
-                            let next = status_opt.unwrap_or_default();
-                            store_p.update(cx, |s, cx| {
-                                if let Some(t) = s.threads.iter_mut().find(|t| t.id == uid_refresh)
-                                {
-                                    if t.presence != next {
-                                        t.presence = next;
-                                        cx.notify();
-                                    }
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                }
+                let _ = active_1v1;
             }
         }
         Ok(Err(e)) => {
