@@ -691,7 +691,9 @@ impl ComposerView {
                     }
 
                     // Đồng bộ `store.draft` & `rich_styles_json` (giữ nguyên định dạng từng vùng chữ cũ).
-                    let (entries, picker_open, pick_tab) = store_in.update(cx, |s, cx| {
+                    // KHÔNG gọi `cx.notify()` trên `AppStore` toàn cục (không có view nào ngoài ComposerView
+                    // vẽ `s.draft`) để tránh vẽ lại toàn bộ Sidebar + ChatPane + Info trên từng phím gõ!
+                    let (picker_open, pick_tab, emo_sugg) = store_in.update(cx, |s, _cx| {
                         let prev = std::mem::replace(&mut s.draft, val.clone());
                         s.composer_fmt.sync_text_edit(&prev, &s.draft);
                         if s.composer_fmt_open || s.composer_fmt.has_any() {
@@ -699,8 +701,12 @@ impl ComposerView {
                         } else {
                             s.rich_styles_json = None;
                         }
-                        cx.notify();
-                        (s.emoji_entries.clone(), s.sticker_open, s.pick_tab)
+                        let emo_sugg = if val.contains(':') {
+                            compute_emoji_suggestions(&val, &s.emoji_entries)
+                        } else {
+                            (None, Vec::new())
+                        };
+                        (s.sticker_open, s.pick_tab, emo_sugg)
                     });
                     sync_editor_decorations(&store_in, &input, cx);
 
@@ -716,8 +722,8 @@ impl ComposerView {
                         }
                     }
 
-                    // Tính toán gợi ý `:shortcode:` emoji.
-                    let (start, items) = compute_emoji_suggestions(&val, &entries);
+                    // Cập nhật gợi ý `:shortcode:` emoji (0 clone `emoji_entries`).
+                    let (start, items) = emo_sugg;
                     this.emoji_suggest_start = start;
                     this.emoji_suggestions = items;
 

@@ -837,6 +837,19 @@ impl AppCore {
         self.db.history(thread_id, before_ts, after_ts, limit)
     }
 
+    /// Đọc trực tiếp cửa sổ tin nhắn xung quanh một mốc thời gian `target_ts`
+    /// (`before` tin cũ hơn + `after` tin mới hơn) từ SQLite cục bộ (< 2ms),
+    /// phục vụ nhảy thẳng tới kết quả tìm kiếm rất xa mà không cần cuộn từng trang.
+    pub fn history_around(
+        &self,
+        thread_id: &str,
+        target_ts: i64,
+        before: usize,
+        after: usize,
+    ) -> Result<(Vec<Value>, bool, bool), String> {
+        self.db.history_around(thread_id, target_ts, before, after)
+    }
+
     /// Đồng bộ nền lịch sử từ server cho hội thoại đang mở:
     /// - Xin server đẩy lại reaction cũ (WS 610/611) và hàng đợi tin nhắn gần đây (WS 510/511,
     ///   debounce 20s — chạy ngầm không bật popup điện thoại).

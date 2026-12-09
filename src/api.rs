@@ -2244,6 +2244,25 @@ pub async fn history_before(tid: &str, before_ts: i64) -> Result<Vec<Message>, S
     Ok(out)
 }
 
+/// Nhảy thẳng tới cửa sổ tin nhắn quanh `target_ts` trong SQLite (`read_conn`),
+/// trả về `(messages_sorted_asc, has_older, has_newer)`.
+pub async fn history_around(
+    tid: &str,
+    target_ts: i64,
+    before: usize,
+    after: usize,
+) -> Result<(Vec<Message>, bool, bool), String> {
+    let tid_s = tid.to_string();
+    tokio::task::spawn_blocking(move || {
+        let (vals, has_older, has_newer) = core().history_around(&tid_s, target_ts, before, after)?;
+        let mut out: Vec<Message> = vals.iter().map(message_from_row).collect();
+        out.sort_by_key(|m| m.ts);
+        Ok::<(Vec<Message>, bool, bool), String>((out, has_older, has_newer))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn sent_ids(v: &Value) -> (String, String) {
     let val_to_str = |x: &Value| -> String {
         match x {

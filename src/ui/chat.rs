@@ -115,6 +115,13 @@ impl ChatPaneView {
             }
 
             let (trimmed, returned_bottom) = st_scroll.update(cx, |s, cx| {
+                if s.has_newer {
+                    if s.at_bottom {
+                        s.at_bottom = false;
+                        cx.notify();
+                    }
+                    return (false, false);
+                }
                 let was_away = !s.at_bottom;
                 let mut changed =
                     s.at_bottom != near_bottom || (near_bottom && s.unread_below > 0);
@@ -278,6 +285,7 @@ impl ChatPaneView {
             active_thread,
             loading_chat,
             has_older,
+            has_newer,
             load_older_busy,
             chat_search_open,
             chat_menu_open,
@@ -320,6 +328,7 @@ impl ChatPaneView {
                 th,
                 s.loading_chat,
                 s.has_older,
+                s.has_newer,
                 s.load_older_busy,
                 s.chat_search_open,
                 s.chat_menu,
@@ -635,7 +644,8 @@ impl ChatPaneView {
         .h_full();
 
         let show_jump_bottom =
-            (self.is_scrolled_up || !at_bottom_store || unread_below > 0) && msg_count > 0;
+            (self.is_scrolled_up || !at_bottom_store || unread_below > 0 || has_newer)
+                && msg_count > 0;
 
         let thumb_bg = if pal.is_dark {
             hexa(0x94a3b8, 0.34)
@@ -701,6 +711,13 @@ impl ChatPaneView {
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.is_scrolled_up = false;
+                        if this.store.read(cx).has_newer {
+                            this.list_state.set_follow_mode(FollowMode::Tail);
+                            chat_actions::jump_to_latest(this.store.clone(), cx);
+                            this.list_state.scroll_to_end();
+                            cx.notify();
+                            return;
+                        }
                         this.store.update(cx, |s, cx| {
                             s.at_bottom = true;
                             s.unread_below = 0;
@@ -716,6 +733,15 @@ impl ChatPaneView {
                         this.list_state.scroll_to_end();
                         cx.notify();
                     }))
+                    .when(has_newer && unread_below == 0, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .child(crate::i18n::t(lang, "Mới nhất", "Latest")),
+                        )
+                    })
                     .when(unread_below > 0, |el| {
                         el.child(
                             div()

@@ -809,11 +809,13 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
                     api::prewarm_older(tid.clone(), oldest_ts);
                 }
                 s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
+                s.has_newer = false;
                 s.loading_chat = local.is_empty();
                 s.messages = local;
             }
             Err(_) => {
                 s.messages.clear();
+                s.has_newer = false;
                 s.loading_chat = true;
             }
         }
@@ -904,6 +906,16 @@ pub fn apply_loaded_messages(
         }
     }
     api::update_thread_msg_cache(tid, &list);
+
+    // Nếu người dùng đang đứng ở cửa sổ lịch sử cũ (vừa nhảy tìm kiếm về quá khứ),
+    // đồng bộ nền không được ghi đè cửa sổ đang xem trừ khi có `force_scroll`.
+    if store.has_newer && !force_scroll {
+        cx.notify();
+        return;
+    }
+    if force_scroll {
+        store.has_newer = false;
+    }
 
     let existing = store.messages.clone();
     let preserve_older = !existing.is_empty()
@@ -1761,6 +1773,15 @@ pub fn send_text_payload(
         } else {
             zalo_app::rtf::parse_rtf(&opt_raw)
         };
+
+        if s.has_newer {
+            s.has_newer = false;
+            if let Ok(mut local) = api::history_instant(&tid) {
+                dedupe_messages(&mut local);
+                s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
+                s.messages = local;
+            }
+        }
 
         s.messages.push(api::Message {
             id: pending_id.clone(),
@@ -3478,6 +3499,37 @@ pub fn jump_to_with_preview(
 
     let initial_merged = store.read(cx).messages.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
+        // Nhánh nhanh O(log N): nếu có `ts > 0`, mở trực tiếp cửa sổ quanh `ts`
+        // bằng 1 truy vấn SQLite duy nhất (`history_around`) thay vì cuộn từng trang.
+        if ts > 0 {
+            let tid_fast = tid.clone();
+            if let Ok(Ok((mut win, has_older, has_newer))) =
+                spawn_bg(async move { api::history_around(&tid_fast, ts, 35, 35).await }).await
+            {
+                dedupe_messages(&mut win);
+                if let Some(i) = find_msg_pos(&win, &msg_id, &cli_id, ts) {
+                    let still_active =
+                        cx.update(|cx| store.read(cx).active.as_deref() == Some(tid.as_str()));
+                    if !still_active {
+                        return;
+                    }
+                    store.update(cx, |s, cx| {
+                        s.messages = win;
+                        s.has_older = has_older;
+                        s.has_newer = has_newer;
+                        s.at_bottom = !has_newer;
+                        s.loading_chat = false;
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    cx.update(|cx| scroll_and_flash(store, i, ts, cx));
+                    return;
+                }
+            }
+        }
+
         let tid_bg = tid.clone();
         let mid_bg = msg_id.clone();
         let cid_bg = cli_id.clone();
@@ -3559,6 +3611,28 @@ pub fn jump_to_with_preview(
         }
     })
     .detach();
+}
+
+/// Quay tức thì từ cửa sổ lịch sử cũ (`has_newer == true`) về các tin nhắn mới nhất.
+pub fn jump_to_latest(store: Entity<AppStore>, cx: &mut App) {
+    let tid_opt = store.update(cx, |s, cx| {
+        let tid = s.active.clone()?;
+        s.has_newer = false;
+        s.at_bottom = true;
+        s.unread_below = 0;
+        if let Ok(mut local) = api::history_instant(&tid) {
+            dedupe_messages(&mut local);
+            s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
+            s.messages = local;
+        }
+        s.scroll_seq = s.scroll_seq.wrapping_add(1);
+        cx.emit(AppEvent::ScrollChatBottom);
+        cx.notify();
+        Some(tid)
+    });
+    if tid_opt.is_some() {
+        mark_active_read_now(store, cx);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ pub struct AppStore {
     pub loading_chat: bool,
     pub chat_seq: u64,
     pub has_older: bool,
+    pub has_newer: bool,
     pub load_older_busy: bool,
 
     // --- Tìm kiếm, Bộ lọc, Nhãn, Ẩn hội thoại ---
@@ -260,6 +261,7 @@ impl AppStore {
             loading_chat: false,
             chat_seq: 0,
             has_older: true,
+            has_newer: false,
             load_older_busy: false,
             search: String::new(),
             search_open: false,

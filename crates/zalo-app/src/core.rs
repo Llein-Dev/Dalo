@@ -87,7 +87,9 @@ impl AppCore {
         // Nếu đã có `session.json` kèm `uid`, mở thẳng DB riêng `<data_dir>/accounts/<uid>/zalo-lite.db`
         // ngay khi khởi động để tuyệt đối không lẫn dữ liệu tài khoản cũ.
         let db = if let Some(uid) = crate::session::peek_session_uid(&data_dir) {
-            Db::open_for_account(&data_dir, &uid)?
+            let d = Db::open_for_account(&data_dir, &uid)?;
+            d.backfill_fts5_background();
+            d
         } else {
             Db::open(&data_dir)?
         };

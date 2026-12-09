@@ -1457,6 +1457,27 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                         merge_duplicate_message(&mut s.messages[idx], m);
                         dedupe_messages(&mut s.messages);
                         s.messages.sort_by_key(|x| x.ts);
+                    } else if s.has_newer {
+                        // Đang xem cửa sổ lịch sử cũ (sau khi nhảy tìm kiếm):
+                        // không trộn tin live mới vào cửa sổ cũ; nếu là tin của mình thì kéo về mới nhất,
+                        // còn tin đối phương chỉ tăng badge `unread_below`.
+                        if m.mine {
+                            s.has_newer = false;
+                            if let Ok(mut local) = api::history_instant(&tid) {
+                                dedupe_messages(&mut local);
+                                s.has_older = local.len() >= crate::app::chat_actions::INITIAL_CHAT_LIMIT;
+                                s.messages = local;
+                            }
+                            s.messages.push(m);
+                            dedupe_messages(&mut s.messages);
+                            s.messages.sort_by_key(|x| x.ts);
+                            s.at_bottom = true;
+                            s.unread_below = 0;
+                            s.scroll_seq = s.scroll_seq.saturating_add(1);
+                            cx.emit(AppEvent::ScrollChatBottom);
+                        } else {
+                            s.unread_below = s.unread_below.saturating_add(1);
+                        }
                     } else {
                         let stick = s.at_bottom || m.mine;
                         let is_mine = m.mine;
@@ -2183,6 +2204,14 @@ fn sys_call_decline_with_reply(store: Entity<AppStore>, message: String, cx: &mu
                     let ts = now_ms();
                     sync_thread_preview_in_store(s, &peer_uid, &trimmed, ts);
                     if s.active.as_deref() == Some(peer_uid.as_str()) {
+                        if s.has_newer {
+                            s.has_newer = false;
+                            if let Ok(mut local) = api::history_instant(&peer_uid) {
+                                dedupe_messages(&mut local);
+                                s.has_older = local.len() >= crate::app::chat_actions::INITIAL_CHAT_LIMIT;
+                                s.messages = local;
+                            }
+                        }
                         let new_id = if mid.is_empty() { cli.clone() } else { mid };
                         let dup = s.messages.iter().any(|m| {
                             (!new_id.is_empty() && m.id == new_id)
