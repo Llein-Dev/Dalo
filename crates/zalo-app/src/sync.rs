@@ -134,6 +134,10 @@ struct Inner {
     reprepare_attempts: u32,
     /// Watermark đồng bộ tăng dần (`partition_key -> (min_ts, max_ts, full_synced)`) nạp từ SQLite.
     watermarks: HashMap<String, (i64, i64, bool)>,
+    /// Chế độ đồng bộ toàn bộ (`start_full`): bỏ trần `MAX_SYNC_CONVS = 250` để kéo đủ mọi hội thoại.
+    full_mode: bool,
+    /// Các partition gặp lỗi giải mã protobuf/zstd trong phiên — tuyệt đối không đánh dấu `full_synced = true`.
+    decode_failed_partitions: HashSet<String>,
     /// Số liệu tóm tắt cuối phiên để UI vẫn hiện "Đồng bộ xong" sau khi giải phóng buffer RAM.
     final_convs_count: usize,
     final_finished_count: usize,
@@ -167,6 +171,8 @@ impl Inner {
         self.round_seen.shrink_to_fit();
         self.watermarks.clear();
         self.watermarks.shrink_to_fit();
+        self.decode_failed_partitions.clear();
+        self.decode_failed_partitions.shrink_to_fit();
         self.record = None;
         self.ek = None;
     }
@@ -401,15 +407,24 @@ fn emit_throttled(core: &AppCore, st: &mut Inner) {
     }
 }
 
+const SYNC_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+
 fn slog(core: &AppCore, msg: impl AsRef<str>) {
     use std::io::Write;
     let dir = core.account_data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("sync.log"))
+    let log_path = dir.join("sync.log");
+    if std::fs::metadata(&log_path).is_ok_and(|m| m.len() >= SYNC_LOG_MAX_BYTES) {
+        let _ = std::fs::rename(&log_path, dir.join("sync.log.1"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    if let Ok(mut f) = opts.open(&log_path) {
         let _ = writeln!(f, "[{}] {}", now_ms() % 1_000_000, msg.as_ref());
     }
 }
@@ -473,6 +488,7 @@ fn fail(core: &AppCore, msg: &str) {
 /// Hoàn tất an toàn phần đã đồng bộ khi đã nhận đủ dữ liệu gần nhất (>= 100 hội thoại)
 /// nhưng điện thoại dừng/hết phiên ở các đợt tin cũ hơn.
 fn complete_synced_so_far(core: &AppCore, reason: &str) {
+    let guard = core.session_guard();
     let mgr = core.sync.clone();
     let (fin, msgs, sids) = {
         let Ok(mut st) = mgr.lock() else { return };
@@ -497,17 +513,38 @@ fn complete_synced_so_far(core: &AppCore, reason: &str) {
         format!("ALL DONE (partial={reason}) finished={fin} msgs={msgs}"),
     );
     release_sids_list(core, sids, core_sync::RELEASE_SUCCESS, "req_sync_msg_done");
-    core.db.set_setting("initial_sync_done", "1");
     if let Ok(mut q) = mgr.queue.lock() {
         *q = None;
     }
-    let _ = core.db.repair_synced_message_labels();
-    core.db.shrink_memory();
+    if !core.check_session_guard(&guard) {
+        return;
+    }
+    core.db.set_setting("initial_sync_done", "1");
     let core_res = core.clone();
     tokio::spawn(async move {
+        if !core_res.check_session_guard(&guard) {
+            return;
+        }
+        let db_rep = core_res.db.clone();
+        let core_chk = core_res.clone();
+        let guard_chk = guard.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if core_chk.check_session_guard(&guard_chk) {
+                let _ = db_rep.repair_synced_message_labels();
+                db_rep.run_pragma_optimize();
+                db_rep.shrink_memory();
+            }
+        })
+        .await;
+        if !core_res.check_session_guard(&guard) {
+            return;
+        }
         let n = core_res.resolve_unknown_senders(None, 1000).await;
         if n > 0 {
             slog(&core_res, format!("RESOLVED {n} unknown group member names"));
+        }
+        if core_res.check_session_guard(&guard) {
+            core_res.emit("sync-postprocess-done", json!({}));
         }
     });
 }
@@ -707,10 +744,10 @@ pub async fn start(core: &Arc<AppCore>) -> Result<Value, String> {
     start_with_options(core, 0, None).await
 }
 
-/// Xoá watermark diff và chạy đồng bộ toàn bộ lại từ đầu.
+/// Xoá watermark diff và chạy đồng bộ toàn bộ lại từ đầu (không áp trần 250 hội thoại).
 pub async fn start_full(core: &Arc<AppCore>) -> Result<Value, String> {
     core.db.clear_sync_watermarks();
-    start_with_options(core, 0, None).await
+    start_with_mode(core, 0, None, true).await
 }
 
 pub async fn start_with_temp_key(
@@ -725,6 +762,16 @@ pub async fn start_with_options(
     sync_type: i32,
     temp_key: Option<String>,
 ) -> Result<Value, String> {
+    start_with_mode(core, sync_type, temp_key, false).await
+}
+
+async fn start_with_mode(
+    core: &Arc<AppCore>,
+    sync_type: i32,
+    temp_key: Option<String>,
+    full_mode: bool,
+) -> Result<Value, String> {
+    let guard = core.session_guard();
     let mgr = core.sync.clone();
     {
         let mut st = mgr.lock()?;
@@ -773,6 +820,10 @@ pub async fn start_with_options(
     let sync_id = core_sync::random_sync_id();
     let mut gmap = friend_info_map(core).await;
     let me_global = my_global_id(core).await;
+    if !core.check_session_guard(&guard) {
+        abort_start(core, "Phiên đã thay đổi");
+        return Err("Phiên đã thay đổi".into());
+    }
     if !me_global.is_empty() {
         core.db.set_setting("me_global", &me_global);
     }
@@ -833,6 +884,8 @@ pub async fn start_with_options(
         st.done_chunks = 0;
         st.reprepare_attempts = 0;
         st.watermarks = core.db.get_sync_watermarks();
+        st.full_mode = full_mode;
+        st.decode_failed_partitions.clear();
         st.final_convs_count = 0;
         st.final_finished_count = 0;
         st.last_emit = Some(Instant::now());
@@ -1250,15 +1303,16 @@ async fn maybe_finish_round(
     if phase == "conversation" {
         let body = core_sync::release_body(&conv_sid, "req_sync_conv_done");
         let _ = core.ws_send(core_sync::CMD_SYNC_RELEASE, 0, &body.to_string());
-        let (raw_len, capped_len) = {
+        let (raw_len, capped_len, full_mode) = {
             let mut st = mgr.lock()?;
             let before = st.convs.len();
-            cap_recent_conversations(&mut st.convs, MAX_SYNC_CONVS);
-            (before, st.convs.len())
+            let fm = st.full_mode;
+            cap_recent_conversations(&mut st.convs, MAX_SYNC_CONVS, fm);
+            (before, st.convs.len(), fm)
         };
         slog(
             core,
-            format!("CONVERSATION DONE convs={raw_len} capped={capped_len}"),
+            format!("CONVERSATION DONE convs={raw_len} capped={capped_len} full_mode={full_mode}"),
         );
         start_message_pipeline(core, mgr).await?;
     } else if phase == "message" {
@@ -1497,6 +1551,109 @@ async fn watchdog(core: Arc<AppCore>, mgr: Arc<SyncManager>, expected_gen: u64) 
     }
 }
 
+/// Trần tối đa cho 1 blob đồng bộ tải từ CDN (64 MiB) và 1 chunk sau giải nén zstd (32 MiB).
+const MAX_SYNC_BLOB_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DECOMPRESSED_BATCH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Tách dải chỉ số `(start, end)` của các chunk `[u32 LE len][payload]` ngay trên `&blob`
+/// mà không sao chép ra `Vec<Vec<u8>>` trung gian.
+fn split_chunk_ranges(buf: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 4 <= buf.len() {
+        let n = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        if n == 0 || off + 4 + n > buf.len() {
+            break;
+        }
+        out.push((off + 4, off + 4 + n));
+        off += 4 + n;
+    }
+    out
+}
+
+/// Đọc trước `Frame_Content_Size` (nếu có) trong header khung zstd (`0xFD2FB528`) để từ chối
+/// tức thì các gói nén dị thường khai báo kích thước giải nén vượt trần 32 MiB trước khi cấp phát RAM.
+fn zstd_declared_content_size(frame: &[u8]) -> Option<u64> {
+    if frame.len() < 5 || frame[..4] != [0x28, 0xB5, 0x2F, 0xFD] {
+        return None;
+    }
+    let fhd = frame[4];
+    let fcs_flag = fhd >> 6;
+    let single_segment = (fhd & 0x20) != 0;
+    let dict_id_flag = fhd & 0x03;
+    let win_len = if single_segment { 0usize } else { 1usize };
+    let dict_len = match dict_id_flag {
+        0 => 0usize,
+        1 => 1usize,
+        2 => 2usize,
+        _ => 4usize,
+    };
+    let fcs_off = 5 + win_len + dict_len;
+    match fcs_flag {
+        0 if single_segment => frame.get(fcs_off).map(|&b| b as u64),
+        0 => None,
+        1 => {
+            let b = frame.get(fcs_off..fcs_off + 2)?;
+            Some(u16::from_le_bytes([b[0], b[1]]) as u64 + 256)
+        }
+        2 => {
+            let b = frame.get(fcs_off..fcs_off + 4)?;
+            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64)
+        }
+        _ => {
+            let b = frame.get(fcs_off..fcs_off + 8)?;
+            Some(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        }
+    }
+}
+
+fn decompress_bounded(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() > MAX_DECOMPRESSED_CHUNK_BYTES {
+        return Err(format!(
+            "sync zstd chunk nén quá lớn ({} B)",
+            data.len()
+        ));
+    }
+    if let Some(declared) = zstd_declared_content_size(data) {
+        if declared > MAX_DECOMPRESSED_CHUNK_BYTES as u64 {
+            return Err(format!(
+                "sync zstd khai báo kích thước giải nén vượt trần 32 MiB ({declared} B)"
+            ));
+        }
+    }
+    let plain = core_sync::decompress(data).map_err(|e| e.to_string())?;
+    if plain.len() > MAX_DECOMPRESSED_CHUNK_BYTES {
+        return Err(format!(
+            "sync zstd giải nén vượt trần 32 MiB ({} B)",
+            plain.len()
+        ));
+    }
+    Ok(plain)
+}
+
+fn record_decode_failed_batch(mgr: &Arc<SyncManager>, batch: &core_sync::UploadBatch) {
+    let Ok(mut st) = mgr.lock() else { return };
+    if !batch.scopes.is_empty() {
+        for sc in &batch.scopes {
+            let key = normalize_partition(&sc.partition);
+            if !key.is_empty() && key != "0" {
+                st.decode_failed_partitions.insert(key);
+            }
+        }
+    } else if let Some(keys) = st
+        .sessions
+        .get(&batch.sync_id)
+        .map(|s| s.round_to.keys().cloned().collect::<Vec<_>>())
+    {
+        for key in keys {
+            st.decode_failed_partitions.insert(key);
+        }
+    }
+}
+
 async fn process_batch(
     core: &Arc<AppCore>,
     mgr: &Arc<SyncManager>,
@@ -1508,16 +1665,25 @@ async fn process_batch(
     if batch.msg_url.is_empty() {
         return Ok(());
     }
+    let guard = core.session_guard();
+    let uid_0 = guard.uid.clone();
+
     let blob = core_sync::download(&batch.msg_url)
         .await
         .map_err(|e| e.to_string())?;
-    let chunks: Vec<Vec<u8>> = core_sync::split_chunks(&blob)
-        .iter()
-        .map(|c| c.to_vec())
-        .collect();
+    if !core.check_session_guard(&guard) {
+        return Ok(());
+    }
+    if blob.len() > MAX_SYNC_BLOB_BYTES {
+        return Err(format!(
+            "sync blob vượt giới hạn an toàn 64 MiB ({} B)",
+            blob.len()
+        ));
+    }
+    let chunk_ranges = split_chunk_ranges(&blob);
     slog(
         core,
-        format!("DOWNLOAD bytes={} chunks={}", blob.len(), chunks.len()),
+        format!("DOWNLOAD bytes={} chunks={}", blob.len(), chunk_ranges.len()),
     );
 
     let (phase, ik, ek, record, gmap, me_global) = {
@@ -1548,31 +1714,52 @@ async fn process_batch(
         tokio::task::spawn_blocking(move || -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>), String> {
             let mut zp = Zproto::new().map_err(|e| e.to_string())?;
             let mut rec = record;
-            let mut plains = Vec::new();
-            for chunk in &chunks {
-                if batch_type == core_sync::BATCH_METADATA {
+            let mut plains = Vec::with_capacity(chunk_ranges.len());
+            let mut total_plain_bytes = 0usize;
+            for (start, end) in chunk_ranges {
+                let chunk = &blob[start..end];
+                let plain = if batch_type == core_sync::BATCH_METADATA {
                     let m = zp
                         .decrypt_metadata(chunk, &ik_pub, &ik_priv, &ek_priv)
                         .map_err(|e| e.to_string())?;
-                    let plain = core_sync::decompress(&m.plaintext).map_err(|e| e.to_string())?;
                     rec = Some(m.session_record);
-                    plains.push(plain);
+                    decompress_bounded(&m.plaintext)?
                 } else {
                     let rec_ref = rec
                         .as_ref()
                         .ok_or_else(|| "chưa có session record".to_string())?;
-                    let plain = zp
+                    let decrypted = zp
                         .decrypt_message(chunk, rec_ref)
                         .map_err(|e| e.to_string())?;
-                    plains.push(core_sync::decompress(&plain).map_err(|e| e.to_string())?);
+                    decompress_bounded(&decrypted)?
+                };
+                total_plain_bytes = total_plain_bytes.saturating_add(plain.len());
+                if total_plain_bytes > MAX_DECOMPRESSED_BATCH_BYTES {
+                    drop(blob);
+                    return Err(format!(
+                        "tổng dữ liệu giải nén của batch vượt 64 MiB ({total_plain_bytes} B)"
+                    ));
                 }
+                plains.push(plain);
             }
+            drop(blob);
             Ok((rec, plains))
         })
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|e| e.to_string())?;
 
-    let (new_record, plains) = dec;
+    let (new_record, plains) = match dec {
+        Ok(pair) => pair,
+        Err(e) => {
+            if phase == "message" {
+                record_decode_failed_batch(mgr, &batch);
+            }
+            return Err(e);
+        }
+    };
+    if !core.check_session_guard(&guard) {
+        return Ok(());
+    }
     if let Some(rec) = new_record {
         if let Ok(mut st) = mgr.lock() {
             if let Some(sess) = st.sessions.get_mut(&batch.sync_id) {
@@ -1585,10 +1772,7 @@ async fn process_batch(
 
     let mut saved: u64 = 0;
     let mut new_convs: Vec<Conversation> = Vec::new();
-    let me_uid = AppCore::lock(&core.ctx)
-        .ok()
-        .and_then(|g| g.uid.clone())
-        .unwrap_or_default();
+    let me_uid = uid_0.clone();
     if phase == "conversation" {
         for plain in &plains {
             if let Ok(chunk) = proto::parse_conversation_chunk(plain) {
@@ -1611,25 +1795,46 @@ async fn process_batch(
             Vec<crate::db::SyncMsgRow>,
             Option<crate::db::SyncConvUpdate>,
         )> = Vec::new();
+        let mut had_proto_decode_error = false;
         for plain in &plains {
-            if let Ok(chunk) = proto::parse_message_chunk(plain) {
-                for part in chunk.partitions {
-                    let msg_len = part.messages.len();
-                    let min_ts = part.messages.iter().map(|m| m.timestamp as i64).min();
-                    let max_ts = part.messages.iter().map(|m| m.timestamp as i64).max();
-                    if let Some((thread, rows, conv_upd)) =
-                        prepare_partition_batch(&part, &gmap, &me_global, &me_uid)
-                    {
-                        prepared.push((part.id, thread, msg_len, min_ts, max_ts, rows, conv_upd));
+            match proto::parse_message_chunk(plain) {
+                Ok(chunk) => {
+                    for part in chunk.partitions {
+                        let msg_len = part.messages.len();
+                        let min_ts = part.messages.iter().map(|m| m.timestamp as i64).min();
+                        let max_ts = part.messages.iter().map(|m| m.timestamp as i64).max();
+                        if let Some((thread, rows, conv_upd)) =
+                            prepare_partition_batch(&part, &gmap, &me_global, &me_uid)
+                        {
+                            prepared.push((part.id, thread, msg_len, min_ts, max_ts, rows, conv_upd));
+                        }
                     }
+                }
+                Err(e) => {
+                    had_proto_decode_error = true;
+                    slog(
+                        core,
+                        format!(
+                            "PROTO DECODE ERR sid={} idx={}: {e}",
+                            batch.sync_id, batch.idx
+                        ),
+                    );
                 }
             }
         }
+        if had_proto_decode_error {
+            record_decode_failed_batch(mgr, &batch);
+        }
         if !prepared.is_empty() {
             let db = core.db.clone();
+            let core_chk = core.clone();
+            let guard_chk = guard.clone();
             let results = tokio::task::spawn_blocking(move || {
                 let mut out = Vec::with_capacity(prepared.len());
                 for (part_id, thread, msg_len, min_ts, max_ts, rows, conv_upd) in prepared {
+                    if !core_chk.check_session_guard(&guard_chk) {
+                        break;
+                    }
                     let n = db.save_sync_partition_batch(&thread, &rows, conv_upd.as_ref());
                     let pkey = normalize_partition(&part_id);
                     db.upsert_sync_watermark(
@@ -1645,6 +1850,10 @@ async fn process_batch(
             })
             .await
             .map_err(|e| e.to_string())?;
+
+            if !core.check_session_guard(&guard) {
+                return Ok(());
+            }
 
             let mut stats_updates = Vec::with_capacity(results.len());
             for (part_id, msg_len, min_ts, n) in results {
@@ -1677,10 +1886,6 @@ async fn process_batch(
     // gồm cả thread ẩn/người lạ/OA/Cloud `My Documents` mà `get-last-msgs` không trả.
     let mut gmap = gmap;
     if phase == "conversation" && !new_convs.is_empty() {
-        let me_uid = AppCore::lock(&core.ctx)
-            .ok()
-            .and_then(|c| c.uid.clone())
-            .unwrap_or_default();
         // Giải mã ngay các `oneone/<globalId>` chưa có trong `gmap` (OA Báo Mới,
         // Nạp Điện Thoại, Cloud `My Documents`, người lạ) qua `/api/gid/decrypt` +
         // `getprofiles/v2` để phase message lưu thẳng vào `uid` số thật.
@@ -1701,9 +1906,15 @@ async fn process_batch(
         }
         if !unknown_gids.is_empty() {
             let dec = core.decrypt_global_ids(&unknown_gids).await;
+            if !core.check_session_guard(&guard) {
+                return Ok(());
+            }
             if !dec.is_empty() {
                 let uids: Vec<String> = dec.values().cloned().collect();
                 let profs = core.user_profiles_bulk(&uids).await;
+                if !core.check_session_guard(&guard) {
+                    return Ok(());
+                }
                 let mut added_pairs = Vec::new();
                 for (gid, uid) in dec {
                     let name = profs
@@ -1749,6 +1960,9 @@ async fn process_batch(
                 }
                 core.db.migrate_global_ids(&added_pairs, &me_global);
             }
+        }
+        if !core.check_session_guard(&guard) {
+            return Ok(());
         }
         for c in &new_convs {
             let (id, ctype, name) =
@@ -1844,6 +2058,7 @@ const DIFF_OVERLAP_MS: i64 = 60_000;
 /// Dựng query đồng bộ theo đợt có ưu tiên: sắp xếp hội thoại chưa xong theo
 /// `last_ts` giảm dần (mới nhất trước, tie-break theo `conv_id` cho ổn định)
 /// rồi lấy tối đa `max_convs` hội thoại cho đợt hiện tại.
+#[allow(dead_code)]
 fn build_queries(
     convs: &[Conversation],
     oldest: &HashMap<String, i64>,
@@ -1945,15 +2160,17 @@ fn mark_round_finished(
     }
 }
 
-/// Giữ tối đa `max_convs` hội thoại hoạt động gần nhất (`last_ts > 0`) để không tốn
-/// hàng chục phút đồng bộ các hội thoại chết nhiều năm trước ở tài khoản lớn.
-fn cap_recent_conversations(convs: &mut Vec<Conversation>, max_convs: usize) {
+/// Giữ tối đa `max_convs` hội thoại hoạt động gần nhất (`last_ts > 0`) ở chế độ thường;
+/// khi `full_mode == true` (`start_full`), giữ toàn bộ hội thoại hợp lệ không cắt 250.
+fn cap_recent_conversations(convs: &mut Vec<Conversation>, max_convs: usize, full_mode: bool) {
     convs.retain(|c| {
         let key = normalize_partition(&c.conv_id);
         c.last_ts > 0 && !key.is_empty() && key != "0"
     });
     convs.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.conv_id.cmp(&b.conv_id)));
-    convs.truncate(max_convs);
+    if !full_mode {
+        convs.truncate(max_convs);
+    }
 }
 
 /// Dựng JSON body cho `CMD_SYNC_REQUEST` (phase `"message"`) đồng thời ép chặt ngân sách
@@ -1995,27 +2212,18 @@ fn build_capped_message_request(
     }
 }
 
-/// Chia toàn bộ hội thoại chưa xong thành các gói `<= chunk_size` query (dưới trần 30 của Zalo PC).
-fn build_all_message_chunks(
-    convs: &[Conversation],
-    oldest: &HashMap<String, i64>,
-    finished: &HashSet<String>,
-    chunk_size: usize,
-) -> Vec<Vec<core_sync::SyncQuery>> {
-    let all = build_queries(convs, oldest, finished, MAX_SYNC_CONVS);
-    let step = chunk_size.max(1);
-    all.chunks(step).map(|c| c.to_vec()).collect()
-}
-
 /// Khởi động pha `"message"` theo mô hình Multi-Session Prepare Pipeline chuẩn Zalo PC:
 /// chia sẵn toàn bộ hội thoại thành các đợt `< 30` query và gửi ngay cửa sổ đầu tiên
 /// (`MAX_OPEN_MESSAGE_SIDS` = 4 phiên song song) để điện thoại chuẩn bị một lượt,
 /// không bị khoảng trống hàng đợi gây chớp tắt hay đứng giữa chừng.
 async fn start_message_pipeline(core: &Arc<AppCore>, mgr: &Arc<SyncManager>) -> Result<(), String> {
+    let guard = core.session_guard();
     let (chunks, skipped_cnt, delta_cnt, full_cnt, total_convs) = {
         let mut st = mgr.lock()?;
         let cap = if SINGLE_MESSAGE_ROUND {
             FIRST_CHUNK_CONVS
+        } else if st.full_mode {
+            usize::MAX
         } else {
             MAX_SYNC_CONVS
         };
@@ -2065,12 +2273,15 @@ async fn start_message_pipeline(core: &Arc<AppCore>, mgr: &Arc<SyncManager>) -> 
             st.clear_runtime_buffers();
             emit(core, &st);
         }
-        core.db.set_setting("initial_sync_done", "1");
-        slog(core, "ALL DONE (no queries / up-to-date)");
         if let Ok(mut q) = mgr.queue.lock() {
             *q = None;
         }
-        core.db.shrink_memory();
+        if core.check_session_guard(&guard) {
+            core.db.set_setting("initial_sync_done", "1");
+            core.db.run_pragma_optimize();
+            core.db.shrink_memory();
+        }
+        slog(core, "ALL DONE (no queries / up-to-date)");
         return Ok(());
     }
     dispatch_pending_message_chunks(core, mgr).await
@@ -2286,6 +2497,7 @@ async fn on_message_session_finished(
     mgr: &Arc<SyncManager>,
     sid: &str,
 ) -> Result<(), String> {
+    let guard = core.session_guard();
     let (all_done, has_pending, chunk_idx, finished_len, total_convs, total_msgs, release_all, finished_marks) = {
         let mut st = mgr.lock()?;
         let Some(sess) = st.sessions.get_mut(sid) else {
@@ -2300,9 +2512,12 @@ async fn on_message_session_finished(
         let counts = sess.counts.clone();
         let oldest = st.oldest.clone();
         mark_round_finished(&round_to, &counts, &oldest, &mut st.finished);
+        // Chỉ cho phép đánh dấu `mark_full = true` với các partition giải mã sạch 100% không lỗi protobuf/zstd.
         let finished_marks: Vec<(String, i64)> = round_to
             .iter()
-            .filter(|(k, _)| st.finished.contains(*k))
+            .filter(|(k, _)| {
+                st.finished.contains(*k) && !st.decode_failed_partitions.contains(*k)
+            })
             .map(|(k, v)| (k.clone(), *v))
             .collect();
         st.done_chunks += 1;
@@ -2341,10 +2556,15 @@ async fn on_message_session_finished(
             (false, has_pending, cidx, fin, tot, msgs, Vec::new(), finished_marks)
         }
     };
-    if !finished_marks.is_empty() {
+    if !finished_marks.is_empty() && core.check_session_guard(&guard) {
         let db = core.db.clone();
+        let core_chk = core.clone();
+        let guard_chk = guard.clone();
         let _ = tokio::task::spawn_blocking(move || {
             for (k, max_ts) in finished_marks {
+                if !core_chk.check_session_guard(&guard_chk) {
+                    break;
+                }
                 db.upsert_sync_watermark(&k, "", 0, max_ts, true);
             }
         })
@@ -2356,22 +2576,39 @@ async fn on_message_session_finished(
     );
     if all_done {
         release_sids_list(core, release_all, core_sync::RELEASE_SUCCESS, "req_sync_msg_done");
-        core.db.set_setting("initial_sync_done", "1");
         slog(core, "ALL DONE");
         if let Ok(mut q) = mgr.queue.lock() {
             *q = None;
         }
-        core.db.shrink_memory();
+        if !core.check_session_guard(&guard) {
+            return Ok(());
+        }
+        core.db.set_setting("initial_sync_done", "1");
         let core_res = core.clone();
         tokio::spawn(async move {
+            if !core_res.check_session_guard(&guard) {
+                return;
+            }
             let db_rep = core_res.db.clone();
+            let core_chk = core_res.clone();
+            let guard_chk = guard.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = db_rep.repair_synced_message_labels();
+                if core_chk.check_session_guard(&guard_chk) {
+                    let _ = db_rep.repair_synced_message_labels();
+                    db_rep.run_pragma_optimize();
+                    db_rep.shrink_memory();
+                }
             })
             .await;
+            if !core_res.check_session_guard(&guard) {
+                return;
+            }
             let n = core_res.resolve_unknown_senders(None, 1000).await;
             if n > 0 {
                 slog(&core_res, format!("RESOLVED {n} unknown group member names"));
+            }
+            if core_res.check_session_guard(&guard) {
+                core_res.emit("sync-postprocess-done", json!({}));
             }
         });
         return Ok(());
@@ -2387,6 +2624,19 @@ async fn on_message_session_finished(
         dispatch_pending_message_chunks(core, mgr).await?;
     }
     Ok(())
+}
+
+/// Nâng loại tin nhắn khi protobuf trả `webchat` nhưng payload JSON là thẻ `chat.ecard`
+/// (nhắc hẹn `action.open.reminder`, thiệp chào mừng `action.open.sendsticker` / `ecard_`).
+fn refine_sync_msg_type(base_type: String, content_json: &str) -> String {
+    if base_type == "webchat"
+        && (content_json.contains("action.open.reminder")
+            || content_json.contains("action.open.sendsticker")
+            || (content_json.contains("show.profile") && content_json.contains("ecard_")))
+    {
+        return "chat.ecard".to_string();
+    }
+    base_type
 }
 
 /// Chuẩn hoá một partition thành danh sách bản ghi phẳng + metadata hội thoại để lưu 1 transaction.
@@ -2413,21 +2663,52 @@ fn prepare_partition_batch(
         return None;
     }
     let mut rows = Vec::with_capacity(part.messages.len());
+    let mut deleted_in_part: HashSet<String> = HashSet::new();
+    let mut recalled_in_part: HashSet<String> = HashSet::new();
     for m in &part.messages {
-        let msg_type = msg_type_name(m.msg_type);
-        let (mut content_json, mut text) = message_content(m, &msg_type, gmap);
-        if text.is_empty() && content_json.is_empty() {
-            continue;
-        }
+        let base_type = msg_type_name(m.msg_type);
+        let (mut content_json, mut text) = message_content(m, &base_type, gmap);
+        let msg_type = refine_sync_msg_type(base_type, &content_json);
         let mut recall_ids = Vec::new();
-        if msg_type == "chat.undo" {
+        let mut delete_ids = Vec::new();
+        if msg_type == "chat.delete" {
+            delete_ids = crate::chat::deleted_ids_from_content(&content_json);
+            if delete_ids.is_empty() && !m.content.trim().is_empty() {
+                delete_ids = crate::chat::deleted_ids_from_content(&m.content);
+            }
+            if delete_ids.is_empty() {
+                continue;
+            }
+            for id in &delete_ids {
+                deleted_in_part.insert(id.clone());
+            }
+            text.clear();
+            content_json.clear();
+        } else if msg_type == "chat.undo" {
             recall_ids = crate::chat::recalled_ids_from_content(&content_json);
+            if recall_ids.is_empty() && !m.content.trim().is_empty() {
+                recall_ids = crate::chat::recalled_ids_from_content(&m.content);
+            }
+            for id in &recall_ids {
+                recalled_in_part.insert(id.clone());
+            }
             text = "Tin nhắn đã được thu hồi".to_string();
             content_json = r#"{"recalled":true}"#.to_string();
+        } else if text.is_empty() && content_json.is_empty() {
+            continue;
         }
         let mine = m.sender_id == "0"
             || (!me_uid.is_empty() && m.sender_id == me_uid)
             || (!me_global.is_empty() && m.sender_id == me_global);
+        let sender_uid = if mine {
+            me_uid.to_string()
+        } else {
+            gmap.get(&m.sender_id)
+                .map(|f| f.uid.as_str())
+                .filter(|u| !u.is_empty())
+                .unwrap_or(m.sender_id.as_str())
+                .to_string()
+        };
         let sender = if mine {
             String::new()
         } else {
@@ -2448,6 +2729,7 @@ fn prepare_partition_batch(
         rows.push(crate::db::SyncMsgRow {
             direction: if mine { "me".to_string() } else { "them".to_string() },
             sender,
+            sender_uid,
             text,
             ts: m.timestamp as i64,
             msg_id: mid_opt,
@@ -2455,6 +2737,7 @@ fn prepare_partition_batch(
             msg_type,
             content: content_json,
             recall_ids,
+            delete_ids,
         });
     }
     if rows.is_empty() {
@@ -2486,14 +2769,31 @@ fn prepare_partition_batch(
         .get(&global_key)
         .map(|f| f.name.clone())
         .unwrap_or_default();
+    let is_deleted_target = |m: &proto::SyncMessage| -> bool {
+        if deleted_in_part.is_empty() {
+            return false;
+        }
+        (!m.global_id.is_empty() && deleted_in_part.contains(&m.global_id))
+            || (m.client_id > 0 && deleted_in_part.contains(&m.client_id.to_string()))
+    };
     let last = part
         .messages
         .iter()
-        .filter(|m| msg_type_name(m.msg_type) != "chat.delete")
+        .filter(|m| msg_type_name(m.msg_type) != "chat.delete" && !is_deleted_target(m))
         .max_by_key(|m| m.timestamp);
     let conv_upd = if let Some(m) = last {
-        let mt = msg_type_name(m.msg_type);
-        let (content_json, text) = message_content(m, &mt, gmap);
+        let base_mt = msg_type_name(m.msg_type);
+        let (content_json, raw_text) = message_content(m, &base_mt, gmap);
+        let mut mt = refine_sync_msg_type(base_mt, &content_json);
+        let is_recalled_target = (!m.global_id.is_empty()
+            && recalled_in_part.contains(&m.global_id))
+            || (m.client_id > 0 && recalled_in_part.contains(&m.client_id.to_string()));
+        let text = if mt == "chat.undo" || is_recalled_target {
+            mt = "chat.undo".to_string();
+            "Tin nhắn đã được thu hồi".to_string()
+        } else {
+            raw_text
+        };
         let hint_oa = any_oa_msg || crate::chat::content_hints_oa(&mt, &content_json);
         let label: String = text.chars().take(120).collect();
         let last_cid = if m.client_id > 0 {
@@ -2881,29 +3181,28 @@ fn extract_sync_mentions(
     Some(Value::Array(arr))
 }
 
-/// Bảng `msgType` số → chuỗi của Zalo PC.
+/// Bảng `msgType` số → chuỗi của Zalo PC & ZDB4 (`transfer-sync-v2`).
 fn msg_type_name(t: i32) -> String {
     match t {
-        0 => "webchat",
-        2 => "chat.doodle",
-        3 => "chat.photo",
-        4 => "chat.photo",
+        0 | 1 | 20 => "webchat",
+        2 | 37 => "chat.doodle",
+        3 | 4 | 31 | 32 => "chat.photo",
         6 => "chat.voice",
         10 => "chat.sticker",
-        12 => "chat.recommended",
+        12 | 38 => "chat.recommended",
+        14 | 16 | 17 | 28 | 51 => "chat.ecard",
         15 => "chat.list.action",
-        18 => "chat.location.new",
-        19 => "chat.video.msg",
-        20 => "webchat",
-        22 => "share.file",
-        23 => "chat.gif",
-        24 => "chat.webcontent",
+        18 | 43 => "chat.location.new",
+        19 | 44 => "chat.video.msg",
+        21 | 40 => "chat.link",
+        22 | 46 => "share.file",
+        23 | 49 => "chat.gif",
+        24 | 52 => "chat.webcontent",
         25 => "chat.video.live.msg",
         26 => "group.poll",
-        31 => "chat.photo",
         33 => "chat.delete",
-        36 => "chat.undo",
-        53 => "chat.webcontent.v2",
+        36 | 45 => "chat.undo",
+        53 | 61 => "chat.webcontent.v2",
         _ => "webchat",
     }
     .to_string()
@@ -3477,10 +3776,83 @@ mod tests {
         convs.push(make_conv("oneone/dead", 1, 0));
         convs.push(make_conv("0", 1, 9_999_999));
 
-        cap_recent_conversations(&mut convs, MAX_SYNC_CONVS);
+        let mut full_convs = convs.clone();
+        cap_recent_conversations(&mut convs, MAX_SYNC_CONVS, false);
         assert_eq!(convs.len(), MAX_SYNC_CONVS);
         assert_eq!(convs.first().unwrap().conv_id, "oneone/u320");
         assert_eq!(convs.last().unwrap().conv_id, "oneone/u071");
+
+        // Khi `full_mode = true` (`start_full`), giữ trọn 320 hội thoại hợp lệ (vẫn lọc dead/0).
+        cap_recent_conversations(&mut full_convs, MAX_SYNC_CONVS, true);
+        assert_eq!(full_convs.len(), 320);
+        assert_eq!(full_convs.first().unwrap().conv_id, "oneone/u320");
+        assert_eq!(full_convs.last().unwrap().conv_id, "oneone/u001");
+    }
+
+    #[test]
+    fn prepare_partition_batch_preserves_sender_uid_extracts_delete_ids_and_maps_types() {
+        assert_eq!(msg_type_name(44), "chat.video.msg");
+        assert_eq!(msg_type_name(19), "chat.video.msg");
+        assert_eq!(msg_type_name(14), "chat.ecard");
+
+        let gm = gmap(&[("GID_SENDER_1", "1000888", "Minh Nguyễn")]);
+        let part = proto::Partition {
+            id: "group/500001".to_string(),
+            messages: vec![
+                proto::SyncMessage {
+                    sender_id: "GID_SENDER_1".to_string(),
+                    timestamp: 1_000,
+                    global_id: "m_keep".to_string(),
+                    client_id: 111,
+                    content: r#"{"action":"action.open.reminder","title":"Họp 9h"}"#.to_string(),
+                    msg_type: 0,
+                    ..Default::default()
+                },
+                proto::SyncMessage {
+                    sender_id: "GID_SENDER_1".to_string(),
+                    timestamp: 2_000,
+                    global_id: "m_del_target".to_string(),
+                    client_id: 222,
+                    content: "tin sẽ bị xoá".to_string(),
+                    msg_type: 0,
+                    ..Default::default()
+                },
+                proto::SyncMessage {
+                    sender_id: "0".to_string(),
+                    timestamp: 3_000,
+                    global_id: "m_del_notice".to_string(),
+                    client_id: 333,
+                    content: r#"[{"globalDelMsgId":"m_del_target","clientDelMsgId":"222"}]"#
+                        .to_string(),
+                    msg_type: 33, // chat.delete
+                    ..Default::default()
+                },
+            ],
+        };
+
+        let (thread, rows, conv_upd) =
+            prepare_partition_batch(&part, &gm, "ME_GLOBAL", "999999").expect("prepared");
+        assert_eq!(thread, "500001");
+        assert_eq!(rows.len(), 3);
+
+        // 1) `sender` hiển thị tên thật nhưng `sender_uid` bảo toàn UID số gốc; thẻ reminder tự nâng lên `chat.ecard`.
+        assert_eq!(rows[0].sender, "Minh Nguyễn");
+        assert_eq!(rows[0].sender_uid, "1000888");
+        assert_eq!(rows[0].msg_type, "chat.ecard");
+
+        // 2) Bản ghi `chat.delete` (33) trích xuất đủ `delete_ids` và không lọt vào preview `conv_upd`.
+        assert_eq!(rows[2].msg_type, "chat.delete");
+        assert_eq!(
+            rows[2].delete_ids,
+            vec!["m_del_target".to_string(), "222".to_string()]
+        );
+        assert_eq!(rows[2].sender_uid, "999999");
+
+        let upd = conv_upd.expect("conv_upd");
+        assert_eq!(
+            upd.last_msg_id, "m_keep",
+            "preview phải bỏ qua cả dòng chat.delete lẫn tin m_del_target đã bị xoá trong cùng partition"
+        );
     }
 
     #[tokio::test]

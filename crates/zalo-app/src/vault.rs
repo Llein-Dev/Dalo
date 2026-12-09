@@ -12,7 +12,9 @@
 //! - Siết chặt quyền thư mục (`0700`) / tệp nhạy cảm & log (`0600`) trên Unix và dọn tệp WebKit cũ.
 
 use std::path::Path;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(test))]
 use std::sync::{Mutex, OnceLock};
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -23,12 +25,16 @@ use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
+#[cfg(not(test))]
 const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
+#[cfg(not(test))]
 const MASTER_KEY_USER: &str = "master_key_v1";
 const HKDF_SALT: &[u8] = b"zalux-r-vault-v1";
 const ARGON2_PREFIX: &str = "argon2id$";
 
+#[cfg(not(test))]
 static WARNED_VAULT: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
 static MASTER_KEY_CACHE: OnceLock<Mutex<Option<[u8; 32]>>> = OnceLock::new();
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -37,10 +43,12 @@ struct SessionSecretsPayload {
     cookies: String,
 }
 
+#[cfg(not(test))]
 fn cache_lock() -> &'static Mutex<Option<[u8; 32]>> {
     MASTER_KEY_CACHE.get_or_init(|| Mutex::new(None))
 }
 
+#[cfg(not(test))]
 fn warn_vault_once(err: &str) {
     if !WARNED_VAULT.swap(true, Ordering::Relaxed) {
         eprintln!(
@@ -91,6 +99,62 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// Logic lõi đọc/khởi tạo `master_key` 256-bit không bao giờ tự ý ghi đè khoá hiện hữu:
+/// - `read_entry` trả `Ok(Some(hex))`: giải mã 64-hex; nếu hỏng định dạng → trả `Err(...)`,
+///   **TUYỆT ĐỐI KHÔNG** gọi `write_entry` ghi đè khoá đã lưu trong OS Keyring!
+/// - `read_entry` trả `Ok(None)` (chỉ khi `keyring::Error::NoEntry`): sinh CSPRNG 32B mới và lưu.
+/// - `read_entry` trả `Err(e)` (Keyring bị khoá / lỗi DBus / lỗi IO): trả `Err(e)`, không ghi đè.
+pub fn load_or_create_master_key_with(
+    read_entry: impl FnOnce() -> Result<Option<String>, String>,
+    write_entry: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<[u8; 32], String> {
+    match read_entry()? {
+        Some(hex) => decode_hex(&hex)
+            .and_then(|v| <[u8; 32]>::try_from(v).ok())
+            .ok_or_else(|| {
+                "master_key_v1 trong OS Keyring hỏng định dạng (cần đúng 64 ký tự hex) — từ chối ghi đè khoá hiện hữu"
+                    .to_string()
+            }),
+        None => {
+            let fresh = random_bytes::<32>()?;
+            let hex_fresh = encode_hex(&fresh);
+            write_entry(&hex_fresh)?;
+            Ok(fresh)
+        }
+    }
+}
+
+/// Đọc hoặc khởi tạo `master_key` 256-bit trong OS Keyring, trả `Result` chi tiết khi lỗi.
+pub fn try_load_or_create_master_key() -> Result<[u8; 32], String> {
+    #[cfg(test)]
+    {
+        return Err("OS Keyring bị vô hiệu hoá trong #[cfg(test)]".to_string());
+    }
+
+    #[cfg(not(test))]
+    {
+        if let Ok(g) = cache_lock().lock() {
+            if let Some(k) = *g {
+                return Ok(k);
+            }
+        }
+        let entry =
+            keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER).map_err(|e| e.to_string())?;
+        let key = load_or_create_master_key_with(
+            || match entry.get_password() {
+                Ok(hex) => Ok(Some(hex)),
+                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            |hex_fresh| entry.set_password(hex_fresh).map_err(|e| e.to_string()),
+        )?;
+        if let Ok(mut g) = cache_lock().lock() {
+            *g = Some(key);
+        }
+        Ok(key)
+    }
+}
+
 /// Đọc hoặc khởi tạo `master_key` 256-bit duy nhất trong OS Keyring (cache trong RAM suốt phiên chạy).
 /// Trong `#[cfg(test)]` không bao giờ chạm OS Keyring thật để tránh làm bẩn keyring máy dev.
 pub fn load_or_create_master_key() -> Option<[u8; 32]> {
@@ -101,50 +165,13 @@ pub fn load_or_create_master_key() -> Option<[u8; 32]> {
 
     #[cfg(not(test))]
     {
-        if let Ok(g) = cache_lock().lock() {
-            if let Some(k) = *g {
-                return Some(k);
+        match try_load_or_create_master_key() {
+            Ok(k) => Some(k),
+            Err(e) => {
+                warn_vault_once(&e);
+                None
             }
         }
-        let entry = match keyring::Entry::new(KEYRING_SERVICE, MASTER_KEY_USER) {
-            Ok(e) => e,
-            Err(e) => {
-                warn_vault_once(&e.to_string());
-                return None;
-            }
-        };
-        let key = match entry.get_password() {
-            Ok(hex) => match decode_hex(&hex).and_then(|v| <[u8; 32]>::try_from(v).ok()) {
-                Some(k) => k,
-                None => {
-                    // Entry hỏng định dạng -> tạo mới khoá hợp lệ để không kẹt mãi.
-                    let fresh = random_bytes::<32>().ok()?;
-                    let hex_fresh = encode_hex(&fresh);
-                    if let Err(e) = entry.set_password(&hex_fresh) {
-                        warn_vault_once(&e.to_string());
-                        return None;
-                    }
-                    fresh
-                }
-            },
-            Err(keyring::Error::NoEntry) => {
-                let fresh = random_bytes::<32>().ok()?;
-                let hex_fresh = encode_hex(&fresh);
-                if let Err(e) = entry.set_password(&hex_fresh) {
-                    warn_vault_once(&e.to_string());
-                    return None;
-                }
-                fresh
-            }
-            Err(e) => {
-                warn_vault_once(&e.to_string());
-                return None;
-            }
-        };
-        if let Ok(mut g) = cache_lock().lock() {
-            *g = Some(key);
-        }
-        Some(key)
     }
 }
 
@@ -410,5 +437,70 @@ mod tests {
         let old_hash = format!("{:x}", md5::compute(format!("{old_salt}9876").as_bytes()));
         assert_eq!(verify_pin_hash(old_salt, &old_hash, "9876"), (true, true));
         assert_eq!(verify_pin_hash(old_salt, &old_hash, "0000"), (false, false));
+    }
+
+    #[test]
+    fn master_key_corrupt_hex_or_keyring_error_never_overwrites_existing_entry() {
+        // 1) Hex hỏng định dạng -> trả Err và TUYỆT ĐỐI không gọi write_entry.
+        let mut overwritten = false;
+        let res_corrupt = load_or_create_master_key_with(
+            || Ok(Some("not-valid-hex-zzzz".to_string())),
+            |_| {
+                overwritten = true;
+                Ok(())
+            },
+        );
+        assert!(res_corrupt.is_err(), "corrupt hex must fail closed");
+        assert!(!overwritten, "must never overwrite existing keyring entry on corrupt hex");
+
+        // 2) Hex sai độ dài (16 byte thay vì 32 byte) -> trả Err và không ghi đè.
+        let mut overwritten_short = false;
+        let res_short = load_or_create_master_key_with(
+            || Ok(Some("00112233445566778899aabbccddeeff".to_string())),
+            |_| {
+                overwritten_short = true;
+                Ok(())
+            },
+        );
+        assert!(res_short.is_err());
+        assert!(!overwritten_short);
+
+        // 3) Keyring đang khoá / lỗi truy cập -> trả Err và không ghi đè.
+        let mut overwritten_locked = false;
+        let res_locked = load_or_create_master_key_with(
+            || Err("Secret Service collection is locked".to_string()),
+            |_| {
+                overwritten_locked = true;
+                Ok(())
+            },
+        );
+        assert!(res_locked.is_err());
+        assert!(!overwritten_locked);
+
+        // 4) Chỉ khi NoEntry (`Ok(None)`) mới sinh khoá mới 32B (64 hex) và lưu vào Keyring.
+        let mut saved_hex = String::new();
+        let created = load_or_create_master_key_with(
+            || Ok(None),
+            |hex| {
+                saved_hex = hex.to_string();
+                Ok(())
+            },
+        )
+        .expect("NoEntry should create fresh 32B master key");
+        assert_eq!(saved_hex.len(), 64);
+        assert_eq!(encode_hex(&created), saved_hex);
+
+        // 5) Đọc lại đúng 64-hex đã lưu -> khớp khóa và không ghi lại.
+        let mut rewrote = false;
+        let loaded = load_or_create_master_key_with(
+            || Ok(Some(saved_hex.clone())),
+            |_| {
+                rewrote = true;
+                Ok(())
+            },
+        )
+        .expect("valid 64-hex should load");
+        assert_eq!(loaded, created);
+        assert!(!rewrote);
     }
 }

@@ -958,4 +958,42 @@ fn new_friend_prehydrate_va_theme_click_data_khong_404_va_bo_placeholder() {
     assert!(mg.stickers.contains(&(29557, 10882, 3)), "phải lấy đúng id/catId/type từ theme: {:?}", mg.stickers);
     assert!(!mg.stickers.iter().any(|(id, _, _)| *id == 28838), "không được dùng id 404 28838");
     assert!(!merged.subtitle.contains("Bạn và ."), "không giữ placeholder Bạn và .: {:?}", merged.subtitle);
+    assert!(mg.is_new_friend && !mg.is_birthday);
+}
+
+#[test]
+fn birthday_ecard_and_zinstant_never_flag_as_new_friend() {
+    let bday_ecard = json!({
+        "title": "Hôm nay là sinh nhật của Võ Như Vinh",
+        "description": "Hãy gửi lời chúc mừng sinh nhật đến bạn ấy",
+        "href": "https://res-zalo.zadn.vn/upload/media/2021/ecard_bd_01.png",
+        "params": json!({
+            "actions": [{
+                "actionId": "action.open.sendsticker",
+                "data": { "catId": 10651, "id": 26236, "type": 7 }
+            }]
+        }).to_string()
+    })
+    .to_string();
+    let rich_ec = rich_from_content("chat.ecard", &bday_ecard).expect("birthday ecard");
+    let g_ec = rich_ec.greeting.expect("birthday greeting");
+    assert!(g_ec.is_birthday, "phải đánh dấu is_birthday = true");
+    assert!(!g_ec.is_new_friend, "thiệp sinh nhật tuyệt đối không được bật is_new_friend");
+
+    let bday_zin = json!({
+        "params": json!({
+            "item": {
+                "zinstantdata_id": "templateId=99887",
+                "bundle_data": "{\"friend_uid\": \"987654321\"}",
+                "data_url": "https://zinst-stc.zadn.vn/static/bd/sample"
+            },
+            "customMsg": {
+                "msg": { "vi": "Chúc mừng sinh nhật Nguyễn Duy Hùng" }
+            }
+        }).to_string()
+    })
+    .to_string();
+    let rich_zin = rich_from_content("chat.webcontent", &bday_zin).expect("birthday zinstant");
+    let g_zin = rich_zin.greeting.expect("birthday zinstant greeting");
+    assert!(g_zin.is_birthday && !g_zin.is_new_friend);
 }

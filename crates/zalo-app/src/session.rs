@@ -5,7 +5,6 @@
 //! - Không log `secret_key`/cookie.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -99,19 +98,36 @@ fn read_session(data_dir: &Path) -> Option<SessionFile> {
 }
 
 fn write_session(data_dir: &Path, sess: &SessionFile) -> Result<(), String> {
+    use std::io::Write as _;
+
     let path = session_path(data_dir);
     let tmp = data_dir.join(format!("{SESSION_FILE}.tmp"));
     let raw = serde_json::to_vec_pretty(sess).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, raw).map_err(|e| format!("ghi {}: {e}", tmp.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(md) = std::fs::metadata(&tmp) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut f = opts
+        .open(&tmp)
+        .map_err(|e| format!("mở {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(md) = f.metadata() {
             let mut p = md.permissions();
-            p.set_mode(0o600);
-            let _ = std::fs::set_permissions(&tmp, p);
+            if p.mode() & 0o777 != 0o600 {
+                p.set_mode(0o600);
+                let _ = f.set_permissions(p);
+            }
         }
     }
+    f.write_all(&raw)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("ghi {}: {e}", tmp.display()))?;
+    drop(f);
     std::fs::rename(&tmp, &path).map_err(|e| format!("đổi tên {}: {e}", path.display()))?;
     Ok(())
 }
@@ -297,9 +313,10 @@ impl AppCore {
         };
         match qr::complete_login(&client, &mut work_ctx).await {
             Ok(sess) => {
-                // 1) Cô lập tuyệt đối theo tài khoản trước khi nạp/lưu phiên mới:
-                // chuyển SQLite sang `<data_dir>/accounts/<uid>/zalo-lite.db`, xoá sạch
-                // cache RAM & trạng thái sync của tài khoản trước đó.
+                // 1) Dừng ngay vòng lặp WS cũ, nâng `session_gen` và cô lập tuyệt đối theo tài khoản
+                // trước khi chuyển SQLite sang `<data_dir>/accounts/<uid>/zalo-lite.db`.
+                self.stop_live();
+                self.bump_session_gen();
                 if let Err(e) = self.db.switch_account(&self.data_dir, &sess.uid) {
                     eprintln!("[session] không chuyển được DB theo uid: {e}");
                     self.emit_status(json!({"state": "error", "message": e}));
@@ -450,6 +467,9 @@ impl AppCore {
 
         // 2-4) Đọc session.json + keyring + mở SQLite riêng của tài khoản trong `spawn_blocking`
         // để TUYỆT ĐỐI không chặn luồng UI / Tokio khi DB lớn chạy WAL recovery hoặc tạo index.
+        let prev_uid = self
+            .current_uid()
+            .or_else(|| self.db.current_owner_uid());
         let data_dir = self.data_dir.clone();
         let db = self.db.clone();
         let loaded = tokio::task::spawn_blocking(move || {
@@ -509,6 +529,15 @@ impl AppCore {
             return json!({"logged_in": false});
         };
 
+        if prev_uid.as_deref() != Some(sess.uid.as_str()) {
+            if prev_uid.is_some() {
+                self.stop_live();
+                crate::sync::reset_state(self);
+            }
+            self.bump_session_gen();
+            self.reset_account_caches();
+        }
+
         {
             let mut ctx = match Self::lock(&self.ctx) {
                 Ok(c) => c,
@@ -544,7 +573,7 @@ impl AppCore {
     }
 
     /// Gọi API nhẹ để kiểm tra phiên. `None` = không kết luận được (lỗi mạng).
-    async fn validate_session(&self) -> Option<bool> {
+    pub(crate) async fn validate_session(&self) -> Option<bool> {
         let (secret, cookies, imei, uid) = {
             let ctx = Self::lock(&self.ctx).ok()?;
             let secret = ctx.secret_key.clone()?;
@@ -575,12 +604,24 @@ impl AppCore {
             Ok(Err(zalo_core::error::ZaloApiError::Coded { code, .. })) if code == 600 => {
                 Some(false)
             }
+            Ok(Err(zalo_core::error::ZaloApiError::Http(e)))
+                if e.status()
+                    .is_some_and(|s| matches!(s.as_u16(), 401 | 403)) =>
+            {
+                Some(false)
+            }
+            Ok(Err(zalo_core::error::ZaloApiError::Message(msg)))
+                if msg.contains("HTTP 401") || msg.contains("HTTP 403") =>
+            {
+                Some(false)
+            }
             _ => None,
         }
     }
 
     /// Xoá phiên khi server báo hết hạn; emit `session-expired`.
     pub(crate) fn force_logout(&self) {
+        self.bump_session_gen();
         self.set_cancel(true);
         let _ = self.call.hangup();
         crate::group_engine::force_stop(self);
@@ -597,11 +638,12 @@ impl AppCore {
         self.emit("session-expired", json!({}));
     }
 
-    /// Đăng xuất. `wipe=true` xoá luôn tin nhắn/settings/log của tài khoản hiện tại trên máy.
+    /// Đăng xuất. `wipe=true` xoá luôn toàn bộ DB, tệp (`files/`), ảnh đệm (`thumbs/`) và log của tài khoản hiện tại trên máy.
     pub async fn logout(&self, wipe: bool) -> Result<(), String> {
         let acct_dir = self.account_data_dir();
         // Báo máy chủ Zalo thu hồi phiên (`POST /api/v2/login/logOut`, 12743) best-effort trước khi xoá local.
         let _ = self.logout_server().await;
+        self.bump_session_gen();
         self.set_cancel(true);
         let _ = self.call.hangup();
         crate::group_engine::force_stop(self);
@@ -610,13 +652,28 @@ impl AppCore {
         self.next_qr_generation();
         if wipe {
             self.db.wipe_all()?;
-            for name in ["sync.log", "ws.log", "call.log", "ui.log", "zalux-packs.json"] {
+        }
+        self.clear_session_state()?;
+        // Đóng toàn bộ 3 kết nối SQLite (`conn`, `read_conn`, `search_conn`) trên `accounts/<uid>/zalo-lite.db`
+        // TRƯỚC khi xoá thư mục tài khoản trên đĩa.
+        let _ = self.db.switch_to_empty();
+        if wipe {
+            let accounts_root = self.data_dir.join("accounts");
+            if acct_dir != self.data_dir && acct_dir.starts_with(&accounts_root) {
+                let _ = std::fs::remove_dir_all(&acct_dir);
+            }
+            for name in [
+                "sync.log",
+                "sync.log.1",
+                "ws.log",
+                "call.log",
+                "ui.log",
+                "zalux-packs.json",
+            ] {
                 let _ = std::fs::remove_file(acct_dir.join(name));
                 let _ = std::fs::remove_file(self.data_dir.join(name));
             }
         }
-        self.clear_session_state()?;
-        let _ = self.db.switch_to_empty();
         match std::fs::remove_file(session_path(&self.data_dir)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -690,6 +747,97 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(read_session(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_session_enforces_mode_0600_atomically() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-session-mode0600-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sess = SessionFile {
+            uid: "u999".into(),
+            encrypted_secrets: Some("sealed-payload".into()),
+            ..Default::default()
+        };
+        write_session(&dir, &sess).expect("write_session");
+        let md = std::fs::metadata(session_path(&dir)).expect("metadata");
+        assert_eq!(md.permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn logout_wipe_removes_account_files_thumbs_and_db_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-session-wipe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
+
+        let uid_a = "1000000001";
+        let uid_b = "1000000002";
+        core.db
+            .switch_account(&dir, uid_a)
+            .expect("switch_account uid_a");
+        {
+            let mut ctx = AppCore::lock(&core.ctx).unwrap();
+            ctx.uid = Some(uid_a.to_string());
+        }
+        write_session(
+            &dir,
+            &SessionFile {
+                uid: uid_a.to_string(),
+                secret_key: Some("sk".into()),
+                cookies: "a=b".into(),
+                ..Default::default()
+            },
+        )
+        .expect("write_session");
+
+        let acct_a = core.account_data_dir();
+        assert_eq!(acct_a, dir.join("accounts").join(uid_a));
+        let files_dir = acct_a.join("files").join("t1");
+        let thumbs_dir = acct_a.join("thumbs");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::create_dir_all(&thumbs_dir).unwrap();
+        std::fs::write(files_dir.join("sensitive.pdf"), b"secret-doc").unwrap();
+        std::fs::write(thumbs_dir.join("photo-orig.bin"), b"secret-img").unwrap();
+        std::fs::write(acct_a.join("sync.log"), b"log").unwrap();
+
+        // Tài khoản khác trên cùng máy phải được bảo toàn tuyệt đối.
+        let acct_b = dir.join("accounts").join(uid_b);
+        std::fs::create_dir_all(acct_b.join("files")).unwrap();
+        std::fs::write(acct_b.join("files").join("keep.txt"), b"keep").unwrap();
+
+        let gen_before = core.current_session_gen();
+        core.logout(true).await.expect("logout(wipe=true)");
+
+        assert!(core.current_session_gen() > gen_before);
+        assert!(
+            !acct_a.exists(),
+            "toàn bộ thư mục accounts/<uid> (files, thumbs, .db, -wal, -shm, log) phải bị xoá sạch"
+        );
+        assert!(!session_path(&dir).exists());
+        assert!(
+            acct_b.join("files").join("keep.txt").is_file(),
+            "không được đụng tới dữ liệu của tài khoản khác"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

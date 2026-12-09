@@ -1213,7 +1213,7 @@ async fn enter_call(core: &Arc<AppCore>, ring: GroupRing, expect: Option<u64>) {
         st.gen = core.group.next_gen();
         let mut gc = GroupCall::new(ring.clone(), now_ms() as u64);
         gc.set_self_media_state(muted_now, cam_on_now, IN_ROOM_CALL_STATE);
-        let (greet_tx, mut greet_rx) = mpsc::unbounded_channel::<()>();
+        let (greet_tx, greet_rx) = mpsc::unbounded_channel::<()>();
         st.greet_tx = Some(greet_tx);
         st.call = Some(gc);
         (st.gen, greet_rx)

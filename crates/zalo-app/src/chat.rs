@@ -21,6 +21,7 @@ impl AppCore {
 
     pub async fn threads(&self) -> Result<Vec<Value>, String> {
         let parts = self.session_parts()?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
         let mut ctx = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
@@ -29,7 +30,9 @@ impl AppCore {
         let cookies = parts.cookies;
 
         // Dọn globalId 32 ký tự rác từng lọt vào group_ids / conversations ở bản cũ.
-        self.db.prune_stale_global_id_groups();
+        if self.check_session_guard(&guard) {
+            self.db.prune_stale_global_id_groups();
+        }
 
         let group_host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
             .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
@@ -37,9 +40,14 @@ impl AppCore {
         // Bạn bè & OA đã theo dõi (1-1): dùng cache singleflight dùng chung `fetch_friends_raw`
         // (khớp chuẩn Zalo Web `count: 20000, incInvalid: 1, actiontime: 0`), chia sẻ với Danh bạ/Sync.
         let raw_friends = self.fetch_friends_raw(false).await?;
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         let mut out = Vec::new();
         let mut seen_friend = std::collections::HashSet::<String>::new();
         let mut gid_pairs: Vec<(String, String, String)> = Vec::new();
+        let mut send2me_id_found: Option<String> = None;
+        let mut friend_db_ops: Vec<FriendDbEntry> = Vec::with_capacity(raw_friends.len());
         for f in &raw_friends {
             let id = id_text(f.get("userId").or_else(|| f.get("uid")));
             if id.is_empty() || !seen_friend.insert(id.clone()) {
@@ -57,7 +65,7 @@ impl AppCore {
             let is_cloud = is_my_documents_profile(f, name, &avatar);
             let is_oa = !is_cloud && friend_is_oa(f, name, ftype);
             if is_cloud {
-                self.db.set_setting("send2me_id", &id);
+                send2me_id_found = Some(id.clone());
             }
             if let Some(real_name) = f
                 .get("displayName")
@@ -66,14 +74,21 @@ impl AppCore {
                 .and_then(|x| x.as_str())
                 .filter(|s| !s.is_empty())
             {
-                self.db.remember_user(&id, real_name);
-                if is_cloud {
-                    self.db.remember_conversation(&id, real_name, &avatar, "cloud");
+                let mode = if is_cloud {
+                    FriendConvMode::Cloud
                 } else if !is_oa {
                     // Chỉ cập nhật tên/avatar cho hội thoại đã tồn tại trong DB; không chèn
                     // hàng trăm bạn bè chưa từng nhắn tin (`last_ts = 0`) vào bảng conversations.
-                    self.db.update_existing_user_conversation(&id, real_name, &avatar);
-                }
+                    FriendConvMode::ExistingUser
+                } else {
+                    FriendConvMode::None
+                };
+                friend_db_ops.push(FriendDbEntry {
+                    uid: id.clone(),
+                    name: real_name.to_string(),
+                    avatar: avatar.clone(),
+                    mode,
+                });
             }
             if let Some(gid) = f
                 .get("globalId")
@@ -92,6 +107,17 @@ impl AppCore {
                 is_cloud,
             ));
         }
+        if send2me_id_found.is_some() || !friend_db_ops.is_empty() {
+            let db_fr = self.db.clone();
+            let core_chk = self.clone();
+            let guard_chk = guard.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if core_chk.check_session_guard(&guard_chk) {
+                    batch_persist_friend_identities(&db_fr, send2me_id_found.as_deref(), &friend_db_ops);
+                }
+            })
+            .await;
+        }
         let me_uid_hint = ctx.uid.clone().unwrap_or_default();
         let me_global = self
             .own_profile()
@@ -99,6 +125,9 @@ impl AppCore {
             .ok()
             .and_then(|p| p.get("global").and_then(Value::as_str).map(str::to_string))
             .unwrap_or_default();
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         if !me_global.is_empty() {
             self.db.set_setting("me_global", &me_global);
         }
@@ -106,14 +135,15 @@ impl AppCore {
             gid_pairs.push((me_global.clone(), me_uid_hint.clone(), "Cloud của tôi".into()));
         }
         // Di trú mọi bản ghi globalId cũ trong SQLite về uid số thật trên blocking pool
-        // (chỉ chạy 1 lần mỗi tài khoản trong phiên; khi có `idx_messages_sender` chỉ mất vài ms).
-        static GID_MIGRATED_UID: std::sync::OnceLock<std::sync::Mutex<String>> =
+        // (chỉ chạy 1 lần mỗi phiên đăng nhập; khi có `idx_messages_sender` chỉ mất vài ms).
+        static GID_MIGRATED_KEY: std::sync::OnceLock<std::sync::Mutex<(u64, String)>> =
             std::sync::OnceLock::new();
         let need_gid_migrate = {
-            let m = GID_MIGRATED_UID.get_or_init(|| std::sync::Mutex::new(String::new()));
+            let m = GID_MIGRATED_KEY.get_or_init(|| std::sync::Mutex::new((0, String::new())));
             let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-            if *g != me_uid_hint {
-                *g = me_uid_hint.clone();
+            let key = (guard.session_gen, me_uid_hint.clone());
+            if *g != key {
+                *g = key;
                 true
             } else {
                 false
@@ -121,9 +151,13 @@ impl AppCore {
         };
         if need_gid_migrate && !gid_pairs.is_empty() {
             let db_mig = self.db.clone();
+            let core_chk = self.clone();
+            let guard_chk = guard.clone();
             let me_g = me_global.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                db_mig.migrate_global_ids(&gid_pairs, &me_g);
+                if core_chk.check_session_guard(&guard_chk) {
+                    db_mig.migrate_global_ids(&gid_pairs, &me_g);
+                }
             })
             .await;
         }
@@ -140,6 +174,9 @@ impl AppCore {
         )
         .await
         {
+            if !self.check_session_guard(&guard) {
+                return Err("phiên đã thay đổi".into());
+            }
             if let Some(map) = g4.pointer("/data/gridVerMap").and_then(Value::as_object) {
                 let v4_ids: Vec<String> = map
                     .keys()
@@ -172,6 +209,9 @@ impl AppCore {
             else {
                 break;
             };
+            if !self.check_session_guard(&guard) {
+                return Err("phiên đã thay đổi".into());
+            }
             let Some(arr) = g
                 .get("data")
                 .and_then(|d| d.get("groups"))
@@ -204,6 +244,9 @@ impl AppCore {
             )
             .await
             {
+                if !self.check_session_guard(&guard) {
+                    return Err("phiên đã thay đổi".into());
+                }
                 if let Some(arr) = g
                     .get("data")
                     .and_then(|d| d.get("groups"))
@@ -238,6 +281,9 @@ impl AppCore {
         })
         .await
         .unwrap_or_else(|_| ("{}".into(), std::collections::HashMap::new()));
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         let preload_res = match zalo_core::api::pc_get_with_cookies(
             &ctx,
             &secret,
@@ -271,7 +317,10 @@ impl AppCore {
                 }
             }
         };
-        let mut stale_groups: std::collections::HashMap<String, i64> =
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
+        let mut group_tip_ts: std::collections::HashMap<String, i64> =
             std::collections::HashMap::new();
         let mut had_new_1v1 = false;
         if let Ok(p) = preload_res {
@@ -298,257 +347,58 @@ impl AppCore {
                     }
                 }
             }
-            let preload_msgs: Vec<(&Value, bool, bool)> = p
+            let preload_msgs: Vec<(Value, bool, bool)> = p
                 .pointer("/data/msgs")
                 .and_then(|x| x.as_array())
                 .into_iter()
                 .flatten()
-                .map(|m| (m, false, false))
+                .map(|m| (m.clone(), false, false))
                 .chain(
                     p.pointer("/data/groupMsgs")
                         .and_then(|x| x.as_array())
                         .into_iter()
                         .flatten()
-                        .map(|m| (m, true, false)),
+                        .map(|m| (m.clone(), true, false)),
                 )
                 .chain(
                     p.pointer("/data/pageMsgs")
                         .and_then(|x| x.as_array())
                         .into_iter()
                         .flatten()
-                        .map(|m| (m, false, true)),
+                        .map(|m| (m.clone(), false, true)),
                 )
                 .collect();
             if !preload_msgs.is_empty() {
-                let preload_known_names = self.db.user_names();
-                for (m, force_group, force_oa) in preload_msgs {
-                    let s = |k: &str| {
-                        m.get(k)
-                            .map(|x| match x {
-                                Value::String(v) => v.clone(),
-                                Value::Number(n) => n.to_string(),
-                                _ => String::new(),
-                            })
-                            .unwrap_or_default()
-                    };
-                    let from = {
-                        let f = s("uidFrom");
-                        if !f.is_empty() {
-                            f
-                        } else if force_oa {
-                            let oa = s("oaId");
-                            if !oa.is_empty() { oa } else { s("pageId") }
-                        } else {
-                            String::new()
-                        }
-                    };
-                    let to = s("idTo");
-                    // App PC chính thức: entry nhóm → thread = `msgKey`
-                    // (`e.isGroup ? e.msgKey : ...`). Không có flag nhóm thì
-                    // giữ heuristic from/to cũ cho 1-1 (from=mình → idTo).
-                    let group_flag = force_group
-                        || m.get("isGroup").and_then(|x| x.as_bool()).unwrap_or(false);
-                    let msg_key = s("msgKey");
-                    // Nguồn phát hiện nhóm từ preload: cờ `isGroup` của server
-                    // HOẶC msgKey `group/<gid>` (entry dạng key). Đây là nguồn
-                    // tốt nhất để nhận nhóm id toàn chữ số khi getlg/v3 lùi
-                    // phản hồi incremental.
-                    let key_is_group = !force_oa && (msg_key.starts_with("group/") || group_flag);
-                    let mut thread = if key_is_group {
-                        // Nhóm: thread = msgKey `group/<gid>`; không có msgKey
-                        // thì idTo (entry nhóm: uidFrom = người gửi, idTo = gid).
-                        if msg_key.is_empty() {
-                            to.clone()
-                        } else {
-                            normalize_group_id(&msg_key)
-                        }
-                    } else if force_oa {
-                        if !msg_key.is_empty() {
-                            msg_key
-                                .strip_prefix("oa/")
-                                .or_else(|| msg_key.strip_prefix("page/"))
-                                .or_else(|| msg_key.strip_prefix("oneone/"))
-                                .unwrap_or(&msg_key)
-                                .to_string()
-                        } else if from == me_uid || from == "0" {
-                            to.clone()
-                        } else if !from.is_empty() {
-                            from.clone()
-                        } else {
-                            to.clone()
-                        }
-                    } else if from == me_uid || from == "0" {
-                        to.clone()
-                    } else {
-                        from.clone()
-                    };
-                    // Id nhóm có tiền tố `group/` (entry dạng key) → bỏ prefix.
-                    if let Some(gid) = thread
-                        .strip_prefix("group/")
-                        .or_else(|| thread.strip_prefix("oneone/"))
-                        .or_else(|| thread.strip_prefix("oa/"))
-                        .or_else(|| thread.strip_prefix("page/"))
-                    {
-                        thread = gid.to_string();
-                    }
-                    if thread.is_empty() || thread == "0" {
-                        continue;
-                    }
-                    if key_is_group {
-                        // Registry nhóm: loại hội thoại + id dùng cho
-                        // `is_group` (gửi/typing/delivered đi đúng endpoint).
-                        self.db.remember_conversation(&thread, "", "", "group");
-                        self.db.merge_group_ids(std::slice::from_ref(&thread));
-                    }
-                    let msg_type = s("msgType");
-                    let mentions_val = extract_mentions_from_msg(m);
-                    let content = embed_meta_in_content(
-                        m.get("content"),
-                        m.get("quote"),
-                        m.get("propertyExt"),
-                        mentions_val.as_ref(),
-                    );
-                    let mut text = match m.get("content") {
-                        Some(Value::String(t)) => t.clone(),
-                        Some(Value::Object(o)) => object_content_text(o, &msg_type),
-                        _ => String::new(),
-                    };
-                    if should_decode_text(&msg_type, &content, &text) {
-                        if let Some(decoded) = decode_action_text(&msg_type, &content, &text) {
-                            if !decoded.trim().is_empty() {
-                                text = decoded;
-                            }
+                let core_pre = self.clone();
+                let guard_pre = guard.clone();
+                let me_uid_pre = me_uid.clone();
+                let local_ts_pre = local_ts_before.clone();
+                let ingested = tokio::task::spawn_blocking(move || {
+                    ingest_preload_messages_blocking(
+                        &core_pre,
+                        &guard_pre,
+                        &me_uid_pre,
+                        &local_ts_pre,
+                        preload_msgs,
+                    )
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+                let Some((pre_unread, pre_last, new_gaps, pre_tips, new_1v1)) = ingested else {
+                    return Err("phiên đã thay đổi".into());
+                };
+                for tid in pre_unread {
+                    unread.insert(tid);
+                }
+                last_by_thread.extend(pre_last);
+                group_tip_ts.extend(pre_tips);
+                had_new_1v1 = new_1v1;
+                if !new_gaps.is_empty() {
+                    if let Ok(mut map) = self.pending_group_gaps.lock() {
+                        for (gid, prev_ts) in new_gaps {
+                            map.entry(gid).or_insert(prev_ts);
                         }
                     }
-                    if text.trim().is_empty() {
-                        text = media_label(&msg_type).to_string();
-                    }
-                    let ts = s("ts").parse::<i64>().unwrap_or(0);
-                    let count = m
-                        .pointer("/paramsExt/countUnread")
-                        .and_then(|x| x.as_i64())
-                        .unwrap_or(0);
-                    if !text.is_empty() && ts > 0 {
-                        let mid = {
-                            let m1 = s("msgId");
-                            if !m1.is_empty() {
-                                m1
-                            } else {
-                                let m2 = s("globalMsgId");
-                                if !m2.is_empty() { m2 } else { s("realMsgId") }
-                            }
-                        };
-                        let cid = s("cliMsgId");
-                        let me = from == me_uid || from == "0";
-                        if from == "0" && to.is_empty() {
-                            continue;
-                        }
-                        // Nhớ tên hiển thị kèm tin cuối (group history hay preload).
-                        let dname = s("dName");
-                        // from "0" = mình; nhớ vào uid của mình, không phải idTo.
-                        let person = if from == "0" {
-                            me_uid.to_string()
-                        } else {
-                            from.clone()
-                        };
-                        if !dname.is_empty() && !person.is_empty() && person != "0" {
-                            self.db.remember_user(&person, &dname);
-                        }
-                        if msg_type == "chat.delete" {
-                            let ids = deleted_ids_from_content(&content);
-                            if !ids.is_empty() {
-                                self.db.delete_messages_by_ids(&ids);
-                                self.db.refresh_conversation_last(&thread);
-                            }
-                            continue;
-                        }
-                        // Bỏ qua mọi tin đã nằm trong tombstone xoá cục bộ/WS `chat.delete`
-                        // hoặc đang bị chuyển vào thùng rác/ẩn để `get-last-msgs` không bao giờ
-                        // hồi sinh tin đã xoá hay làm nháy `My Documents`.
-                        let mid_opt = if mid.is_empty() { None } else { Some(mid.as_str()) };
-                        let cid_opt = if cid.is_empty() { None } else { Some(cid.as_str()) };
-                        if self.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
-                            || self.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts)
-                        {
-                            continue;
-                        }
-                        if msg_type == "chat.undo" {
-                            let ids = recalled_ids_from_content(&content);
-                            if !ids.is_empty() && self.db.recall_messages_by_ids(&ids) > 0 {
-                                self.db.update_conversation_last(
-                                    &thread,
-                                    "",
-                                    "Tin nhắn đã được thu hồi",
-                                    &msg_type,
-                                    ts,
-                                    &mid,
-                                    &cid,
-                                );
-                                continue;
-                            }
-                        }
-                        let preload_sender: String = if me {
-                            String::new()
-                        } else if !dname.is_empty() {
-                            dname.clone()
-                        } else if !from.is_empty() && from != "0" {
-                            preload_known_names
-                                .get(&from)
-                                .filter(|n| !n.trim().is_empty())
-                                .cloned()
-                                .unwrap_or_else(|| from.clone())
-                        } else {
-                            String::new()
-                        };
-                        self.db.cache_message(
-                            &thread,
-                            if me { "me" } else { "them" },
-                            &preload_sender,
-                            &text,
-                            ts,
-                            if mid.is_empty() { None } else { Some(&mid) },
-                            if cid.is_empty() { None } else { Some(&cid) },
-                            &msg_type,
-                            &content,
-                        );
-                        // Registry cập nhật theo preload: preview + mốc tin
-                        // cuối, kể cả thread sync chưa từng đi qua sync-v2.
-                        // Notice `chat.delete` không được làm preview.
-                        if msg_type != "chat.delete" {
-                            let label: String = text.chars().take(120).collect();
-                            self.db.update_conversation_last(
-                                &thread,
-                                "",
-                                &label,
-                                &msg_type,
-                                ts,
-                                &mid,
-                                &cid,
-                            );
-                            if force_oa || content_hints_oa(&msg_type, &content) {
-                                self.db.hint_oa_if_unknown(&thread);
-                            }
-                        }
-                    }
-                    if count > 0 {
-                        unread.insert(thread.clone());
-                    }
-                    let prev_local_ts = local_ts_before.get(&thread).copied().unwrap_or(0);
-                    if ts > prev_local_ts {
-                        if key_is_group {
-                            stale_groups
-                                .entry(thread.clone())
-                                .and_modify(|cur| {
-                                    if ts > *cur {
-                                        *cur = ts;
-                                    }
-                                })
-                                .or_insert(ts);
-                        } else if !force_oa {
-                            had_new_1v1 = true;
-                        }
-                    }
-                    last_by_thread.insert(thread, (text, ts, count));
                 }
             }
         }
@@ -556,16 +406,30 @@ impl AppCore {
         // Silent catchup:
         // - Nếu 1:1 có tin mới hơn mốc SQLite cục bộ -> kích hoạt kéo hàng đợi WS 510 (debounce 20s)
         //   để lấp mọi tin chưa về qua push mà không cần xác nhận trên điện thoại.
-        // - Nếu nhóm có tin mới hơn mốc SQLite cục bộ -> kéo ngầm `/api/group/history` tối đa 5 nhóm
-        //   mới nhất (song song, timeout 4s, cooldown 30s/nhóm) để lấp khoảng trống giữa các tin.
+        // - Nếu nhóm đang có khoảng trống trong `pending_group_gaps` -> kéo ngầm `/api/group/history`
+        //   tối đa 5 nhóm mới nhất mỗi chu kỳ; CHỈ xoá khỏi `pending_group_gaps` khi `sync_group_history_catchup`
+        //   thực sự hoàn tất, để nhóm #6..N tự động được bù đầy đủ ở chu kỳ kế tiếp mà không bị tin ngọn che lấp!
         if had_new_1v1 {
             let _ = self.request_old_messages(false);
         }
-        if !stale_groups.is_empty() {
-            let mut g_list: Vec<(i64, String)> = stale_groups
+        let pending_snapshot: Vec<(String, i64)> = self
+            .pending_group_gaps
+            .lock()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default();
+        if !pending_snapshot.is_empty() {
+            let mut g_list: Vec<(i64, String)> = pending_snapshot
                 .into_iter()
                 .filter(|(gid, _)| !self.group_hist_cooling(gid))
-                .map(|(gid, ts)| (ts, gid))
+                .map(|(gid, prev_ts)| {
+                    let sort_ts = group_tip_ts
+                        .get(&gid)
+                        .copied()
+                        .or_else(|| last_by_thread.get(&gid).map(|x| x.1))
+                        .or_else(|| local_ts_before.get(&gid).copied())
+                        .unwrap_or(prev_ts);
+                    (sort_ts, gid)
+                })
                 .collect();
             g_list.sort_by(|a, b| b.0.cmp(&a.0));
             g_list.truncate(5);
@@ -575,13 +439,26 @@ impl AppCore {
                     self.mark_group_hist(&gid);
                     let core = self.clone();
                     set.spawn(async move {
-                        let _ = core.sync_group_history_once(&gid, 40).await;
+                        let ok = core.sync_group_history_catchup(&gid, 40).await.is_some();
+                        (gid, ok)
                     });
                 }
+                let mut completed_gids = Vec::new();
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
-                    while set.join_next().await.is_some() {}
+                    while let Some(joined) = set.join_next().await {
+                        if let Ok((done_gid, true)) = joined {
+                            completed_gids.push(done_gid);
+                        }
+                    }
                 })
                 .await;
+                if !completed_gids.is_empty() && self.check_session_guard(&guard) {
+                    if let Ok(mut map) = self.pending_group_gaps.lock() {
+                        for done_gid in completed_gids {
+                            map.remove(&done_gid);
+                        }
+                    }
+                }
             }
         }
 
@@ -590,6 +467,9 @@ impl AppCore {
             for id in marked {
                 unread.insert(id);
             }
+        }
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
         }
 
         // Nạp preview tin cuối theo lô trong 1 lần khóa DB trên blocking pool (tận dụng index
@@ -659,6 +539,9 @@ impl AppCore {
             .collect();
         if !unresolved_gids.is_empty() {
             let dec = self.decrypt_global_ids(&unresolved_gids).await;
+            if !self.check_session_guard(&guard) {
+                return Err("phiên đã thay đổi".into());
+            }
             if !dec.is_empty() {
                 let dec_pairs: Vec<(String, String, String)> = dec
                     .iter()
@@ -667,6 +550,9 @@ impl AppCore {
                 self.db.migrate_global_ids(&dec_pairs, &me_global);
                 let dec_uids: Vec<String> = dec.into_values().collect();
                 let _ = self.user_profiles_bulk(&dec_uids).await;
+                if !self.check_session_guard(&guard) {
+                    return Err("phiên đã thay đổi".into());
+                }
             }
         }
 
@@ -678,21 +564,30 @@ impl AppCore {
             .unwrap_or(0);
         let server_muted: std::collections::HashSet<String> = match self.get_mute().await {
             Ok(v) => {
+                if !self.check_session_guard(&guard) {
+                    return Err("phiên đã thay đổi".into());
+                }
                 let muted_ids = parse_muted_ids(&v, now_sec);
                 self.db.sync_muted_flags(&muted_ids);
                 muted_ids.into_iter().collect()
             }
-            Err(_) => self.db.server_muted_ids(),
+            Err(_) => {
+                if !self.check_session_guard(&guard) {
+                    return Err("phiên đã thay đổi".into());
+                }
+                self.db.server_muted_ids()
+            }
         };
 
-        // Chỉ chạy quét nâng cấp OA đúng 1 lần mỗi tài khoản trong phiên (tránh quét messages mỗi 45s).
-        static OA_UPGRADED_UID: std::sync::OnceLock<std::sync::Mutex<String>> =
+        // Chỉ chạy quét nâng cấp OA đúng 1 lần mỗi phiên đăng nhập (tránh quét messages mỗi 45s).
+        static OA_UPGRADED_KEY: std::sync::OnceLock<std::sync::Mutex<(u64, String)>> =
             std::sync::OnceLock::new();
         let need_oa_scan = {
-            let m = OA_UPGRADED_UID.get_or_init(|| std::sync::Mutex::new(String::new()));
-            let mut guard = m.lock().unwrap_or_else(|e| e.into_inner());
-            if *guard != me_uid {
-                *guard = me_uid.clone();
+            let m = OA_UPGRADED_KEY.get_or_init(|| std::sync::Mutex::new((0, String::new())));
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+            let key = (guard.session_gen, me_uid.clone());
+            if *g != key {
+                *g = key;
                 true
             } else {
                 false
@@ -710,10 +605,17 @@ impl AppCore {
                 .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
                 .collect();
             let db_oa = self.db.clone();
+            let core_chk = self.clone();
+            let guard_chk = guard.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = db_oa.upgrade_oa_conversations_from_messages(&friend_ids);
+                if core_chk.check_session_guard(&guard_chk) {
+                    let _ = db_oa.upgrade_oa_conversations_from_messages(&friend_ids);
+                }
             })
             .await;
+        }
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
         }
 
         // Vật chất hoá đầy đủ: hội thoại ngoài friends/groups (Cloud của tôi,
@@ -746,20 +648,30 @@ impl AppCore {
         // và backfill tên người dùng/người lạ ("Người dùng …xxxx") qua
         // `/api/social/friend/getprofiles/v2` + fallback sender trong DB.
         enrich_missing_group_names(self, &mut out).await;
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         enrich_missing_user_names(self, &mut out).await;
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         // Hợp nhất tên gợi nhớ (alias) người dùng đã đặt (`GET /api/alias/list/v2`, 12205).
-        // Giữ bản alias gần nhất theo `me_uid` nếu API alias tạm lỗi để tên gợi nhớ không bị nháy
+        // Giữ bản alias gần nhất theo `(session_gen, me_uid)` nếu API alias tạm lỗi để tên gợi nhớ không bị nháy
         // về tên gốc trên hàng loạt thẻ hội thoại.
         static ALIAS_CACHE: std::sync::OnceLock<
-            std::sync::Mutex<(String, std::collections::HashMap<String, String>)>,
+            std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)>,
         > = std::sync::OnceLock::new();
+        let alias_key = (guard.session_gen, me_uid.clone());
         let aliases_map = match self.get_aliases().await {
             Ok(m) => {
+                if !self.check_session_guard(&guard) {
+                    return Err("phiên đã thay đổi".into());
+                }
                 let lock = ALIAS_CACHE.get_or_init(|| {
-                    std::sync::Mutex::new((String::new(), std::collections::HashMap::new()))
+                    std::sync::Mutex::new(((0, String::new()), std::collections::HashMap::new()))
                 });
                 if let Ok(mut g) = lock.lock() {
-                    *g = (me_uid.clone(), m.clone());
+                    *g = (alias_key, m.clone());
                 }
                 if let Ok(js) = serde_json::to_string(&m) {
                     self.db.set_setting("user_aliases", &js);
@@ -767,12 +679,15 @@ impl AppCore {
                 m
             }
             Err(_) => {
+                if !self.check_session_guard(&guard) {
+                    return Err("phiên đã thay đổi".into());
+                }
                 let lock = ALIAS_CACHE.get_or_init(|| {
-                    std::sync::Mutex::new((String::new(), std::collections::HashMap::new()))
+                    std::sync::Mutex::new(((0, String::new()), std::collections::HashMap::new()))
                 });
                 lock.lock()
                     .ok()
-                    .filter(|g| g.0 == me_uid && !g.1.is_empty())
+                    .filter(|g| g.0 == alias_key && !g.1.is_empty())
                     .map(|g| g.1.clone())
                     .or_else(|| {
                         self.db
@@ -875,8 +790,23 @@ impl AppCore {
         thread_id: &str,
         limit: u32,
     ) -> Result<bool, String> {
+        let _ = self.session_parts()?;
+        Ok(self
+            .sync_group_history_catchup(thread_id, limit)
+            .await
+            .unwrap_or(false))
+    }
+
+    /// Bản nội bộ trả `Some(touched)` khi HTTP `/api/group/history` thực sự thành công và commit xong
+    /// dưới đúng `SessionGuard`, hoặc `None` khi lỗi mạng / timeout / đổi tài khoản giữa chừng.
+    async fn sync_group_history_catchup(
+        &self,
+        thread_id: &str,
+        limit: u32,
+    ) -> Option<bool> {
         let limit = limit.clamp(1, 200);
-        let parts = self.session_parts()?;
+        let parts = self.session_parts().ok()?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
         let mut ctx = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
@@ -886,7 +816,7 @@ impl AppCore {
         let fetch_count = limit.clamp(40, 100);
         let group_host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
             .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
-        let Ok(v) = zalo_core::api::pc_get_with_cookies(
+        let v = zalo_core::api::pc_get_with_cookies(
             &ctx,
             &secret,
             &group_host,
@@ -895,130 +825,191 @@ impl AppCore {
             Some(&cookies),
         )
         .await
-        else {
-            return Ok(false);
-        };
+        .ok()?;
+        if !self.check_session_guard(&guard) {
+            return None;
+        }
         let msgs_arr = v
             .pointer("/data/groupMsgs")
             .or_else(|| v.get("groupMsgs"))
             .or_else(|| v.pointer("/data/msgs"))
             .or_else(|| v.get("msgs"))
-            .and_then(|x| x.as_array());
-        let Some(arr) = msgs_arr else {
-            return Ok(false);
-        };
-        let known_names = self.db.user_names();
-        let val_id = |obj: &Value, key: &str| -> String {
-            match obj.get(key) {
-                Some(Value::String(s)) => s.clone(),
-                Some(Value::Number(n)) => n.to_string(),
-                _ => String::new(),
+            .and_then(|x| x.as_array())?
+            .clone();
+
+        let core_bg = self.clone();
+        let guard_bg = guard.clone();
+        let tid_bg = thread_id.to_string();
+        let my_uid = ctx.uid.clone().unwrap_or_default();
+        let (touched_init, had_unresolved_sender) = tokio::task::spawn_blocking(move || {
+            if !core_bg.check_session_guard(&guard_bg) {
+                return None;
             }
-        };
-        let mut touched = false;
-        let mut had_unresolved_sender = false;
-        let mut newest: Option<(i64, String, String, String, String)> = None;
-        for m in arr {
-            let uid_from = val_id(m, "uidFrom");
-            let mine = uid_from == "0"
-                || (!uid_from.is_empty() && ctx.uid.as_deref() == Some(uid_from.as_str()));
-            let mtype = m.get("msgType").and_then(|x| x.as_str()).unwrap_or("");
-            let content_value = m.get("content").cloned().unwrap_or(Value::Null);
-            let mentions_val = extract_mentions_from_msg(m);
-            let content = embed_meta_in_content(
-                m.get("content"),
-                m.get("quote"),
-                m.get("propertyExt"),
-                mentions_val.as_ref(),
-            );
-            let text = match group_history_text(mtype, &content_value) {
-                Some(text) => text,
-                None => {
-                    let ids = deleted_ids_from_content(&content);
-                    if !ids.is_empty() {
-                        self.db.delete_messages_by_ids(&ids);
-                        touched = true;
+            let known_names = core_bg.db.user_names();
+            let val_id = |obj: &Value, key: &str| -> String {
+                match obj.get(key) {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Number(n)) => n.to_string(),
+                    _ => String::new(),
+                }
+            };
+            let mut touched = false;
+            let mut had_unresolved = false;
+            let mut newest: Option<(i64, String, String, String, String)> = None;
+            let mut user_ops: Vec<FriendDbEntry> = Vec::new();
+            for m in &msgs_arr {
+                if !core_bg.check_session_guard(&guard_bg) {
+                    return None;
+                }
+                let uid_from = val_id(m, "uidFrom");
+                let mine =
+                    uid_from == "0" || (!uid_from.is_empty() && uid_from == my_uid);
+                let mtype = m.get("msgType").and_then(|x| x.as_str()).unwrap_or("");
+                let content_value = m.get("content").cloned().unwrap_or(Value::Null);
+                let mentions_val = extract_mentions_from_msg(m);
+                let content = embed_meta_in_content(
+                    m.get("content"),
+                    m.get("quote"),
+                    m.get("propertyExt"),
+                    mentions_val.as_ref(),
+                );
+                let text = match group_history_text(mtype, &content_value) {
+                    Some(text) => text,
+                    None => {
+                        let ids = deleted_ids_from_content(&content);
+                        if !ids.is_empty() {
+                            core_bg.db.delete_messages_by_ids(&ids);
+                            touched = true;
+                        }
+                        continue;
                     }
+                };
+                let ts = m
+                    .get("ts")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .or_else(|| m.get("ts").and_then(|x| x.as_i64()))
+                    .unwrap_or(0);
+                if ts <= 0 {
                     continue;
                 }
-            };
-            let ts = m
-                .get("ts")
-                .and_then(|x| x.as_str())
-                .and_then(|s| s.parse::<i64>().ok())
-                .or_else(|| m.get("ts").and_then(|x| x.as_i64()))
-                .unwrap_or(0);
-            if ts <= 0 {
-                continue;
-            }
-            let raw_sender = m.get("dName").and_then(|x| x.as_str()).unwrap_or("");
-            if !raw_sender.is_empty() && !uid_from.is_empty() && uid_from != "0" {
-                self.db.remember_user(&uid_from, raw_sender);
-            }
-            let sender = if mine {
-                String::new()
-            } else if !raw_sender.is_empty() {
-                raw_sender.to_string()
-            } else if let Some(known) = known_names.get(&uid_from).filter(|s| !s.trim().is_empty()) {
-                known.clone()
-            } else if !uid_from.is_empty() && uid_from != "0" {
-                // Giữ nguyên `uid_from` thay vì lưu `""` để `resolve_unknown_senders` giải mã sang tên + avatar thật.
-                had_unresolved_sender = true;
-                uid_from.clone()
-            } else {
-                String::new()
-            };
-            let mid = val_id(m, "msgId");
-            let cid = val_id(m, "cliMsgId");
-            if mtype == "chat.undo" {
-                let ids = recalled_ids_from_content(&content);
-                if !ids.is_empty() && self.db.recall_messages_by_ids(&ids) > 0 {
+                let raw_sender = m.get("dName").and_then(|x| x.as_str()).unwrap_or("");
+                if !raw_sender.is_empty() && !uid_from.is_empty() && uid_from != "0" {
+                    user_ops.push(FriendDbEntry {
+                        uid: uid_from.clone(),
+                        name: raw_sender.to_string(),
+                        avatar: String::new(),
+                        mode: FriendConvMode::None,
+                    });
+                }
+                let sender = if mine {
+                    String::new()
+                } else if !raw_sender.is_empty() {
+                    raw_sender.to_string()
+                } else if let Some(known) =
+                    known_names.get(&uid_from).filter(|s| !s.trim().is_empty())
+                {
+                    known.clone()
+                } else if !uid_from.is_empty() && uid_from != "0" {
+                    had_unresolved = true;
+                    uid_from.clone()
+                } else {
+                    String::new()
+                };
+                let mid = val_id(m, "msgId");
+                let cid = val_id(m, "cliMsgId");
+                let mid_opt = if mid.is_empty() { None } else { Some(mid.as_str()) };
+                let cid_opt = if cid.is_empty() { None } else { Some(cid.as_str()) };
+                if core_bg.db.is_message_deleted(&tid_bg, mid_opt, cid_opt, ts)
+                    || core_bg.db.is_message_trashed_or_hidden(&tid_bg, mid_opt, cid_opt, ts)
+                {
+                    continue;
+                }
+                if mtype == "chat.undo" {
+                    let ids = recalled_ids_from_content(&content);
+                    if !ids.is_empty() && core_bg.db.recall_messages_by_ids(&ids) > 0 {
+                        touched = true;
+                        if newest.as_ref().map(|n| ts > n.0).unwrap_or(true) {
+                            newest = Some((
+                                ts,
+                                "Tin nhắn đã được thu hồi".to_string(),
+                                "chat.undo".to_string(),
+                                mid,
+                                cid,
+                            ));
+                        }
+                        continue;
+                    }
+                }
+                let sender_uid = if mine {
+                    my_uid.clone()
+                } else {
+                    uid_from.clone()
+                };
+                let inserted = core_bg.db.cache_message_with_uid(
+                    &tid_bg,
+                    mine,
+                    &sender,
+                    &sender_uid,
+                    &text,
+                    ts,
+                    mid_opt,
+                    cid_opt,
+                    mtype,
+                    &content,
+                );
+                if inserted {
                     touched = true;
-                    continue;
+                }
+                if mtype != "chat.delete" && newest.as_ref().map(|n| ts > n.0).unwrap_or(true) {
+                    let already_recalled = !inserted
+                        && is_message_recalled_in_db(&core_bg.db, &tid_bg, mid_opt, cid_opt);
+                    let (eff_label, eff_type) = if already_recalled {
+                        ("Tin nhắn đã được thu hồi".to_string(), "chat.undo".to_string())
+                    } else {
+                        (text.chars().take(120).collect(), mtype.to_string())
+                    };
+                    newest = Some((ts, eff_label, eff_type, mid, cid));
                 }
             }
-            if self.db.cache_message(
-                thread_id,
-                if mine { "me" } else { "them" },
-                &sender,
-                &text,
-                ts,
-                if mid.is_empty() { None } else { Some(mid.as_str()) },
-                if cid.is_empty() { None } else { Some(cid.as_str()) },
-                mtype,
-                &content,
-            ) {
-                touched = true;
+            if !user_ops.is_empty() && core_bg.check_session_guard(&guard_bg) {
+                batch_persist_friend_identities(&core_bg.db, None, &user_ops);
             }
-            if mtype != "chat.delete"
-                && newest.as_ref().map(|n| ts > n.0).unwrap_or(true)
-            {
-                let label: String = text.chars().take(120).collect();
-                newest = Some((ts, label, mtype.to_string(), mid, cid));
+            if let Some((ts, label, mtype, mid, cid)) = newest {
+                if core_bg.check_session_guard(&guard_bg) {
+                    core_bg.db.update_conversation_last(
+                        &tid_bg,
+                        "group",
+                        &label,
+                        &mtype,
+                        ts,
+                        &mid,
+                        &cid,
+                    );
+                }
             }
-        }
-        if let Some((ts, label, mtype, mid, cid)) = newest {
-            self.db.update_conversation_last(
-                thread_id,
-                "group",
-                &label,
-                &mtype,
-                ts,
-                &mid,
-                &cid,
-            );
-        }
-        if had_unresolved_sender {
+            Some((touched, had_unresolved))
+        })
+        .await
+        .ok()
+        .flatten()?;
+
+        let mut touched = touched_init;
+        if had_unresolved_sender && self.check_session_guard(&guard) {
             if self.resolve_unknown_senders(Some(thread_id), 80).await > 0 {
                 touched = true;
             }
         }
-        Ok(touched)
+        self.check_session_guard(&guard).then_some(touched)
     }
 
     /// Giải mã tên thật cho các người gửi chưa có tên trong `messages.sender`
     /// (thành viên nhóm ngoài danh bạ: globalId 32 ký tự hoặc uid số thuần).
     pub async fn resolve_unknown_senders(&self, thread_id: Option<&str>, limit: usize) -> usize {
+        let guard = self.session_guard();
+        if !self.check_session_guard(&guard) {
+            return 0;
+        }
         let mut total = self.db.backfill_cached_sender_names();
         let unresolved = self.db.unresolved_sender_ids(thread_id, limit);
         if unresolved.is_empty() {
@@ -1038,6 +1029,9 @@ impl AppCore {
         } else {
             self.decrypt_global_ids(&gids).await
         };
+        if !self.check_session_guard(&guard) {
+            return total;
+        }
         let mut uids_to_fetch: Vec<String> = direct_uids;
         for uid in gid_to_uid.values() {
             if !uid.is_empty() && !uids_to_fetch.iter().any(|x| x == uid) {
@@ -1048,6 +1042,9 @@ impl AppCore {
             return total;
         }
         let mut profs = self.user_profiles_bulk(&uids_to_fetch).await;
+        if !self.check_session_guard(&guard) {
+            return total;
+        }
         let extract_name = |p: &Value, uid: &str| -> String {
             p.get("name")
                 .or_else(|| p.get("displayName"))
@@ -1075,7 +1072,7 @@ impl AppCore {
                 profs.entry(uid).or_insert(p);
             }
         }
-        if profs.is_empty() {
+        if profs.is_empty() || !self.check_session_guard(&guard) {
             return total;
         }
         let mut mapping: Vec<(String, String)> = Vec::new();
@@ -1093,7 +1090,9 @@ impl AppCore {
                 }
             }
         }
-        total += self.db.resolve_sender_names(&mapping);
+        if self.check_session_guard(&guard) {
+            total += self.db.resolve_sender_names(&mapping);
+        }
         total
     }
 
@@ -1104,11 +1103,18 @@ impl AppCore {
         after_ts: Option<i64>,
         limit: u32,
     ) -> Result<Vec<Value>, String> {
+        let guard = self.session_guard();
         let limit = limit.clamp(1, 200);
         if before_ts.is_none() {
             let _ = self.sync_history_remote(thread_id, limit).await;
         }
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         let _ = self.resolve_unknown_senders(Some(thread_id), 80).await;
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         self.history_local(thread_id, before_ts, after_ts, limit)
     }
 
@@ -1143,6 +1149,8 @@ impl AppCore {
         styles: Option<Value>,
     ) -> Result<Value, String> {
         let parts = self.session_parts()?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
+        let my_uid = parts.uid.clone();
         let mut ctx: Context = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
@@ -1223,26 +1231,33 @@ impl AppCore {
             }
             (None, None) => String::new(),
         };
-        self.db.cache_message(
-            thread_id,
-            "me",
-            "",
-            text,
-            client_id,
-            if sent_msg_id.is_empty() { None } else { Some(&sent_msg_id) },
-            Some(&cli_str),
-            "webchat",
-            &content_json,
-        );
-        self.db.update_conversation_last(
-            thread_id,
-            if is_group { "group" } else { "user" },
-            text,
-            "webchat",
-            client_id,
-            &sent_msg_id,
-            &cli_str,
-        );
+        if self.check_session_guard(&guard) {
+            self.db.cache_message_with_uid(
+                thread_id,
+                true,
+                "",
+                &my_uid,
+                text,
+                client_id,
+                if sent_msg_id.is_empty() {
+                    None
+                } else {
+                    Some(&sent_msg_id)
+                },
+                Some(&cli_str),
+                "webchat",
+                &content_json,
+            );
+            self.db.update_conversation_last(
+                thread_id,
+                if is_group { "group" } else { "user" },
+                text,
+                "webchat",
+                client_id,
+                &sent_msg_id,
+                &cli_str,
+            );
+        }
         // Gửi xong thì hết "đang nhập".
         self.clear_typing(thread_id);
         Ok(json!({"ok": true, "msg": inner, "clientId": client_id, "msgId": sent_msg_id}))
@@ -3062,14 +3077,21 @@ impl AppCore {
     }
 
     /// Kiểm tra PIN nhập vào có khớp mật mã đã đặt của hội thoại (Argon2id, tương thích ngược MD5).
-    /// Hội thoại chưa đặt mã → luôn true (không khoá). Nếu khớp bản MD5 cũ → tự nâng cấp lên Argon2id.
+    /// FAIL-CLOSED tuyệt đối: từ chối ngay (`false`) nếu `thread_id` rỗng, `pin` không đúng 4 chữ số ASCII,
+    /// hội thoại chưa có hàng PIN hoặc DB lỗi/đang khoá. Chỉ tự nâng cấp MD5 -> Argon2id khi khớp và DB có `owner_uid`.
     pub fn verify_thread_pin(&self, thread_id: &str, pin: &str) -> bool {
-        let Some((salt, hash)) = self.db.conversation_pin(thread_id) else {
-            return true;
+        if thread_id.trim().is_empty()
+            || pin.len() != 4
+            || !pin.bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        let Ok(Some((salt, hash))) = self.db.verify_conversation_pin_status(thread_id) else {
+            return false;
         };
         let (matched, needs_upgrade) = crate::vault::verify_pin_hash(&salt, &hash, pin);
-        if matched && needs_upgrade {
-            self.db.set_conversation_pin(thread_id, Some(pin.trim()));
+        if matched && needs_upgrade && self.db.current_owner_uid().is_some() {
+            self.db.set_conversation_pin(thread_id, Some(pin));
         }
         matched
     }
@@ -4119,8 +4141,41 @@ impl AppCore {
         }
         if !missing_uids.is_empty() {
             missing_uids.truncate(100);
-            let hydrated = self.user_profiles_bulk(&missing_uids).await;
-            if !hydrated.is_empty() {
+            let mut hydrated = self.user_profiles_bulk(&missing_uids).await;
+            let still_unhydrated: Vec<String> = missing_uids
+                .iter()
+                .filter(|uid| {
+                    hydrated
+                        .get(*uid)
+                        .map(|prof| {
+                            let pname = prof
+                                .get("dName")
+                                .or_else(|| prof.get("displayName"))
+                                .or_else(|| prof.get("zaloName"))
+                                .or_else(|| prof.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            let pav = prof
+                                .get("avatar")
+                                .or_else(|| prof.get("avt"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .unwrap_or("");
+                            pname.is_empty() || pname == uid.as_str() || pav.is_empty()
+                        })
+                        .unwrap_or(true)
+                })
+                .cloned()
+                .collect();
+            if !still_unhydrated.is_empty() {
+                let grp_hydrated = self.group_member_profiles_bulk(&still_unhydrated).await;
+                for (k, v) in grp_hydrated {
+                    hydrated.entry(k).or_insert(v);
+                }
+            }
+            let local_names = self.db.user_names();
+            if !hydrated.is_empty() || !local_names.is_empty() {
                 let creator_id = out
                     .get("creator_id")
                     .and_then(Value::as_str)
@@ -4183,6 +4238,23 @@ impl AppCore {
                                 }
                             }
                         }
+                        if let Some(obj) = m.as_object_mut() {
+                            let cur_n = obj
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if cur_n.is_empty() || cur_n == uid {
+                                if let Some(ln) = local_names
+                                    .get(&uid)
+                                    .map(|s| s.trim())
+                                    .filter(|s| !s.is_empty() && *s != uid)
+                                {
+                                    obj.insert("name".to_string(), json!(ln));
+                                }
+                            }
+                        }
                     }
                     for uid in &missing_uids {
                         if present.contains(uid) {
@@ -4216,6 +4288,21 @@ impl AppCore {
                                 "name": pname,
                                 "avatar": pav,
                                 "global": pgid,
+                                "admin": admin,
+                            }));
+                            present.insert(uid.clone());
+                        } else if let Some(ln) = local_names
+                            .get(uid)
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty() && *s != uid.as_str())
+                        {
+                            let admin =
+                                admin_ids.iter().any(|a| a == uid) || creator_id == *uid;
+                            mems.push(json!({
+                                "uid": uid,
+                                "name": ln,
+                                "avatar": "",
+                                "global": "",
                                 "admin": admin,
                             }));
                             present.insert(uid.clone());
@@ -4443,6 +4530,7 @@ impl AppCore {
         }
 
         let parts = self.session_parts()?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
         let mut ctx: Context = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
@@ -4475,9 +4563,11 @@ impl AppCore {
                 Ok(v) => v,
                 Err(e) if page == 1 => {
                     // Dự phòng cache cũ nếu máy chủ tạm bận (429/timeout) để UI không bị vỡ trắng.
-                    if let Ok(g) = self.friends_raw_cache.lock() {
-                        if let Some((_, stale)) = g.as_ref() {
-                            return Ok(stale.clone());
+                    if self.check_session_guard(&guard) {
+                        if let Ok(g) = self.friends_raw_cache.lock() {
+                            if let Some((_, stale)) = g.as_ref() {
+                                return Ok(stale.clone());
+                            }
                         }
                     }
                     return Err(e.to_string());
@@ -4499,6 +4589,9 @@ impl AppCore {
             if arr.len() < 20000 {
                 break;
             }
+        }
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
         }
         if let Ok(mut g) = self.friends_raw_cache.lock() {
             *g = Some((std::time::Instant::now(), all.clone()));
@@ -4667,12 +4760,15 @@ impl AppCore {
         let Ok(parts) = self.session_parts() else {
             return out;
         };
+        let guard = self.session_guard_for_uid(parts.uid.clone());
         let mut ctx: Context = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["profile"])
             .unwrap_or_else(|| "https://tt-profile-wpa.chat.zalo.me".to_string());
 
+        let mut send2me_id_found: Option<String> = None;
+        let mut db_ops: Vec<FriendDbEntry> = Vec::new();
         for chunk in clean.chunks(50) {
             let pver: Vec<String> = chunk.iter().map(|id| format!("{id}_0")).collect();
             let payload = json!({
@@ -4695,6 +4791,9 @@ impl AppCore {
             else {
                 continue;
             };
+            if !self.check_session_guard(&guard) {
+                return out;
+            }
             let containers = [
                 raw.pointer("/data/changed_profiles"),
                 raw.pointer("/data/unchanged_profiles"),
@@ -4716,24 +4815,32 @@ impl AppCore {
                         let is_cloud = norm.get("cloud").and_then(Value::as_bool).unwrap_or(false);
                         let is_oa = norm.get("oa").and_then(Value::as_bool).unwrap_or(false);
                         if is_cloud {
-                            self.db.set_setting("send2me_id", &uid);
+                            send2me_id_found = Some(uid.clone());
                         }
                         if !name.is_empty() && name != uid {
-                            self.db.remember_user(&uid, name);
-                            if is_cloud {
-                                self.db.remember_conversation(&uid, name, avatar, "cloud");
+                            let mode = if is_cloud {
+                                FriendConvMode::Cloud
                             } else if is_oa {
-                                self.db.remember_conversation(&uid, name, avatar, "oa");
+                                FriendConvMode::Oa
                             } else {
                                 // Không chèn hàng trăm thành viên nhóm (chưa từng nhắn 1-1)
                                 // thành hội thoại rỗng trong bảng `conversations`.
-                                self.db.update_existing_user_conversation(&uid, name, avatar);
-                            }
+                                FriendConvMode::ExistingUser
+                            };
+                            db_ops.push(FriendDbEntry {
+                                uid: uid.clone(),
+                                name: name.to_string(),
+                                avatar: avatar.to_string(),
+                                mode,
+                            });
                         }
                         out.insert(uid, norm);
                     }
                 }
             }
+        }
+        if (send2me_id_found.is_some() || !db_ops.is_empty()) && self.check_session_guard(&guard) {
+            batch_persist_friend_identities(&self.db, send2me_id_found.as_deref(), &db_ops);
         }
         for (gid, uid) in gid_to_uid {
             if let Some(norm) = out.get(&uid).cloned() {
@@ -4752,29 +4859,46 @@ impl AppCore {
     ) -> std::collections::HashMap<String, Value> {
         let mut out = std::collections::HashMap::new();
         let mut clean: Vec<String> = Vec::new();
+        let mut gids: Vec<String> = Vec::new();
         for s in uids {
             let trimmed = s.trim();
-            if !trimmed.is_empty()
-                && trimmed != "0"
-                && !looks_like_global_id(trimmed)
-                && !clean.iter().any(|x| x == trimmed)
-            {
+            if trimmed.is_empty() || trimmed == "0" {
+                continue;
+            }
+            if looks_like_global_id(trimmed) {
+                if !gids.iter().any(|x| x == trimmed) {
+                    gids.push(trimmed.to_string());
+                }
+            } else if !clean.iter().any(|x| x == trimmed) {
                 clean.push(trimmed.to_string());
             }
         }
+        let gid_to_uid = if gids.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            let dec = self.decrypt_global_ids(&gids).await;
+            for uid in dec.values() {
+                if !uid.is_empty() && uid != "0" && !clean.iter().any(|x| x == uid) {
+                    clean.push(uid.clone());
+                }
+            }
+            dec
+        };
         if clean.is_empty() {
             return out;
         }
         let Ok(parts) = self.session_parts() else {
             return out;
         };
+        let guard = self.session_guard_for_uid(parts.uid.clone());
         let mut ctx: Context = parts.ctx;
         ctx.api_type = PC_API_TYPE;
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["profile"])
             .unwrap_or_else(|| "https://tt-profile-wpa.chat.zalo.me".to_string());
 
-        let ingest_profiles = |raw: &Value, out: &mut std::collections::HashMap<String, Value>| {
+        let mut user_ops: Vec<FriendDbEntry> = Vec::new();
+        let mut ingest_profiles = |raw: &Value, out: &mut std::collections::HashMap<String, Value>| {
             let containers = [
                 raw.pointer("/data/profiles"),
                 raw.pointer("/data/changed_profiles"),
@@ -4798,8 +4922,18 @@ impl AppCore {
                         }
                         let norm = normalize_user_profile(v, &uid);
                         let name = norm.get("name").and_then(Value::as_str).unwrap_or("");
-                        if !name.is_empty() && name != uid {
-                            self.db.remember_user(&uid, name);
+                        let avatar = norm.get("avatar").and_then(Value::as_str).unwrap_or("");
+                        if (!name.is_empty() && name != uid) || !avatar.is_empty() {
+                            user_ops.push(FriendDbEntry {
+                                uid: uid.clone(),
+                                name: if !name.is_empty() && name != uid {
+                                    name.to_string()
+                                } else {
+                                    String::new()
+                                },
+                                avatar: avatar.to_string(),
+                                mode: FriendConvMode::None,
+                            });
                             out.insert(uid, norm);
                         }
                     }
@@ -4816,8 +4950,18 @@ impl AppCore {
                         }
                         let norm = normalize_user_profile(v, &uid);
                         let name = norm.get("name").and_then(Value::as_str).unwrap_or("");
-                        if !name.is_empty() && name != uid {
-                            self.db.remember_user(&uid, name);
+                        let avatar = norm.get("avatar").and_then(Value::as_str).unwrap_or("");
+                        if (!name.is_empty() && name != uid) || !avatar.is_empty() {
+                            user_ops.push(FriendDbEntry {
+                                uid: uid.clone(),
+                                name: if !name.is_empty() && name != uid {
+                                    name.to_string()
+                                } else {
+                                    String::new()
+                                },
+                                avatar: avatar.to_string(),
+                                mode: FriendConvMode::None,
+                            });
                             out.insert(uid, norm);
                         }
                     }
@@ -4839,6 +4983,9 @@ impl AppCore {
             )
             .await
             {
+                if !self.check_session_guard(&guard) {
+                    return out;
+                }
                 ingest_profiles(&raw, &mut out);
             }
         }
@@ -4865,7 +5012,18 @@ impl AppCore {
             )
             .await
             {
+                if !self.check_session_guard(&guard) {
+                    return out;
+                }
                 ingest_profiles(&raw, &mut out);
+            }
+        }
+        if !user_ops.is_empty() && self.check_session_guard(&guard) {
+            batch_persist_friend_identities(&self.db, None, &user_ops);
+        }
+        for (gid, uid) in gid_to_uid {
+            if let Some(norm) = out.get(&uid).cloned() {
+                out.insert(gid, norm);
             }
         }
         out
@@ -5275,9 +5433,15 @@ impl AppCore {
     }
 
     pub async fn friends_list_refresh(&self, force: bool) -> Result<Vec<Value>, String> {
+        let guard = self.session_guard();
         let raw_friends = self.fetch_friends_raw(force).await?;
+        if !self.check_session_guard(&guard) {
+            return Err("phiên đã thay đổi".into());
+        }
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
+        let mut user_ops: Vec<FriendDbEntry> = Vec::with_capacity(raw_friends.len());
+        let now_ms = now_millis();
         for f in &raw_friends {
             let uid = id_text(f.get("userId").or_else(|| f.get("uid")));
             if uid.is_empty() || !seen.insert(uid.clone()) {
@@ -5306,7 +5470,7 @@ impl AppCore {
             } else {
                 last_act
             };
-            let recent_online = last_act_ms > 0 && now_millis().saturating_sub(last_act_ms) < 180_000;
+            let recent_online = last_act_ms > 0 && now_ms.saturating_sub(last_act_ms) < 180_000;
             let online = recent_online
                 || f.get("isActiveWeb").and_then(Value::as_i64).unwrap_or(0) > 0
                 || matches!(status, "online" | "1");
@@ -5314,7 +5478,12 @@ impl AppCore {
                 f.get("sdob").and_then(Value::as_str).unwrap_or(""),
                 f.get("dob").and_then(Value::as_i64),
             );
-            self.db.remember_user(&uid, &name);
+            user_ops.push(FriendDbEntry {
+                uid: uid.clone(),
+                name: name.clone(),
+                avatar: String::new(),
+                mode: FriendConvMode::None,
+            });
             out.push(json!({
                 "uid": uid,
                 "name": name,
@@ -5325,6 +5494,17 @@ impl AppCore {
                 "gender": f.get("gender").and_then(Value::as_i64).unwrap_or(0),
                 "sdob": sdob,
             }));
+        }
+        if !user_ops.is_empty() {
+            let db_fr = self.db.clone();
+            let core_chk = self.clone();
+            let guard_chk = guard.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if core_chk.check_session_guard(&guard_chk) {
+                    batch_persist_friend_identities(&db_fr, None, &user_ops);
+                }
+            })
+            .await;
         }
         Ok(out)
     }
@@ -6853,16 +7033,6 @@ fn normalize_sent_requests(raw: &Value) -> Vec<Value> {
 /// `settings.group.topic_colors[0]` mặc định của web (xám xanh).
 const FRIENDBOARD_TOPIC_COLOR: i64 = -14540254;
 
-/// Gộp `quote` và `propertyExt` cấp ngoài của Zalo server vào chuỗi `content` JSON.
-#[allow(dead_code)]
-pub(crate) fn embed_quote_in_content(
-    content: Option<&Value>,
-    quote: Option<&Value>,
-    property_ext: Option<&Value>,
-) -> String {
-    embed_meta_in_content(content, quote, property_ext, None)
-}
-
 /// Rút mảng `mentions` (`[{uid, pos, len, type}]`) từ bản tin Zalo (cấp ngoài `mentions` /
 /// `mentionInfo`, bên trong `propertyExt` hoặc `params`).
 pub(crate) fn extract_mentions_from_msg(m: &Value) -> Option<Value> {
@@ -7536,22 +7706,26 @@ pub(crate) fn merge_thread_sources(
             t["name"] = json!(r.name.clone());
         }
         // Server thiếu tin cuối → dùng bản registry lưu (sync kể cả khi
-        // get-last-msgs bỏ sót thread này).
+        // get-last-msgs bỏ sót thread này), NHƯNG tuyệt đối bỏ qua nếu tin cuối
+        // trong `conversations` đang trỏ tới một tin đã bị người dùng ẩn/xoá (`[MED-01]`).
+        let reg_last_suppressed = registry_last_is_hidden_or_deleted(db, r);
         let cur_ts = t.get("lastTs").and_then(|x| x.as_i64()).unwrap_or(0);
-        if r.last_ts > cur_ts {
-            t["lastTs"] = json!(r.last_ts);
-            if !r.last_text.trim().is_empty() {
+        if !reg_last_suppressed {
+            if r.last_ts > cur_ts {
+                t["lastTs"] = json!(r.last_ts);
+                if !r.last_text.trim().is_empty() {
+                    t["last"] = json!(r.last_text.clone());
+                }
+            } else if r.last_ts == cur_ts
+                && t.get("last")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty()
+                && !r.last_text.trim().is_empty()
+            {
                 t["last"] = json!(r.last_text.clone());
             }
-        } else if r.last_ts == cur_ts
-            && t.get("last")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .trim()
-                .is_empty()
-            && !r.last_text.trim().is_empty()
-        {
-            t["last"] = json!(r.last_text.clone());
         }
     }
 
@@ -7620,7 +7794,9 @@ pub(crate) fn merge_thread_sources(
             }
         }
         if let Some(r) = r {
-            if r.last_ts > ts || (r.last_ts == ts && preview.trim().is_empty()) {
+            if !registry_last_is_hidden_or_deleted(db, r)
+                && (r.last_ts > ts || (r.last_ts == ts && preview.trim().is_empty()))
+            {
                 if r.last_ts >= ts && !r.last_text.trim().is_empty() {
                     preview = r.last_text.clone();
                 }
@@ -7732,11 +7908,546 @@ pub(crate) fn merge_thread_sources(
     });
 }
 
+enum FriendConvMode {
+    None,
+    Cloud,
+    Oa,
+    ExistingUser,
+}
+
+struct FriendDbEntry {
+    uid: String,
+    name: String,
+    avatar: String,
+    mode: FriendConvMode,
+}
+
+/// Lưu hàng loạt `send2me_id`, `user_names` và `conversations` cho hàng nghìn bạn bè / hồ sơ
+/// trong ĐÚNG 1 transaction `Immediate` (~2ms cho 2.000 dòng thay vì 4.000–10.000 lệnh autocommit).
+fn batch_persist_friend_identities(
+    db: &crate::db::Db,
+    send2me_id: Option<&str>,
+    entries: &[FriendDbEntry],
+) {
+    if send2me_id.is_none() && entries.is_empty() {
+        return;
+    }
+    let Ok(mut conn) = db.conn.lock() else {
+        return;
+    };
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Some(cid) = send2me_id.filter(|s| !s.trim().is_empty()) {
+        let _ = tx.execute(
+            "INSERT INTO settings (key, value) VALUES ('send2me_id', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![cid.trim()],
+        );
+    }
+    {
+        let mut ins_user = tx
+            .prepare_cached(
+                "INSERT INTO user_names (uid, name) VALUES (?1, ?2)
+                 ON CONFLICT(uid) DO UPDATE SET name = excluded.name",
+            )
+            .ok();
+        let mut up_conv = tx
+            .prepare_cached(
+                "INSERT INTO conversations (id, name, avatar, conv_type, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(id) DO UPDATE SET
+                    name = CASE WHEN trim(excluded.name) = '' THEN conversations.name ELSE excluded.name END,
+                    avatar = CASE WHEN trim(excluded.avatar) = '' THEN conversations.avatar ELSE excluded.avatar END,
+                    conv_type = CASE
+                        WHEN excluded.conv_type = 'unknown' THEN conversations.conv_type
+                        WHEN excluded.conv_type = 'cloud' AND conversations.conv_type IN ('unknown', 'user') THEN 'cloud'
+                        WHEN excluded.conv_type = 'oa' AND conversations.conv_type IN ('unknown', 'user') THEN 'oa'
+                        WHEN excluded.conv_type = 'group' AND conversations.conv_type IN ('unknown', 'user') THEN 'group'
+                        WHEN conversations.conv_type = 'unknown' OR excluded.conv_type = conversations.conv_type THEN excluded.conv_type
+                        ELSE conversations.conv_type END,
+                    updated_at = excluded.updated_at",
+            )
+            .ok();
+        let mut upd_existing = tx
+            .prepare_cached(
+                "UPDATE conversations SET
+                    name = CASE WHEN trim(?2) = '' THEN name ELSE ?2 END,
+                    avatar = CASE WHEN trim(?3) = '' THEN avatar ELSE ?3 END,
+                    conv_type = CASE WHEN conv_type IN ('unknown', 'oa') THEN 'user' ELSE conv_type END,
+                    updated_at = ?4
+                 WHERE id = ?1",
+            )
+            .ok();
+        for e in entries {
+            let uid = e.uid.trim();
+            let name = e.name.trim();
+            if uid.is_empty() || uid == "0" {
+                continue;
+            }
+            if !name.is_empty() {
+                if let Some(ref mut st) = ins_user {
+                    let _ = st.execute(rusqlite::params![uid, name]);
+                }
+            }
+            let av = {
+                let a = e.avatar.trim();
+                if a.ends_with("/default") { "" } else { a }
+            };
+            match e.mode {
+                FriendConvMode::None => {}
+                FriendConvMode::Cloud => {
+                    if let Some(ref mut st) = up_conv {
+                        let _ = st.execute(rusqlite::params![uid, name, av, "cloud", now]);
+                    }
+                }
+                FriendConvMode::Oa => {
+                    if let Some(ref mut st) = up_conv {
+                        let _ = st.execute(rusqlite::params![uid, name, av, "oa", now]);
+                    }
+                }
+                FriendConvMode::ExistingUser => {
+                    if let Some(ref mut st) = upd_existing {
+                        let _ = st.execute(rusqlite::params![uid, name, av, now]);
+                    }
+                }
+            }
+        }
+    }
+    let _ = tx.commit();
+}
+
+/// Kiểm tra nhanh (O(1) RAM) xem `conversations.last_*` đang trỏ tới một tin nhắn đã bị ẩn,
+/// chuyển vào thùng rác hoặc xoá hay không để không bao giờ lộ nội dung ẩn lên sidebar (`[MED-01]`).
+fn registry_last_is_hidden_or_deleted(
+    db: &crate::db::Db,
+    r: &crate::db::ConversationRow,
+) -> bool {
+    if r.last_ts <= 0 && r.last_msg_id.trim().is_empty() && r.last_cli_msg_id.trim().is_empty() {
+        return false;
+    }
+    let mid = (!r.last_msg_id.trim().is_empty() && r.last_msg_id != "0")
+        .then_some(r.last_msg_id.as_str());
+    let cid = (!r.last_cli_msg_id.trim().is_empty() && r.last_cli_msg_id != "0")
+        .then_some(r.last_cli_msg_id.as_str());
+    db.is_message_trashed_or_hidden(&r.id, mid, cid, r.last_ts)
+        || db.is_message_deleted(&r.id, mid, cid, r.last_ts)
+}
+
+/// Kiểm tra trên kết nối đọc WAL xem tin `(thread_id, msg_id / cli_msg_id)` trong SQLite đã mang
+/// trạng thái thu hồi (`chat.undo` / `recall`) hay chưa, dùng 2 truy vấn đơn khóa B-Tree `O(log N)`
+/// (tuyệt đối không dùng mệnh đề `OR` có điều kiện) để chặn tin gốc đến trễ ghi đè lại văn bản nhạy cảm.
+pub(crate) fn is_message_recalled_in_db(
+    db: &crate::db::Db,
+    thread_id: &str,
+    msg_id: Option<&str>,
+    cli_msg_id: Option<&str>,
+) -> bool {
+    let mid = msg_id.map(str::trim).filter(|s| !s.is_empty() && *s != "0");
+    let cid = cli_msg_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0");
+    if mid.is_none() && cid.is_none() {
+        return false;
+    }
+    db.with_read(|conn| {
+        if let Some(m) = mid {
+            let mt: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(msg_type,'') FROM messages WHERE thread_id = ?1 AND msg_id = ?2 LIMIT 1",
+                    rusqlite::params![thread_id, m],
+                    |r| r.get(0),
+                )
+                .ok();
+            if matches!(mt.as_deref(), Some("chat.undo" | "recall")) {
+                return true;
+            }
+        }
+        if let Some(c) = cid {
+            let mt: Option<String> = conn
+                .query_row(
+                    "SELECT COALESCE(msg_type,'') FROM messages WHERE thread_id = ?1 AND cli_msg_id = ?2 LIMIT 1",
+                    rusqlite::params![thread_id, c],
+                    |r| r.get(0),
+                )
+                .ok();
+            if matches!(mt.as_deref(), Some("chat.undo" | "recall")) {
+                return true;
+            }
+        }
+        false
+    })
+    .unwrap_or(false)
+}
+
+type PreloadIngestResult = (
+    std::collections::HashSet<String>,
+    std::collections::HashMap<String, (String, i64, i64)>,
+    std::collections::HashMap<String, i64>,
+    std::collections::HashMap<String, i64>,
+    bool,
+);
+
+/// Nạp toàn bộ danh sách tin `preloadconvers/get-last-msgs` trên luồng `spawn_blocking`:
+/// - Kiểm tra `SessionGuard` chống ghi chéo tài khoản (`[CRIT-02]`);
+/// - Gom ghi `user_names` / đăng ký nhóm / `conversations.last_*` theo lô (`[HIGH-01]`);
+/// - Ghi nhận `prev_local_ts` cho TẤT CẢ nhóm có `tip_ts > prev_local_ts` trước khi lưu tin ngọn (`[HIGH-04]`);
+/// - Bảo toàn `sender_uid` và trạng thái `chat.undo` đã thu hồi (`[CRIT-06]`, `[HIGH-05]`).
+fn ingest_preload_messages_blocking(
+    core: &AppCore,
+    guard: &crate::core::SessionGuard,
+    me_uid: &str,
+    local_ts_before: &std::collections::HashMap<String, i64>,
+    preload_msgs: Vec<(Value, bool, bool)>,
+) -> Option<PreloadIngestResult> {
+    if !core.check_session_guard(guard) {
+        return None;
+    }
+    let preload_known_names = core.db.user_names();
+    let mut unread = std::collections::HashSet::new();
+    let mut last_by_thread: std::collections::HashMap<String, (String, i64, i64)> =
+        std::collections::HashMap::new();
+    let mut new_group_gaps: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    let mut group_tip_ts: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    let mut had_new_1v1 = false;
+    let mut discovered_groups: Vec<String> = Vec::new();
+    let mut user_ops: Vec<FriendDbEntry> = Vec::new();
+    let mut conv_last_ops: Vec<(String, String, String, i64, String, String, bool)> = Vec::new();
+
+    for (m, force_group, force_oa) in &preload_msgs {
+        if !core.check_session_guard(guard) {
+            return None;
+        }
+        let s = |k: &str| {
+            m.get(k)
+                .map(|x| match x {
+                    Value::String(v) => v.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default()
+        };
+        let from = {
+            let f = s("uidFrom");
+            if !f.is_empty() {
+                f
+            } else if *force_oa {
+                let oa = s("oaId");
+                if !oa.is_empty() { oa } else { s("pageId") }
+            } else {
+                String::new()
+            }
+        };
+        let to = s("idTo");
+        let group_flag =
+            *force_group || m.get("isGroup").and_then(|x| x.as_bool()).unwrap_or(false);
+        let msg_key = s("msgKey");
+        let key_is_group = !*force_oa && (msg_key.starts_with("group/") || group_flag);
+        let mut thread = if key_is_group {
+            if msg_key.is_empty() {
+                to.clone()
+            } else {
+                normalize_group_id(&msg_key)
+            }
+        } else if *force_oa {
+            if !msg_key.is_empty() {
+                msg_key
+                    .strip_prefix("oa/")
+                    .or_else(|| msg_key.strip_prefix("page/"))
+                    .or_else(|| msg_key.strip_prefix("oneone/"))
+                    .unwrap_or(&msg_key)
+                    .to_string()
+            } else if from == me_uid || from == "0" {
+                to.clone()
+            } else if !from.is_empty() {
+                from.clone()
+            } else {
+                to.clone()
+            }
+        } else if from == me_uid || from == "0" {
+            to.clone()
+        } else {
+            from.clone()
+        };
+        if let Some(gid) = thread
+            .strip_prefix("group/")
+            .or_else(|| thread.strip_prefix("oneone/"))
+            .or_else(|| thread.strip_prefix("oa/"))
+            .or_else(|| thread.strip_prefix("page/"))
+        {
+            thread = gid.to_string();
+        }
+        if thread.is_empty() || thread == "0" {
+            continue;
+        }
+        if key_is_group && !discovered_groups.iter().any(|g| g == &thread) {
+            discovered_groups.push(thread.clone());
+        }
+        let msg_type = s("msgType");
+        let mentions_val = extract_mentions_from_msg(m);
+        let content = embed_meta_in_content(
+            m.get("content"),
+            m.get("quote"),
+            m.get("propertyExt"),
+            mentions_val.as_ref(),
+        );
+        let mut text = match m.get("content") {
+            Some(Value::String(t)) => t.clone(),
+            Some(Value::Object(o)) => object_content_text(o, &msg_type),
+            _ => String::new(),
+        };
+        if should_decode_text(&msg_type, &content, &text) {
+            if let Some(decoded) = decode_action_text(&msg_type, &content, &text) {
+                if !decoded.trim().is_empty() {
+                    text = decoded;
+                }
+            }
+        }
+        if text.trim().is_empty() {
+            text = media_label(&msg_type).to_string();
+        }
+        let ts = s("ts").parse::<i64>().unwrap_or(0);
+        let count = m
+            .pointer("/paramsExt/countUnread")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        let prev_local_ts = local_ts_before.get(&thread).copied().unwrap_or(0);
+        if ts > prev_local_ts {
+            if key_is_group {
+                new_group_gaps.entry(thread.clone()).or_insert(prev_local_ts);
+                group_tip_ts
+                    .entry(thread.clone())
+                    .and_modify(|cur| {
+                        if ts > *cur {
+                            *cur = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            } else if !*force_oa {
+                had_new_1v1 = true;
+            }
+        }
+        if !text.is_empty() && ts > 0 {
+            let mid = {
+                let m1 = s("msgId");
+                if !m1.is_empty() {
+                    m1
+                } else {
+                    let m2 = s("globalMsgId");
+                    if !m2.is_empty() { m2 } else { s("realMsgId") }
+                }
+            };
+            let cid = s("cliMsgId");
+            let me = from == me_uid || from == "0";
+            if from == "0" && to.is_empty() {
+                continue;
+            }
+            let dname = s("dName");
+            let person = if from == "0" {
+                me_uid.to_string()
+            } else {
+                from.clone()
+            };
+            if !dname.is_empty() && !person.is_empty() && person != "0" {
+                user_ops.push(FriendDbEntry {
+                    uid: person,
+                    name: dname.clone(),
+                    avatar: String::new(),
+                    mode: FriendConvMode::None,
+                });
+            }
+            if msg_type == "chat.delete" {
+                let ids = deleted_ids_from_content(&content);
+                if !ids.is_empty() {
+                    core.db.delete_messages_by_ids(&ids);
+                    core.db.refresh_conversation_last(&thread);
+                }
+                continue;
+            }
+            let mid_opt = if mid.is_empty() { None } else { Some(mid.as_str()) };
+            let cid_opt = if cid.is_empty() { None } else { Some(cid.as_str()) };
+            if core.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
+                || core.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts)
+            {
+                continue;
+            }
+            if msg_type == "chat.undo" {
+                let ids = recalled_ids_from_content(&content);
+                if !ids.is_empty() && core.db.recall_messages_by_ids(&ids) > 0 {
+                    text = "Tin nhắn đã được thu hồi".to_string();
+                    conv_last_ops.push((
+                        thread.clone(),
+                        text.clone(),
+                        msg_type.clone(),
+                        ts,
+                        mid,
+                        cid,
+                        false,
+                    ));
+                    if count > 0 {
+                        unread.insert(thread.clone());
+                    }
+                    last_by_thread.insert(thread, (text, ts, count));
+                    continue;
+                }
+            }
+            let preload_sender: String = if me {
+                String::new()
+            } else if !dname.is_empty() {
+                dname.clone()
+            } else if !from.is_empty() && from != "0" {
+                preload_known_names
+                    .get(&from)
+                    .filter(|n| !n.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| from.clone())
+            } else {
+                String::new()
+            };
+            let sender_uid = if me {
+                me_uid.to_string()
+            } else {
+                from.clone()
+            };
+            let inserted = core.db.cache_message_with_uid(
+                &thread,
+                me,
+                &preload_sender,
+                &sender_uid,
+                &text,
+                ts,
+                mid_opt,
+                cid_opt,
+                &msg_type,
+                &content,
+            );
+            let already_recalled =
+                !inserted && is_message_recalled_in_db(&core.db, &thread, mid_opt, cid_opt);
+            if already_recalled {
+                text = "Tin nhắn đã được thu hồi".to_string();
+            }
+            if msg_type != "chat.delete" {
+                let eff_type = if already_recalled {
+                    "chat.undo".to_string()
+                } else {
+                    msg_type.clone()
+                };
+                let label: String = text.chars().take(120).collect();
+                let hint_oa = *force_oa || content_hints_oa(&msg_type, &content);
+                conv_last_ops.push((thread.clone(), label, eff_type, ts, mid, cid, hint_oa));
+            }
+        }
+        if count > 0 {
+            unread.insert(thread.clone());
+        }
+        last_by_thread.insert(thread, (text, ts, count));
+    }
+
+    if !core.check_session_guard(guard) {
+        return None;
+    }
+    if !discovered_groups.is_empty() {
+        core.db.merge_group_ids(&discovered_groups);
+    }
+    if !user_ops.is_empty() || !discovered_groups.is_empty() || !conv_last_ops.is_empty() {
+        if let Ok(mut conn) = core.db.conn.lock() {
+            if let Ok(tx) =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                {
+                    if let Ok(mut ins_u) = tx.prepare_cached(
+                        "INSERT INTO user_names (uid, name) VALUES (?1, ?2)
+                         ON CONFLICT(uid) DO UPDATE SET name = excluded.name",
+                    ) {
+                        for u in &user_ops {
+                            let uid = u.uid.trim();
+                            let nm = u.name.trim();
+                            if !uid.is_empty() && !nm.is_empty() {
+                                let _ = ins_u.execute(rusqlite::params![uid, nm]);
+                            }
+                        }
+                    }
+                    if let Ok(mut ins_grp) = tx.prepare_cached(
+                        "INSERT INTO conversations (id, name, avatar, conv_type, updated_at)
+                         VALUES (?1, '', '', 'group', ?2)
+                         ON CONFLICT(id) DO UPDATE SET
+                            conv_type = CASE WHEN conversations.conv_type IN ('unknown', 'user') THEN 'group' ELSE conversations.conv_type END,
+                            updated_at = excluded.updated_at",
+                    ) {
+                        for gid in &discovered_groups {
+                            let _ = ins_grp.execute(rusqlite::params![gid, now]);
+                        }
+                    }
+                    if let Ok(mut upd_last) = tx.prepare_cached(
+                        "INSERT INTO conversations (id, conv_type, last_text, last_msg_type, last_ts, last_msg_id, last_cli_msg_id, updated_at)
+                         VALUES (?1, 'unknown', ?2, ?3, ?4, ?5, ?6, ?7)
+                         ON CONFLICT(id) DO UPDATE SET
+                            last_text = CASE WHEN excluded.last_ts >= conversations.last_ts AND trim(excluded.last_text) != ''
+                                             THEN excluded.last_text ELSE conversations.last_text END,
+                            last_msg_type = CASE WHEN excluded.last_ts >= conversations.last_ts
+                                             THEN excluded.last_msg_type ELSE conversations.last_msg_type END,
+                            last_ts = CASE WHEN excluded.last_ts >= conversations.last_ts THEN excluded.last_ts ELSE conversations.last_ts END,
+                            last_msg_id = CASE WHEN excluded.last_ts >= conversations.last_ts AND trim(excluded.last_msg_id) != ''
+                                             THEN excluded.last_msg_id ELSE conversations.last_msg_id END,
+                            last_cli_msg_id = CASE WHEN excluded.last_ts >= conversations.last_ts AND trim(excluded.last_cli_msg_id) != ''
+                                             THEN excluded.last_cli_msg_id ELSE conversations.last_cli_msg_id END,
+                            updated_at = excluded.updated_at",
+                    ) {
+                        for (tid, label, mtype, ts, mid, cid, _) in &conv_last_ops {
+                            let _ = upd_last.execute(rusqlite::params![
+                                tid.trim(),
+                                label.trim(),
+                                mtype.trim(),
+                                ts,
+                                mid.trim(),
+                                cid.trim(),
+                                now
+                            ]);
+                        }
+                    }
+                    if let Ok(mut hint_st) = tx.prepare_cached(
+                        "UPDATE conversations SET conv_type = 'oa', updated_at = ?2
+                         WHERE id = ?1 AND conv_type = 'unknown'",
+                    ) {
+                        for (tid, _, _, _, _, _, hint_oa) in &conv_last_ops {
+                            if *hint_oa {
+                                let _ = hint_st.execute(rusqlite::params![tid.trim(), now]);
+                            }
+                        }
+                    }
+                }
+                let _ = tx.commit();
+            }
+        }
+    }
+    Some((
+        unread,
+        last_by_thread,
+        new_group_gaps,
+        group_tip_ts,
+        had_new_1v1,
+    ))
+}
+
 /// Dựng dòng nhóm từ một trang `getlg/v3` `data.groups` + persist danh tính
-/// (tên/avatar/sĩ số thật; fallback id KHÔNG được ghi đè tên đã nhớ).
+/// theo lô 1 transaction (tên/avatar/sĩ số thật; fallback id KHÔNG được ghi đè tên đã nhớ).
 /// Trả danh sách gid để merge vào registry nhóm.
 fn collect_getlg_groups(core: &AppCore, arr: &[Value], out: &mut Vec<Value>) -> Vec<String> {
     let mut group_ids = Vec::with_capacity(arr.len());
+    let mut mig_pairs: Vec<(String, String, String)> = Vec::new();
+    let mut batch_rows: Vec<(String, String, String, i64, Option<String>)> =
+        Vec::with_capacity(arr.len());
+
     for gr in arr {
         let id = gr
             .get("groupId")
@@ -7764,17 +8475,41 @@ fn collect_getlg_groups(core: &AppCore, arr: &[Value], out: &mut Vec<Value>) -> 
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty() && *s != id)
         {
-            core.db.migrate_global_ids(
-                &[(ggid.to_string(), id.clone(), server_name.unwrap_or("").to_string())],
-                "",
-            );
+            mig_pairs.push((
+                ggid.to_string(),
+                id.clone(),
+                server_name.unwrap_or("").to_string(),
+            ));
         }
         let mem_avs = extract_group_member_avatars(gr);
-        core.db
-            .remember_group(&id, server_name.unwrap_or(""), &avatar, total);
-        if !mem_avs.is_empty() {
-            core.db.set_group_avatars(&id, &mem_avs);
-        }
+        let cleaned_avs: Vec<String> = {
+            let mut c = Vec::new();
+            for raw in &mem_avs {
+                let u = raw.trim();
+                if !u.is_empty() && !u.ends_with("/default") && !c.iter().any(|x| x == u) {
+                    c.push(u.to_string());
+                    if c.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            c
+        };
+        let avs_json = (!cleaned_avs.is_empty())
+            .then(|| serde_json::to_string(&cleaned_avs).ok())
+            .flatten();
+        let clean_av = if avatar.trim().ends_with("/default") {
+            String::new()
+        } else {
+            avatar.trim().to_string()
+        };
+        batch_rows.push((
+            id.clone(),
+            server_name.unwrap_or("").trim().to_string(),
+            clean_av,
+            total,
+            avs_json,
+        ));
         let name = server_name.map(str::to_string).unwrap_or_else(|| id.clone());
         out.push(json!({
             "id": id,
@@ -7786,6 +8521,49 @@ fn collect_getlg_groups(core: &AppCore, arr: &[Value], out: &mut Vec<Value>) -> 
             "isFriend": false,
             "member": total,
         }));
+    }
+    if !mig_pairs.is_empty() {
+        core.db.migrate_global_ids(&mig_pairs, "");
+    }
+    if !batch_rows.is_empty() {
+        if let Ok(mut conn) = core.db.conn.lock() {
+            if let Ok(tx) =
+                conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                {
+                    let mut up_g = tx
+                        .prepare_cached(
+                            "INSERT INTO conversations (id, name, avatar, conv_type, member_count, updated_at)
+                             VALUES (?1, ?2, ?3, 'group', MAX(0, ?4), ?5)
+                             ON CONFLICT(id) DO UPDATE SET
+                                name = CASE WHEN trim(excluded.name) = '' THEN conversations.name ELSE excluded.name END,
+                                avatar = CASE WHEN trim(excluded.avatar) = '' THEN conversations.avatar ELSE excluded.avatar END,
+                                conv_type = 'group',
+                                member_count = CASE WHEN ?4 > 0 THEN MAX(conversations.member_count, ?4) ELSE conversations.member_count END,
+                                updated_at = excluded.updated_at",
+                        )
+                        .ok();
+                    let mut up_avs = tx
+                        .prepare_cached(
+                            "UPDATE conversations SET member_avatars = ?2 WHERE id = ?1",
+                        )
+                        .ok();
+                    for (id, gname, gav, total, avs_json) in &batch_rows {
+                        if let Some(ref mut st) = up_g {
+                            let _ = st.execute(rusqlite::params![id, gname, gav, total, now]);
+                        }
+                        if let (Some(ref mut st), Some(js)) = (&mut up_avs, avs_json.as_deref()) {
+                            let _ = st.execute(rusqlite::params![id, js]);
+                        }
+                    }
+                }
+                let _ = tx.commit();
+            }
+        }
     }
     group_ids
 }
@@ -8047,19 +8825,49 @@ fn resolve_unread(
     n.max(floor)
 }
 
-/// Ghi số chưa đọc đã tính ngược registry (khi khác giá trị cũ) — bộ đếm
-/// cục bộ sống qua restart và luôn khớp những gì sidebar hiển thị.
+/// Ghi số chưa đọc đã tính ngược registry (khi khác giá trị cũ) trong 1 transaction duy nhất —
+/// bộ đếm cục bộ sống qua restart và luôn khớp những gì sidebar hiển thị mà không gây N autocommit.
 fn persist_unread(
     db: &crate::db::Db,
     computed: &std::collections::HashMap<String, i64>,
     reg: &std::collections::HashMap<&str, &crate::db::ConversationRow>,
 ) {
-    for (id, n) in computed {
-        let cur = reg.get(id.as_str()).map(|r| r.unread).unwrap_or(0);
-        if *n != cur {
-            db.set_conversation_flags(id, None, None, None, Some(*n));
+    let diffs: Vec<(&str, i64)> = computed
+        .iter()
+        .filter_map(|(id, n)| {
+            let trimmed = id.trim();
+            if trimmed.is_empty() || trimmed == "0" {
+                return None;
+            }
+            let cur = reg.get(trimmed).map(|r| r.unread).unwrap_or(0);
+            (*n != cur).then_some((trimmed, *n))
+        })
+        .collect();
+    if diffs.is_empty() {
+        return;
+    }
+    let Ok(mut conn) = db.conn.lock() else {
+        return;
+    };
+    let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Ok(mut st) = tx.prepare_cached(
+        "INSERT INTO conversations (id, unread, updated_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+            unread = excluded.unread,
+            updated_at = excluded.updated_at",
+    ) {
+        for (id, n) in diffs {
+            let _ = st.execute(rusqlite::params![id, n, now]);
         }
     }
+    let _ = tx.commit();
 }
 
 /// So sánh id tin dạng chữ số (globalMsgId). Trả 0 khi không phải số dương.
@@ -10804,6 +11612,155 @@ mod live_debug_tests {
         });
         let extracted3 = extract_mentions_from_msg(&m3).expect("mentions in params");
         assert_eq!(extracted3[0]["uid"], "u9");
+    }
+
+    #[test]
+    fn verify_thread_pin_is_fail_closed_and_upgrades_legacy_md5_when_owned() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-chat-pin-test-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
+        core.db
+            .switch_account(&dir, "1000777")
+            .expect("switch_account");
+
+        // 1) Hội thoại chưa đặt PIN hoặc thread_id rỗng / PIN sai định dạng -> BẮT BUỘC fail-closed (`false`).
+        assert!(!core.verify_thread_pin("", "1234"));
+        assert!(!core.verify_thread_pin("t_nopin", "1234"));
+        assert!(!core.verify_thread_pin("t_nopin", "123"));
+        assert!(!core.verify_thread_pin("t_nopin", "12a4"));
+
+        // 2) Đặt PIN Argon2id chuẩn -> chỉ khớp đúng 4 số đã đặt.
+        core.set_thread_pin("t_secret", Some("2468"))
+            .expect("set_thread_pin");
+        assert!(!core.verify_thread_pin("t_secret", "0000"));
+        assert!(!core.verify_thread_pin("t_secret", " 2468 "));
+        assert!(core.verify_thread_pin("t_secret", "2468"));
+
+        // 3) PIN MD5 cũ trong DB của tài khoản có owner_uid -> xác thực đúng và tự nâng cấp lên Argon2id.
+        let legacy_salt = "deadbeef";
+        let legacy_md5 = format!("{:x}", md5::compute(format!("{legacy_salt}9876").as_bytes()));
+        {
+            let conn = core.db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO conversations (id, pin_salt, pin_hash, hidden, updated_at)
+                 VALUES ('t_legacy', ?1, ?2, 1, 100)",
+                rusqlite::params![legacy_salt, legacy_md5],
+            )
+            .unwrap();
+        }
+        assert!(!core.verify_thread_pin("t_legacy", "1111"));
+        assert!(core.verify_thread_pin("t_legacy", "9876"));
+        let (_, upgraded_hash) = core.db.conversation_pin("t_legacy").expect("upgraded pin");
+        assert!(
+            upgraded_hash.starts_with("argon2id$"),
+            "PIN MD5 cũ phải được nâng cấp lên Argon2id: {upgraded_hash}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_thread_sources_never_surfaces_hidden_message_preview() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-chat-hidden-preview-{}-{}",
+            std::process::id(),
+            now_millis()
+        ));
+        let db = crate::db::Db::open(&dir).expect("Db::open");
+        assert!(db.cache_message(
+            "u_hid",
+            "them",
+            "An",
+            "Tin hiển thị hợp lệ",
+            1_000,
+            Some("m_vis"),
+            Some("c_vis"),
+            "webchat",
+            "",
+        ));
+        assert!(db.cache_message(
+            "u_hid",
+            "them",
+            "An",
+            "Mật khẩu ngân hàng tối mật",
+            2_000,
+            Some("m_hid"),
+            Some("c_hid"),
+            "webchat",
+            "",
+        ));
+        db.update_conversation_last(
+            "u_hid",
+            "user",
+            "Mật khẩu ngân hàng tối mật",
+            "webchat",
+            2_000,
+            "m_hid",
+            "c_hid",
+        );
+        // Ẩn tin mới nhất (ts = 2000).
+        let _ = db.set_message_hidden("u_hid", "m_hid", "c_hid", 2_000, true);
+
+        // Giả lập cả trường hợp row `conversations` cũ trên đĩa vẫn còn kẹt `last_text` của tin ẩn.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE conversations SET last_text = 'Mật khẩu ngân hàng tối mật', last_ts = 2000, last_msg_id = 'm_hid' WHERE id = 'u_hid'",
+                [],
+            )
+            .unwrap();
+        }
+
+        let mut out = vec![json!({
+            "id": "u_hid",
+            "name": "An",
+            "last": "Tin hiển thị hợp lệ",
+            "lastTs": 1_000,
+            "group": false,
+        })];
+        let registry = db.conversations();
+        merge_thread_sources(
+            &mut out,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &registry,
+            &db,
+            "me1",
+            &Default::default(),
+            &Default::default(),
+        );
+        assert_eq!(out[0]["last"], "Tin hiển thị hợp lệ");
+        assert_ne!(out[0]["last"], "Mật khẩu ngân hàng tối mật");
+
+        // Kể cả nhánh derived thread (chưa có sẵn trong `out`) cũng phải lấy tin hiển thị hợp lệ `m_vis`.
+        let mut derived_out = Vec::new();
+        merge_thread_sources(
+            &mut derived_out,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &registry,
+            &db,
+            "me1",
+            &Default::default(),
+            &Default::default(),
+        );
+        assert_eq!(derived_out.len(), 1);
+        assert!(
+            !derived_out[0]["last"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Mật khẩu ngân hàng"),
+            "derived preview={}",
+            derived_out[0]["last"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

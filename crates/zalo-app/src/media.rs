@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::core::AppCore;
 
@@ -253,19 +254,26 @@ impl AppCore {
         let dir = self.account_thumbs_dir();
         let legacy_dir = self.data_dir.join("thumbs");
         let key = cache_key(url, 0);
+        let legacy_key = legacy_cache_key(url, 0);
         let cache_path = dir.join(format!("{key}-orig.bin"));
+        let legacy_acct_path = dir.join(format!("{legacy_key}-orig.bin"));
 
-        // Fast-path đọc thẳng từ cache tài khoản, fallback nhẹ từ `thumbs/` cũ nếu chưa dọn.
-        if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-            if !bytes.is_empty() {
-                return Ok(bytes);
+        // Fast-path đọc thẳng từ cache SHA-256 của tài khoản; fallback đọc khoá `DefaultHasher` cũ
+        // hoặc thư mục `thumbs/` cũ để không mất cache ảnh đã tải trước khi nâng cấp.
+        for cand in [&cache_path, &legacy_acct_path] {
+            if let Ok(bytes) = tokio::fs::read(cand).await {
+                if !bytes.is_empty() {
+                    return Ok(bytes);
+                }
             }
         }
         if legacy_dir != dir {
-            let legacy_path = legacy_dir.join(format!("{key}-orig.bin"));
-            if let Ok(bytes) = tokio::fs::read(&legacy_path).await {
-                if !bytes.is_empty() {
-                    return Ok(bytes);
+            for k in [&key, &legacy_key] {
+                let legacy_path = legacy_dir.join(format!("{k}-orig.bin"));
+                if let Ok(bytes) = tokio::fs::read(&legacy_path).await {
+                    if !bytes.is_empty() {
+                        return Ok(bytes);
+                    }
                 }
             }
         }
@@ -274,9 +282,11 @@ impl AppCore {
         let _guard = lock.lock().await;
 
         // Re-check sau khi lấy lock phòng trường hợp request song song vừa tải xong.
-        if let Ok(bytes) = tokio::fs::read(&cache_path).await {
-            if !bytes.is_empty() {
-                return Ok(bytes);
+        for cand in [&cache_path, &legacy_acct_path] {
+            if let Ok(bytes) = tokio::fs::read(cand).await {
+                if !bytes.is_empty() {
+                    return Ok(bytes);
+                }
             }
         }
 
@@ -343,11 +353,18 @@ impl AppCore {
         let dir = self.account_thumbs_dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let key = cache_key(url, w);
+        let legacy_key = legacy_cache_key(url, w);
         // PNG để giữ alpha (ảnh JXL/PNG có alpha không lưu được JPEG).
         let out = dir.join(format!("{key}-{w}.png"));
         if let Ok(md) = std::fs::metadata(&out) {
             if md.len() > 0 {
                 return Ok(out);
+            }
+        }
+        let legacy_out = dir.join(format!("{legacy_key}-{w}.png"));
+        if let Ok(md) = std::fs::metadata(&legacy_out) {
+            if md.len() > 0 {
+                return Ok(legacy_out);
             }
         }
 
@@ -491,17 +508,33 @@ impl AppCore {
         }
         let thread_seg = sanitize_thread_dir(thread_id);
         let key_seg = short_key_hash(&fk);
+        let legacy_key_seg = legacy_short_key_hash(&fk);
         let dest_dir = self.account_files_dir().join(&thread_seg).join(&key_seg);
-        let dest_path = dest_dir.join(&name);
-
-        let size_bytes = if let Ok(md) = std::fs::metadata(&dest_path) {
+        let legacy_dest_path = self
+            .account_files_dir()
+            .join(&thread_seg)
+            .join(&legacy_key_seg)
+            .join(&name);
+        let (final_path, size_bytes) = if let Ok(md) = std::fs::metadata(&legacy_dest_path) {
             if md.len() > 0 {
-                md.len()
+                (legacy_dest_path, md.len())
             } else {
-                self.stream_download_to_path(url, &dest_path).await?
+                let p = dest_dir.join(&name);
+                let sz = self.stream_download_to_path(url, &p).await?;
+                (p, sz)
             }
         } else {
-            self.stream_download_to_path(url, &dest_path).await?
+            let dest_path = dest_dir.join(&name);
+            let sz = if let Ok(md) = std::fs::metadata(&dest_path) {
+                if md.len() > 0 {
+                    md.len()
+                } else {
+                    self.stream_download_to_path(url, &dest_path).await?
+                }
+            } else {
+                self.stream_download_to_path(url, &dest_path).await?
+            };
+            (dest_path, sz)
         };
 
         let now = SystemTime::now()
@@ -519,13 +552,13 @@ impl AppCore {
             msg_id: msg_id.trim().to_string(),
             kind: resolved_kind.to_string(),
             file_name: name,
-            local_path: dest_path.to_string_lossy().to_string(),
+            local_path: final_path.to_string_lossy().to_string(),
             size_bytes,
             downloaded_at: now,
             last_accessed_at: now,
         });
 
-        Ok(dest_path)
+        Ok(final_path)
     }
 
     /// Giữ chữ ký cũ tương thích mọi caller: lưu vào kho tài khoản hiện tại (không giới hạn 32MB).
@@ -536,9 +569,8 @@ impl AppCore {
     /// Xuất (Save As) tệp/media ra đường dẫn do người dùng chọn (ví dụ `~/Downloads/...`):
     /// - Nếu file đã tồn tại trong kho tài khoản (`local_files`), copy tức thì (0 tốn mạng).
     /// - Nếu chưa có, stream trực tiếp từ CDN Zalo ra đường dẫn đích (không giới hạn 32MB).
-    /// - Ghi nhận đường dẫn đích vào `local_files` để bubble trong chat chuyển ngay sang trạng thái
-    ///   "Đã tải" (mở tệp / mở thư mục trỏ thẳng tới file vừa lưu trong Downloads), nhưng tuyệt đối
-    ///   không bị xoá khi người dùng bấm "Dọn dung lượng" trong kho nội bộ.
+    /// - TUYỆT ĐỐI KHÔNG ghi đè đường dẫn kho nội bộ trong `local_files` bằng đường dẫn xuất ra ngoài
+    ///   (`dest_path` ngoài `accounts/<uid>/files/`), tránh làm gãy liên kết nội bộ khi người dùng xoá/di chuyển file ở Downloads.
     pub async fn export_media_to_path(
         &self,
         thread_id: &str,
@@ -580,26 +612,31 @@ impl AppCore {
             None => self.stream_download_to_path(url, dest_path).await?,
         };
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let fname = dest_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let kind = infer_media_kind(&fname, parsed.path());
-        self.db.upsert_local_file(&crate::db::LocalFileRow {
-            file_key: fk,
-            thread_id: thread_id.trim().to_string(),
-            msg_id: String::new(),
-            kind: kind.to_string(),
-            file_name: fname,
-            local_path: dest_path.to_string_lossy().to_string(),
-            size_bytes,
-            downloaded_at: now,
-            last_accessed_at: now,
-        });
+        // Chỉ ghi vào `local_files` nếu đích nằm ngay trong kho nội bộ `accounts/<uid>/files/`;
+        // đường dẫn xuất ra ngoài ("Save As") không bao giờ được ghi đè đường dẫn kho quản lý nội bộ.
+        let files_root = self.account_files_dir();
+        if dest_path.starts_with(&files_root) {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let fname = dest_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let kind = infer_media_kind(&fname, parsed.path());
+            self.db.upsert_local_file(&crate::db::LocalFileRow {
+                file_key: fk,
+                thread_id: thread_id.trim().to_string(),
+                msg_id: String::new(),
+                kind: kind.to_string(),
+                file_name: fname,
+                local_path: dest_path.to_string_lossy().to_string(),
+                size_bytes,
+                downloaded_at: now,
+                last_accessed_at: now,
+            });
+        }
 
         Ok(dest_path.to_path_buf())
     }
@@ -1180,9 +1217,19 @@ impl AppCore {
             return Err("file âm thanh: dùng send_voice".into());
         }
         let parts = self.session_parts()?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
         let up = self.upload_chunks(thread_id, p, &plan, &parts).await?;
-        self.send_uploaded_message(thread_id, p, &plan, &up, &parts, caption, photo_group)
-            .await
+        self.send_uploaded_message(
+            thread_id,
+            p,
+            &plan,
+            &up,
+            &parts,
+            &guard,
+            caption,
+            photo_group,
+        )
+        .await
     }
 
     /// Upload từng chunk 2MB: multipart `chunkContent` + `params` mã hoá ở query.
@@ -1282,13 +1329,15 @@ impl AppCore {
 
     /// Gửi message tham chiếu file vừa upload (ảnh: `photo_original/send`,
     /// file/video: `asyncfile/msg`).
+    #[allow(clippy::too_many_arguments)]
     async fn send_uploaded_message(
         &self,
         thread_id: &str,
-        path: &std::path::Path,
+        source_path: &std::path::Path,
         plan: &UploadPlan,
         up: &Value,
         parts: &crate::core::SessionParts,
+        guard: &crate::core::SessionGuard,
         caption: &str,
         photo_group: Option<&PhotoGroupMeta>,
     ) -> Result<Value, String> {
@@ -1364,30 +1413,33 @@ impl AppCore {
                     params_meta["id_in_group"] = json!(pg.id_in_group);
                     params_meta["total_item_in_group"] = json!(pg.total_item_in_group);
                 }
-                self.cache_sent_media(
-                    thread_id,
-                    "chat.photo",
-                    &cli,
-                    json!({
-                        "title": desc,
-                        "description": desc,
-                        "href": up.get("normalUrl").cloned().unwrap_or(Value::Null),
-                        "thumb": up.get("thumbUrl").cloned().unwrap_or(Value::Null),
-                        "normalUrl": up.get("normalUrl").cloned().unwrap_or(Value::Null),
-                        "hdUrl": up.get("hdUrl").cloned().unwrap_or(Value::Null),
-                        "thumbUrl": up.get("thumbUrl").cloned().unwrap_or(Value::Null),
-                        "params": params_meta.to_string(),
-                    }),
-                    &resp,
-                );
+                if self.check_session_guard(guard) {
+                    self.cache_sent_media(
+                        thread_id,
+                        "chat.photo",
+                        &cli,
+                        json!({
+                            "title": desc,
+                            "description": desc,
+                            "href": up.get("normalUrl").cloned().unwrap_or(Value::Null),
+                            "thumb": up.get("thumbUrl").cloned().unwrap_or(Value::Null),
+                            "normalUrl": up.get("normalUrl").cloned().unwrap_or(Value::Null),
+                            "hdUrl": up.get("hdUrl").cloned().unwrap_or(Value::Null),
+                            "thumbUrl": up.get("thumbUrl").cloned().unwrap_or(Value::Null),
+                            "params": params_meta.to_string(),
+                        }),
+                        &resp,
+                    );
+                }
                 return Ok(resp);
             }
             _ => {
-                let file_name = path
+                let file_name = source_path
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("file");
-                let ext = path
+                    .unwrap_or("file")
+                    .to_string();
+                let ext = source_path
                     .extension()
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
@@ -1415,7 +1467,7 @@ impl AppCore {
                     "fType": 1,
                     "fileCount": 0,
                     "fdata": "{}",
-                    "fileUrl": file_url.map(Value::String).unwrap_or(Value::Null),
+                    "fileUrl": file_url.clone().map(Value::String).unwrap_or(Value::Null),
                     "zsource": -1,
                     "ttl": 0,
                 });
@@ -1424,12 +1476,12 @@ impl AppCore {
                 } else {
                     p["toid"] = json!(thread_id);
                 }
-                let path = format!("{base}/asyncfile/msg");
+                let api_path = format!("{base}/asyncfile/msg");
                 let resp = zalo_core::api::pc_post(
                     &ctx,
                     &parts.secret,
                     &host,
-                    &path,
+                    &api_path,
                     &p,
                     Some(&parts.cookies),
                 )
@@ -1442,20 +1494,91 @@ impl AppCore {
                         other => other.to_string(),
                     })
                     .unwrap_or_default();
-                self.cache_sent_media(
-                    thread_id,
-                    if plan.kind == UploadKind::Video { "chat.video.msg" } else { "share.file" },
-                    &cli,
-                    json!({
-                        "href": p.get("fileUrl").cloned().unwrap_or(Value::Null),
-                        "title": p.get("fileName").cloned().unwrap_or(Value::Null),
-                        "params": p.to_string(),
-                    }),
-                    &resp,
-                );
+                if self.check_session_guard(guard) {
+                    if let Some(ref url_str) = file_url {
+                        self.link_sent_local_file(
+                            thread_id,
+                            source_path,
+                            &file_name,
+                            plan.size,
+                            &ext,
+                            plan.kind,
+                            url_str,
+                            &cli,
+                            &resp,
+                        );
+                    }
+                    self.cache_sent_media(
+                        thread_id,
+                        if plan.kind == UploadKind::Video {
+                            "chat.video.msg"
+                        } else {
+                            "share.file"
+                        },
+                        &cli,
+                        json!({
+                            "href": p.get("fileUrl").cloned().unwrap_or(Value::Null),
+                            "title": p.get("fileName").cloned().unwrap_or(Value::Null),
+                            "params": p.to_string(),
+                        }),
+                        &resp,
+                    );
+                }
                 Ok(resp)
             }
         }
+    }
+
+    /// Liên kết ngay tệp vừa upload thành công (`file_url`) với đường dẫn cục bộ trên máy trong bảng
+    /// `local_files`, giúp bong bóng tệp vừa gửi mở được tức thì mà không hỏi tải lại từ CDN (`[HIGH-07]`).
+    #[allow(clippy::too_many_arguments)]
+    fn link_sent_local_file(
+        &self,
+        thread_id: &str,
+        source_path: &Path,
+        file_name: &str,
+        file_size: u64,
+        ext: &str,
+        upload_kind: UploadKind,
+        file_url: &str,
+        cli_msg_id: &str,
+        resp: &Value,
+    ) {
+        if let Some(ec) = resp.get("error_code").and_then(Value::as_i64) {
+            if ec != 0 {
+                return;
+            }
+        }
+        let fk = media_file_key(file_url);
+        if fk.is_empty() || !source_path.is_file() {
+            return;
+        }
+        let msg_id = extract_sent_msg_id(resp);
+        let eff_msg_id = if !msg_id.is_empty() {
+            msg_id
+        } else {
+            cli_msg_id.trim().to_string()
+        };
+        let abs_src = std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+        let resolved_kind = if upload_kind == UploadKind::Video {
+            "video"
+        } else if !ext.is_empty() {
+            infer_media_kind(&format!("x.{ext}"), file_url)
+        } else {
+            infer_media_kind(file_name, file_url)
+        };
+        let now = now_ms();
+        self.db.upsert_local_file(&crate::db::LocalFileRow {
+            file_key: fk,
+            thread_id: thread_id.trim().to_string(),
+            msg_id: eff_msg_id,
+            kind: resolved_kind.to_string(),
+            file_name: file_name.to_string(),
+            local_path: abs_src.to_string_lossy().to_string(),
+            size_bytes: file_size,
+            downloaded_at: now,
+            last_accessed_at: now,
+        });
     }
 
     /// Ghi tin media vừa gửi vào SQLite để history/UI thấy ngay (1-1 history
@@ -1473,30 +1596,45 @@ impl AppCore {
                 return;
             }
         }
-        let msg_id = resp
-            .pointer("/data/msgId")
-            .or_else(|| resp.pointer("/data/msg_id"))
-            .map(|x| match x {
-                Value::String(s) => s.trim().to_string(),
-                Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            })
-            .filter(|s| !s.is_empty() && s != "0")
-            .unwrap_or_default();
+        let msg_id = extract_sent_msg_id(resp);
         let cli = if cli_msg_id.trim().is_empty() {
             None
         } else {
             Some(cli_msg_id.trim())
         };
         let ts = now_ms();
-        let label = crate::chat::media_label(msg_type);
-        let _ = self.db.cache_message(
+        let fallback_label = crate::chat::media_label(msg_type);
+        let display_text: String = match msg_type {
+            "share.file" | "chat.file" => content
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_label)
+                .to_string(),
+            "chat.photo" => content
+                .get("description")
+                .or_else(|| content.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback_label)
+                .to_string(),
+            _ => fallback_label.to_string(),
+        };
+        let me_uid = self.current_uid().unwrap_or_default();
+        let _ = self.db.cache_message_with_uid(
             thread_id,
-            "me",
-            "Bạn",
-            label,
+            true,
+            &me_uid,
+            &me_uid,
+            &display_text,
             ts,
-            if msg_id.is_empty() { None } else { Some(msg_id.as_str()) },
+            if msg_id.is_empty() {
+                None
+            } else {
+                Some(msg_id.as_str())
+            },
             cli,
             msg_type,
             &content.to_string(),
@@ -1508,10 +1646,11 @@ impl AppCore {
         } else {
             "user"
         };
+        let preview_label: String = display_text.chars().take(120).collect();
         self.db.update_conversation_last(
             thread_id,
             ctype,
-            label,
+            &preview_label,
             msg_type,
             ts,
             &msg_id,
@@ -1593,7 +1732,20 @@ fn normalize_width(width: u32) -> u32 {
     }
 }
 
-fn cache_key(url: &str, width: u32) -> String {
+fn extract_sent_msg_id(resp: &Value) -> String {
+    resp.pointer("/data/msgId")
+        .or_else(|| resp.pointer("/data/msg_id"))
+        .or_else(|| resp.get("msgId"))
+        .map(|x| match x {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .filter(|s| !s.is_empty() && s != "0")
+        .unwrap_or_default()
+}
+
+fn canonical_cache_url_parts(url: &str) -> (&str, Vec<(&str, &str)>) {
     // Chỉ loại bỏ các tham số query đổi động theo phiên (`key`, `time`, `sig`,
     // `expires`, `token`…); GIỮ NGUYÊN các tham số định danh tài nguyên như
     // `eid`/`size`/`id`/`sid`/`cid` (vd. `/api/emoticon/sticker/webpc?eid=26236&size=130`)
@@ -1612,7 +1764,16 @@ fn cache_key(url: &str, width: u32) -> String {
             let kl = k.to_ascii_lowercase();
             if matches!(
                 kl.as_str(),
-                "key" | "time" | "t" | "ts" | "expires" | "expire" | "sig" | "signature" | "token" | "_"
+                "key"
+                    | "time"
+                    | "t"
+                    | "ts"
+                    | "expires"
+                    | "expire"
+                    | "sig"
+                    | "signature"
+                    | "token"
+                    | "_"
             ) {
                 continue;
             }
@@ -1620,6 +1781,41 @@ fn cache_key(url: &str, width: u32) -> String {
         }
         kept.sort_unstable();
     }
+    (base, kept)
+}
+
+fn hex_prefix(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Khoá cache ảnh trên đĩa cố định tuyệt đối xuyên phiên bản Rust toolchain (`SHA-256` 24 hex = 96-bit).
+fn cache_key(url: &str, width: u32) -> String {
+    let (base, kept) = canonical_cache_url_parts(url);
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    if !kept.is_empty() {
+        hasher.update(b"?");
+        for (k, v) in kept {
+            hasher.update(k.as_bytes());
+            hasher.update(b"=");
+            hasher.update(v.as_bytes());
+            hasher.update(b"&");
+        }
+    }
+    hasher.update(b"|w=");
+    hasher.update(width.to_le_bytes());
+    let digest = hasher.finalize();
+    hex_prefix(&digest[..12])
+}
+
+/// Khoá `DefaultHasher` cũ dùng làm fallback chỉ-đọc trên đĩa để không mất cache ảnh đã tải trước nâng cấp.
+fn legacy_cache_key(url: &str, width: u32) -> String {
+    let (base, kept) = canonical_cache_url_parts(url);
     let mut h = std::collections::hash_map::DefaultHasher::new();
     base.hash(&mut h);
     if !kept.is_empty() {
@@ -2153,35 +2349,6 @@ fn upload_id(thread_id: &str) -> String {
     )
 }
 
-/// Đọc lại file theo chunk 2MB, phát `upload-progress {id,done,total}`.
-/// Dùng sau `plan_upload` (file đã validate) để UI có tiến trình ngay cả khi
-/// bước POST cuối còn TODO capture.
-fn hash_chunks_with_progress(path: &Path, plan: &UploadPlan, upload_id: &str, core: &AppCore) {
-    use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return;
-    };
-    let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
-    let mut done: u64 = 0;
-    loop {
-        match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let _ = md5::compute(&buf[..n]);
-                done += 1;
-                core.emit(
-                    "upload-progress",
-                    serde_json::json!({"id": upload_id, "done": done, "total": plan.chunks}),
-                );
-                if n < UPLOAD_CHUNK_BYTES {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-}
-
 /// Chuẩn bị gói Opus cho tin thoại (A2): đọc WAV PCM → mono → resample 16kHz
 /// → encode từng frame 20ms bằng `zalo-media` (đúng tham số thoại Zalo:
 /// 16kHz mono). File `.opus`/`.ogg` có sẵn thì validate đuôi + trả rỗng
@@ -2346,6 +2513,13 @@ pub fn media_file_key(url: &str) -> String {
 }
 
 fn short_key_hash(key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    hex_prefix(&digest[..6])
+}
+
+fn legacy_short_key_hash(key: &str) -> String {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut h);
     format!("{:012x}", h.finish() & 0xffff_ffff_ffff)
@@ -3137,6 +3311,123 @@ mod tests {
                 .contains_key("fid_cancel"),
             "waiter phải bị xoá khi future bị drop/huỷ"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cache_key_uses_deterministic_sha256_and_reads_legacy_fallback() {
+        let (core, dir) = test_core("sha256-fallback");
+        core.ctx.lock().unwrap().uid = Some("u_sha".into());
+        let url = "https://photo.zdn.vn/abc/test.jpg?key=dynamic1&sig=dynamic2";
+        let sha_k = cache_key(url, 0);
+        assert_eq!(sha_k.len(), 24, "SHA-256 hex prefix 12 bytes = 24 chars");
+
+        // Ghi sẵn file cache theo khoá `DefaultHasher` cũ -> `photo_raw` phải đọc trúng ngay không chạm mạng.
+        let legacy_k = legacy_cache_key(url, 0);
+        let thumbs = core.account_thumbs_dir();
+        std::fs::create_dir_all(&thumbs).unwrap();
+        let legacy_file = thumbs.join(format!("{legacy_k}-orig.bin"));
+        std::fs::write(&legacy_file, b"\xFF\xD8\xFF\xE0legacy-jpeg-bytes").unwrap();
+
+        let got = core.photo_raw(url).await.expect("fallback legacy cache hit");
+        assert_eq!(got, b"\xFF\xD8\xFF\xE0legacy-jpeg-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_media_to_path_preserves_managed_local_file_entry() {
+        let (core, dir) = test_core("save-as-preserve");
+        core.ctx.lock().unwrap().uid = Some("u_exp".into());
+        let url = "https://f20.zdn.vn/files/baocao-quy4.pdf?key=tmp123";
+        let fk = media_file_key(url);
+
+        let managed_dir = core.account_files_dir().join("t1").join(short_key_hash(&fk));
+        std::fs::create_dir_all(&managed_dir).unwrap();
+        let managed_path = managed_dir.join("baocao-quy4.pdf");
+        std::fs::write(&managed_path, b"PDF-MANAGED-CONTENT").unwrap();
+        let managed_str = managed_path.to_string_lossy().into_owned();
+
+        core.db.upsert_local_file(&crate::db::LocalFileRow {
+            file_key: fk.clone(),
+            thread_id: "t1".into(),
+            msg_id: "m100".into(),
+            kind: "file".into(),
+            file_name: "baocao-quy4.pdf".into(),
+            local_path: managed_str.clone(),
+            size_bytes: 19,
+            downloaded_at: 1000,
+            last_accessed_at: 1000,
+        });
+
+        let external_dest = dir.join("external-downloads").join("exported-copy.pdf");
+        let out = core
+            .export_media_to_path("t1", url, &external_dest)
+            .await
+            .expect("export_media_to_path");
+        assert_eq!(out, external_dest);
+        assert_eq!(std::fs::read(&external_dest).unwrap(), b"PDF-MANAGED-CONTENT");
+
+        // Đường dẫn quản lý nội bộ trong `local_files` PHẢI giữ nguyên, không bị ghi đè sang `external-downloads`.
+        let row = core.db.lookup_local_file(&fk).expect("managed row kept");
+        assert_eq!(row.local_path, managed_str);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sent_file_links_local_source_and_preserves_filename_and_me_uid() {
+        let (core, dir) = test_core("sent-file-link");
+        core.db.switch_account(&dir, "1000555").expect("switch_account");
+        core.ctx.lock().unwrap().uid = Some("1000555".into());
+
+        let src_file = dir.join("HopDong2026.pdf");
+        std::fs::write(&src_file, b"CONTRACT-DATA-2026").unwrap();
+        let cdn_url = "https://tt-files-wpa.chat.zalo.me/async/HopDong2026.pdf?sig=xyz";
+        let resp = json!({"error_code": 0, "data": {"msgId": "99887766"}});
+
+        core.link_sent_local_file(
+            "t_partner",
+            &src_file,
+            "HopDong2026.pdf",
+            18,
+            "pdf",
+            UploadKind::File,
+            cdn_url,
+            "1700000123",
+            &resp,
+        );
+        core.cache_sent_media(
+            "t_partner",
+            "share.file",
+            "1700000123",
+            json!({
+                "href": cdn_url,
+                "title": "HopDong2026.pdf",
+            }),
+            &resp,
+        );
+
+        // 1) Tệp vừa gửi phải mở được ngay từ máy qua `saved_file` không cần tải lại từ CDN.
+        let linked = core
+            .saved_file("HopDong2026.pdf", cdn_url)
+            .expect("phải liên kết ngay đường dẫn cục bộ");
+        assert!(std::path::Path::new(&linked).is_file());
+
+        // 2) `messages` lưu đúng tên tệp thật và `senderUid == me_uid` (không phải "Bạn" hay "[Tệp]").
+        let hist = core.db.history("t_partner", None, None, 10).expect("history");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0]["text"], "HopDong2026.pdf");
+        assert_eq!(hist[0]["senderUid"], "1000555");
+
+        // 3) Preview hội thoại trên sidebar cũng giữ tên tệp thật thay vì "[Tệp]".
+        let conv = core
+            .db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == "t_partner")
+            .expect("conversation row");
+        assert_eq!(conv.last_text, "HopDong2026.pdf");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

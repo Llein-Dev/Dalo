@@ -34,6 +34,10 @@ const ZALO_HEARTBEAT_SECS: u64 = 90;
 const WS_PING_IDLE_SECS: u64 = 30;
 /// Nếu im lặng hoàn toàn (kể cả không có Pong) quá 75s -> coi như socket half-open/chết, ngắt nối lại.
 const WS_DEAD_TIMEOUT_SECS: u64 = 75;
+/// Bước nhảy đồng hồ thực (`SystemTime`) vượt quá `CLOCK_MONOTONIC` > 15s = máy vừa thức dậy từ Linux S3 sleep.
+const SLEEP_WAKE_JUMP_SECS: u64 = 15;
+/// Số lần kết nối/handshake WS thất bại liên tiếp trước khi gọi `validate_session()` kiểm tra cookie hết hạn (401/403/600).
+const MAX_CONSECUTIVE_WS_FAILURES_BEFORE_VALIDATE: u32 = 3;
 /// Mã lỗi phiên hết hạn (giống API HTTP; WS event cũng có `error_code` top-level).
 const SESSION_EXPIRED_CODE: i64 = 600;
 
@@ -100,6 +104,8 @@ fn build_urls(zpw_ws: &[String]) -> Vec<String> {
 
 async fn run(core: Arc<AppCore>, generation: u64) {
     let mut backoff = MIN_BACKOFF_SECS;
+    let mut had_prior_disconnect = false;
+    let mut consecutive_failures: u32 = 0;
     loop {
         if core.current_live_generation() != generation {
             return;
@@ -113,34 +119,67 @@ async fn run(core: Arc<AppCore>, generation: u64) {
             return;
         }
 
+        let mut connected_in_round = false;
         for url in urls {
             if core.current_live_generation() != generation {
                 return;
             }
             match WsConnection::connect(&url, &session.cookies, PC_USER_AGENT).await {
                 Ok(mut conn) => {
+                    connected_in_round = true;
                     eprintln!("[live] WS đã kết nối");
                     // Làm ấm `short_uid` sớm để cuộc gọi 1-1 / nhóm đầu tiên không bao giờ bị our_short=0.
                     let core_uid = core.clone();
                     tokio::spawn(async move {
                         let _ = crate::call_engine::resolve_own_short_uid(&core_uid).await;
                     });
-                    let outcome =
-                        session_loop(&core, &mut conn, &session.uid, generation).await;
+                    let is_reconnect = had_prior_disconnect || consecutive_failures > 0;
+                    let outcome = session_loop(
+                        &core,
+                        &mut conn,
+                        &session.uid,
+                        generation,
+                        is_reconnect,
+                    )
+                    .await;
                     match outcome {
                         Outcome::Stopped | Outcome::Expired => return,
                         Outcome::Closed { received } => {
-                            // Chỉ reset backoff khi connection từng nhận event,
-                            // tránh loop 5s khi server đóng ngay sau handshake.
+                            had_prior_disconnect = true;
+                            // Chỉ reset backoff & bộ đếm lỗi khi connection thực sự nhận event,
+                            // tránh lặp vô hạn khi server/proxy từ chối hoặc đóng ngay sau handshake.
                             if received {
                                 backoff = MIN_BACKOFF_SECS;
+                                consecutive_failures = 0;
+                            } else {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
                             }
                         }
                     }
                     break;
                 }
-                Err(e) => eprintln!("[live] WS kết nối lỗi: {e}"),
+                Err(e) => {
+                    eprintln!("[live] WS kết nối lỗi: {e}");
+                }
             }
+        }
+        if !connected_in_round {
+            had_prior_disconnect = true;
+            consecutive_failures = consecutive_failures.saturating_add(1);
+        }
+
+        if consecutive_failures >= MAX_CONSECUTIVE_WS_FAILURES_BEFORE_VALIDATE {
+            if core.current_live_generation() != generation {
+                return;
+            }
+            if matches!(core.validate_session().await, Some(false)) {
+                eprintln!(
+                    "[live] phiên đã hết hạn (401/403/600) sau {consecutive_failures} lần lỗi WS -> force_logout"
+                );
+                core.force_logout();
+                return;
+            }
+            consecutive_failures = 0;
         }
 
         if !sleep_backoff(&core, generation, backoff).await {
@@ -156,11 +195,25 @@ enum Outcome {
     Closed { received: bool },
 }
 
+fn wall_clock_jumped_from_sleep(
+    prev_wall: SystemTime,
+    now_wall: SystemTime,
+    mono_elapsed: Duration,
+) -> bool {
+    now_wall
+        .duration_since(prev_wall)
+        .ok()
+        .is_some_and(|wall_elapsed| {
+            wall_elapsed > mono_elapsed + Duration::from_secs(SLEEP_WAKE_JUMP_SECS)
+        })
+}
+
 async fn session_loop(
     core: &AppCore,
     conn: &mut WsConnection,
     me_uid: &str,
     generation: u64,
+    is_reconnect: bool,
 ) -> Outcome {
     let mut opened = false;
     let mut nreq = 0u32;
@@ -171,6 +224,8 @@ async fn session_loop(
     let mut last_rx = Instant::now();
     let mut last_hb_sent = Instant::now();
     let mut last_ping_sent: Option<Instant> = None;
+    let mut last_wall = SystemTime::now();
+    let mut last_tick = Instant::now();
     let mut hb_interval = Duration::from_secs(ZALO_HEARTBEAT_SECS);
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     core.set_ws_out(cmd_tx);
@@ -181,6 +236,20 @@ async fn session_loop(
             _ = &mut gen_poll => {
                 if core.current_live_generation() != generation {
                     break Outcome::Stopped;
+                }
+                let now_wall = SystemTime::now();
+                let now_tick = Instant::now();
+                let mono_elapsed = now_tick.saturating_duration_since(last_tick);
+                let woke_from_sleep =
+                    wall_clock_jumped_from_sleep(last_wall, now_wall, mono_elapsed);
+                last_wall = now_wall;
+                last_tick = now_tick;
+                if woke_from_sleep {
+                    eprintln!(
+                        "[live] phát hiện bước nhảy đồng hồ thực > {}s (thức dậy từ S3 sleep) -> tự kết nối lại ngay",
+                        SLEEP_WAKE_JUMP_SECS
+                    );
+                    break Outcome::Closed { received };
                 }
                 let idle = last_rx.elapsed();
                 if idle >= Duration::from_secs(WS_DEAD_TIMEOUT_SECS) {
@@ -227,6 +296,8 @@ async fn session_loop(
                 }
             }
             next = conn.next_poll() => {
+                last_wall = SystemTime::now();
+                last_tick = Instant::now();
                 match next {
                     Ok(WsPoll::Alive) => {
                         last_rx = Instant::now();
@@ -248,6 +319,9 @@ async fn session_loop(
                             }
                             last_hb_sent = Instant::now();
                             open_queues(conn, &v, &mut nreq, &mut pending_queues).await;
+                            if is_reconnect {
+                                core.emit("chat-event", json!({ "type": "ws_reconnected" }));
+                            }
                         }
                         if let Some((qcmd, qsub, qbody)) =
                             next_queue_page(&mut pending_queues, &v, &mut nreq)
@@ -295,12 +369,23 @@ fn server_heartbeat_secs(v: &Value) -> Option<u64> {
     Some(secs.clamp(30, 150))
 }
 
-/// Ghi nhận `actionId` reaction đã xử lý trong phiên (`true` = mới, `false` = đã xử lý).
-fn mark_reaction_action_seen(action_id: &str) -> bool {
+fn seen_reaction_actions() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    let Ok(mut set) = SEEN.get_or_init(|| Mutex::new(HashSet::new())).lock() else {
+    SEEN.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Xoá tập `actionId` reaction đã thấy trong RAM khi đăng xuất / đổi tài khoản.
+pub(crate) fn clear_seen_reaction_actions() {
+    if let Ok(mut set) = seen_reaction_actions().lock() {
+        set.clear();
+    }
+}
+
+/// Ghi nhận `actionId` reaction đã xử lý trong phiên (`true` = mới, `false` = đã xử lý).
+fn mark_reaction_action_seen(action_id: &str) -> bool {
+    let Ok(mut set) = seen_reaction_actions().lock() else {
         return true;
     };
     if set.len() > 8192 {
@@ -535,6 +620,12 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             .and_then(|c| c.uid.clone())
             .unwrap_or_default()
     };
+    if core.db.current_owner_uid().is_some()
+        && !effective_me_uid.is_empty()
+        && !core.db.matches_owner(&effective_me_uid)
+    {
+        return;
+    }
     let me_global = core.db.setting("me_global").unwrap_or_default();
     let is_me = |uid: &str| -> bool {
         uid == "0"
@@ -890,10 +981,16 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                         let ts = s("ts").parse::<i64>().unwrap_or(0);
                         let mine = is_me(&from);
                         let sender = s("dName");
-                        core.db.cache_message(
+                        let sender_uid = if mine {
+                            effective_me_uid.clone()
+                        } else {
+                            from.clone()
+                        };
+                        core.db.cache_message_with_uid(
                             &recall_thread,
-                            if mine { "me" } else { "them" },
+                            mine,
                             &sender,
+                            &sender_uid,
                             "Tin nhắn đã được thu hồi",
                             ts,
                             ids.first().map(String::as_str),
@@ -1017,27 +1114,44 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             let pin_action = content_json.contains("msginfo.actionlist") && {
                 lower_text.contains("ghim") || lower_text.contains("pin")
             };
-            let inserted = core.db.cache_message(
+            let mid_opt = if msg_id.is_empty() { None } else { Some(msg_id.as_str()) };
+            let cid_opt = if cli_msg_id.is_empty() { None } else { Some(cli_msg_id.as_str()) };
+            let sender_uid = if mine {
+                effective_me_uid.clone()
+            } else {
+                from.clone()
+            };
+            let inserted = core.db.cache_message_with_uid(
                 &thread,
-                if mine { "me" } else { "them" },
+                mine,
                 &sender,
+                &sender_uid,
                 &text,
                 ts,
-                if msg_id.is_empty() { None } else { Some(&msg_id) },
-                if cli_msg_id.is_empty() { None } else { Some(&cli_msg_id) },
+                mid_opt,
+                cid_opt,
                 &msg_type,
                 &content_json,
             );
             // Registry hội thoại cập nhật theo tin realtime (thread lạ/OA chưa
-            // từng sync cũng có mặt trong `threads()`); notice xoá tin không
-            // được làm preview.
-            if msg_type != "chat.delete" {
-                let label: String = text.chars().take(120).collect();
+            // từng sync cũng có mặt trong `threads()`); notice xoá tin hoặc tin
+            // đã bị xoá/ẩn/thu hồi trước đó tuyệt đối không được ghi đè văn bản gốc lên preview.
+            if msg_type != "chat.delete"
+                && !core.db.is_message_deleted(&thread, mid_opt, cid_opt, ts)
+                && !core.db.is_message_trashed_or_hidden(&thread, mid_opt, cid_opt, ts)
+            {
+                let already_recalled = !inserted
+                    && crate::chat::is_message_recalled_in_db(&core.db, &thread, mid_opt, cid_opt);
+                let (eff_label, eff_type): (String, &str) = if already_recalled {
+                    ("Tin nhắn đã được thu hồi".to_string(), "chat.undo")
+                } else {
+                    (text.chars().take(120).collect(), msg_type.as_str())
+                };
                 core.db.update_conversation_last(
                     &thread,
                     "",
-                    &label,
-                    &msg_type,
+                    &eff_label,
+                    eff_type,
                     ts,
                     &msg_id,
                     &cli_msg_id,
@@ -2066,5 +2180,94 @@ mod tests {
         assert_eq!(server_heartbeat_secs(&json!({"data": {"pingInterval": 60000}})), Some(60));
         assert_eq!(server_heartbeat_secs(&json!({"data": {"keepAlive": 10}})), Some(30));
         assert_eq!(server_heartbeat_secs(&json!({"data": {}})), None);
+    }
+
+    #[test]
+    fn wall_clock_sleep_jump_detector_catches_s3_suspend() {
+        let t0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // Nhịp bình thường 500ms: wall ~500ms, monotonic ~500ms -> false.
+        assert!(!wall_clock_jumped_from_sleep(
+            t0,
+            t0 + Duration::from_millis(600),
+            Duration::from_millis(500),
+        ));
+        // S3 sleep 45s: monotonic chỉ tăng 500ms nhưng wall tăng 45s (> 15s) -> true.
+        assert!(wall_clock_jumped_from_sleep(
+            t0,
+            t0 + Duration::from_secs(45),
+            Duration::from_millis(500),
+        ));
+    }
+
+    #[test]
+    fn delayed_original_message_does_not_overwrite_recalled_preview_and_preserves_sender_uid() {
+        let (core, mut _rx, _dir) = core_with_events();
+        // 1) `chat.undo` đến trước qua WS, tạo placeholder thu hồi tại ts = 5000.
+        let undo = json!({"data": {"groupMsgs": [{
+            "uidFrom": "1000999888",
+            "idTo": "511554024108118419",
+            "msgKey": "group/511554024108118419",
+            "msgType": "chat.undo",
+            "content": {"globalMsgId": "m_early_undo", "cliMsgId": "c_early_undo"},
+            "ts": "5000",
+            "dName": "Minh",
+        }]}});
+        dispatch_chat(&core, "me1", &undo);
+        core.db.update_conversation_last(
+            "511554024108118419",
+            "group",
+            "Tin nhắn đã được thu hồi",
+            "chat.undo",
+            5000,
+            "m_early_undo",
+            "c_early_undo",
+        );
+
+        // 2) Tin gốc dài > 31 byte đến trễ với cùng msgId/cliMsgId -> TUYỆT ĐỐI không ghi đè `conversations.last_text`.
+        let delayed = json!({"data": {"groupMsgs": [{
+            "uidFrom": "1000999888",
+            "idTo": "511554024108118419",
+            "msgKey": "group/511554024108118419",
+            "msgType": "webchat",
+            "content": "Nội dung nhạy cảm dài hơn ba mươi mốt byte đã bị thu hồi trước đó!",
+            "ts": "5000",
+            "msgId": "m_early_undo",
+            "cliMsgId": "c_early_undo",
+            "dName": "Minh",
+        }]}});
+        dispatch_chat(&core, "me1", &delayed);
+
+        let conv = core
+            .db
+            .conversations()
+            .into_iter()
+            .find(|c| c.id == "511554024108118419")
+            .expect("group conv");
+        assert_eq!(conv.last_text, "Tin nhắn đã được thu hồi");
+        assert_eq!(conv.last_msg_type, "chat.undo");
+
+        // 3) Tin nhóm có `dName` hiển thị trong `sender` vẫn giữ nguyên `sender_uid` gốc trong SQLite.
+        let normal = json!({"data": {"groupMsgs": [{
+            "uidFrom": "1000999888",
+            "idTo": "511554024108118419",
+            "msgKey": "group/511554024108118419",
+            "msgType": "webchat",
+            "content": "Chào nhóm",
+            "ts": "6000",
+            "msgId": "m_norm_1",
+            "cliMsgId": "c_norm_1",
+            "dName": "Minh",
+        }]}});
+        dispatch_chat(&core, "me1", &normal);
+        let hist = core
+            .db
+            .history("511554024108118419", None, None, 10)
+            .expect("history");
+        let row = hist
+            .iter()
+            .find(|r| r["msgId"] == "m_norm_1")
+            .expect("m_norm_1 row");
+        assert_eq!(row["sender"], "Minh");
+        assert_eq!(row["senderUid"], "1000999888");
     }
 }

@@ -897,7 +897,6 @@ fn video_pipe_with_id(
         let mut acc: Vec<u8> = Vec::new();
         let mut buf = [0u8; 16384];
         let mut last = Instant::now() - Duration::from_secs(1);
-        let mut seq: u64 = 0;
         while !stop.load(Ordering::Relaxed) {
             let n = match stdout.read(&mut buf) {
                 Ok(0) | Err(_) => break,
@@ -927,7 +926,7 @@ fn video_pipe_with_id(
                 let (w, h) = jpeg_dimensions(&frame);
                 if let Some((cid, ssrc)) = &extra {
                     let slot = format!("grp-{ssrc}");
-                    seq = store_live_frame(&slot, w, h, frame);
+                    let seq = store_live_frame(&slot, w, h, frame);
                     core.emit(
                         "group-call-video",
                         json!({
@@ -940,7 +939,7 @@ fn video_pipe_with_id(
                         }),
                     );
                 } else {
-                    seq = store_live_frame("1v1-peer", w, h, frame);
+                    let seq = store_live_frame("1v1-peer", w, h, frame);
                     core.emit(
                         "call-video",
                         json!({

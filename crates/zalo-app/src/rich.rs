@@ -146,7 +146,7 @@ pub struct RichGreeting {
     pub bg_url: String,
     /// Avatar người dùng (đã nâng cấp https để đi qua `zasset://`).
     pub avatar_url: String,
-    /// UID bạn mới từ `bundle_data.friend_uid` (template `new_friend` / `templateId=16321`).
+    /// UID người liên quan từ `bundle_data.friend_uid`.
     pub friend_uid: String,
     /// Nhãn hướng dẫn / CTA (vd `"Chọn một sticker dưới đây để gửi lời chào"`).
     pub action_label: String,
@@ -158,6 +158,41 @@ pub struct RichGreeting {
     pub sticker_type: i64,
     /// Danh sách nhiều sticker chào kèm theo `data.stickerList` (nếu server cung cấp).
     pub stickers: Vec<(i64, i64, i64)>,
+    /// `true` chỉ khi thực sự là thiệp kết bạn mới (`templateId=16321` / `target=new_friend` / từ khoá kết bạn).
+    pub is_new_friend: bool,
+    /// `true` khi là thiệp chúc mừng sinh nhật (tuyệt đối không hiển thị nội dung `"đã trở thành bạn bè"`).
+    pub is_birthday: bool,
+}
+
+pub fn text_looks_birthday(s: &str) -> bool {
+    let low = s.to_lowercase();
+    low.contains("sinh nhật")
+        || low.contains("sinh nhat")
+        || low.contains("birthday")
+        || low.contains("hpbd")
+        || low.contains("snvv")
+        || low.contains("tuổi mới")
+        || low.contains("tuoi moi")
+        || low.contains("ecard_bd")
+        || low.contains("ecard_sn")
+        || low.contains("target=birthday")
+}
+
+pub fn text_looks_new_friend(s: &str) -> bool {
+    let low = s.to_lowercase();
+    low.contains("kết bạn")
+        || low.contains("ket ban")
+        || low.contains("trở thành bạn")
+        || low.contains("tro thanh ban")
+        || low.contains("là bạn bè")
+        || low.contains("la ban be")
+        || low.contains(" là bạn của nhau")
+        || low.contains("become friends")
+        || low.contains("now friends")
+        || low.contains("is now your friend")
+        || low.contains("đang sử dụng zalo")
+        || low.contains("target=new_friend")
+        || low.contains("16321")
 }
 
 /// Toàn bộ nội dung rich đã giải mã của một tin nhắn.
@@ -774,12 +809,12 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
         .unwrap_or_default();
     let bundle_friend_uid = field(&[&bundle], &["friend_uid", "friendUid"]).unwrap_or_default();
 
-    // Nhận diện sớm thẻ chào kết bạn ZInstant (`templateId=16321` / `bundle_data.friend_uid`)
-    // TRƯỚC khi hydrate để UI render thẳng `.ecard-row`, không bao giờ bọc khung "Thông báo OA".
-    let is_new_friend_zinstant = !bundle_friend_uid.is_empty()
+    // Nhận diện sớm thẻ chào ZInstant (`templateId=16321` / `bundle_data.friend_uid`)
+    // TRƯỚC khi hydrate để UI render thẳng `.ecard-row`, phân biệt rõ Kết bạn vs Sinh nhật.
+    let is_greeting_zinstant = !bundle_friend_uid.is_empty()
         || zinstant_id.contains("16321")
         || template_id == "16321";
-    if is_new_friend_zinstant {
+    if is_greeting_zinstant {
         if rich.title.is_empty() {
             if let Some(first_txt) = rich.blocks.iter().find_map(|b| match b {
                 RichBlock::Paragraph(i) | RichBlock::Heading(i) => {
@@ -791,16 +826,29 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
                 rich.title = first_txt;
             }
         }
+        let probe = format!("{} {} {} {}", rich.title, rich.subtitle, zinstant_id, template_id);
+        let bday = text_looks_birthday(&probe);
+        let new_fr = !bday
+            && (zinstant_id.contains("16321")
+                || template_id == "16321"
+                || text_looks_new_friend(&probe)
+                || rich.title.is_empty());
         rich.blocks.clear();
         rich.greeting = Some(RichGreeting {
             bg_url: String::new(),
             avatar_url: String::new(),
             friend_uid: bundle_friend_uid,
-            action_label: "Chọn một sticker dưới đây để gửi lời chào".to_string(),
+            action_label: if bday {
+                "Chọn một sticker dưới đây để gửi lời chúc".to_string()
+            } else {
+                "Chọn một sticker dưới đây để gửi lời chào".to_string()
+            },
             cat_id: 0,
             sticker_id: 0,
             sticker_type: 7,
             stickers: Vec::new(),
+            is_new_friend: new_fr,
+            is_birthday: bday,
         });
         rich.source = if !rich.data_url.is_empty() {
             RichSource::ZinstantLocal
@@ -1098,11 +1146,21 @@ fn extract_greeting_ecard(
     if !is_greeting {
         return None;
     }
+    let card_title = field(&[root, params], &["title", "heading", "notifyTxt"]).unwrap_or_default();
+    let card_desc =
+        field(&[root, params], &["description", "desc", "previewTxt"]).unwrap_or_default();
+    let ecard_probe = format!("{card_title} {card_desc} {href_raw}");
+    let is_birthday = text_looks_birthday(&ecard_probe);
+    let is_new_friend = !is_birthday && text_looks_new_friend(&ecard_probe);
     let bg_url = upgrade_https_url(&href_raw).unwrap_or_default();
     let avatar_url = field(&[root, params], &["thumb", "avatar", "icon"])
         .and_then(|v| upgrade_https_url(&v))
         .unwrap_or_default();
-    let mut action_label = "Gửi lời chào bằng Sticker".to_string();
+    let mut action_label = if is_birthday {
+        "Chọn một sticker dưới đây để gửi lời chúc".to_string()
+    } else {
+        "Gửi lời chào bằng Sticker".to_string()
+    };
     let mut cat_id = 0i64;
     let mut sticker_id = 0i64;
     let mut sticker_type = 0i64;
@@ -1143,6 +1201,8 @@ fn extract_greeting_ecard(
         sticker_id,
         sticker_type,
         stickers,
+        is_new_friend,
+        is_birthday,
     })
 }
 
@@ -1934,7 +1994,9 @@ pub fn parse_zinstant_html(src: &str) -> ZinstantHtml {
     // Template thẻ chào kết bạn (`target=new_friend`): ưu tiên đọc `data-click-data` từ
     // `<zinstant-attr-theme>` (`{id, catId, type}`) vì `<div id="...">` chứa id cũ 404 (vd 28838).
     let mut greeting: Option<RichGreeting> = None;
-    if src.contains("target=new_friend") {
+    let html_is_new_friend = src.contains("target=new_friend");
+    let html_is_birthday = !html_is_new_friend && text_looks_birthday(src);
+    if html_is_new_friend || html_is_birthday {
         let stickers = collect_slider_stickers(&doc, &acc);
         if !stickers.is_empty() {
             let bg = if acc.banner_dark.as_deref().is_some_and(|u| !u.is_empty()) {
@@ -1947,11 +2009,17 @@ pub fn parse_zinstant_html(src: &str) -> ZinstantHtml {
                 bg_url: bg,
                 avatar_url: String::new(),
                 friend_uid: String::new(),
-                action_label: "Chọn một sticker dưới đây để gửi lời chào".to_string(),
+                action_label: if html_is_birthday {
+                    "Chọn một sticker dưới đây để gửi lời chúc".to_string()
+                } else {
+                    "Chọn một sticker dưới đây để gửi lời chào".to_string()
+                },
                 cat_id: first_cat,
                 sticker_id: first_id,
                 sticker_type: first_type,
                 stickers,
+                is_new_friend: html_is_new_friend,
+                is_birthday: html_is_birthday,
             });
             // Không giữ dòng placeholder chưa hydrate `"Bạn và ."` làm description/title.
             if looks_broken_new_friend_placeholder(&title) {
@@ -2807,12 +2875,26 @@ pub fn merge_zinstant(local: &RichMessage, html: &ZinstantHtml) -> RichMessage {
                     existing.cat_id = g.cat_id;
                     existing.sticker_type = g.sticker_type;
                 }
+                if g.is_birthday {
+                    existing.is_birthday = true;
+                    existing.is_new_friend = false;
+                } else if g.is_new_friend && !existing.is_birthday {
+                    existing.is_new_friend = true;
+                }
             }
             None => {
                 out.greeting = Some(g.clone());
             }
         }
-        // GreetingEcard tự render đủ (banner/2 avatar/tên 2 người/dải sticker) — không ghép block dump.
+    } else if let Some(existing) = out.greeting.as_mut() {
+        let hydrated_probe = format!("{} {} {} {}", out.title, out.subtitle, html.title, html.description);
+        if text_looks_birthday(&hydrated_probe) {
+            existing.is_birthday = true;
+            existing.is_new_friend = false;
+        }
+    }
+    if out.greeting.is_some() {
+        // GreetingEcard tự render đủ — không ghép block dump.
         out.blocks = Vec::new();
         if looks_broken_new_friend_placeholder(&out.subtitle) {
             out.subtitle.clear();

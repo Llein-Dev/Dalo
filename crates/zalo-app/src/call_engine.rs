@@ -281,7 +281,7 @@ fn shape_of(s: &str) -> String {
     let mut compact = String::with_capacity(out.len());
     let mut prev = '\0';
     let mut run = 0usize;
-    let mut flush = |p: char, r: usize, dst: &mut String| {
+    let flush = |p: char, r: usize, dst: &mut String| {
         if r == 1 {
             dst.push(p);
         } else if r > 1 {

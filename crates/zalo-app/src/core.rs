@@ -17,12 +17,27 @@ use crate::db::Db;
 
 pub type EventTx = tokio::sync::mpsc::UnboundedSender<(String, Value)>;
 
+/// Chốt chặn phiên + thế hệ DB chụp trước `.await` / `spawn_blocking` để chặn ghi chéo tài khoản (`[CRIT-02]`).
+#[derive(Clone, Debug)]
+pub(crate) struct SessionGuard {
+    pub session_gen: u64,
+    pub db_gen: u64,
+    pub uid: String,
+    pub had_db_owner: bool,
+}
 /// Snapshot phiên không giữ lock qua `.await`.
 pub(crate) struct SessionParts {
     pub ctx: Context,
+    pub uid: String,
     pub secret: String,
     pub imei: String,
     pub cookies: String,
+}
+
+#[derive(Default)]
+struct LiveState {
+    running_gen: Option<u64>,
+    next_gen: u64,
 }
 
 #[derive(Clone)]
@@ -45,21 +60,26 @@ pub struct AppCore {
     client: Arc<Mutex<Option<HttpClient>>>,
     poll_cancel: Arc<AtomicBool>,
     qr_generation: Arc<AtomicU64>,
+    /// Thế hệ phiên đăng nhập tăng đơn điệu mỗi lần login / logout / đổi tài khoản.
+    session_gen: Arc<AtomicU64>,
     last_status: Arc<Mutex<Value>>,
     /// Mốc `typing_start` cuối theo thread (debounce 4s phía gửi).
     typing_last: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     /// Mốc gọi `request_old_messages` gần nhất theo WS cmd (510 = 1:1, 511 = nhóm) để debounce 20s.
     old_msg_req_last: Arc<Mutex<std::collections::HashMap<u16, std::time::Instant>>>,
+    /// Mốc gọi `request_old_reactions` gần nhất theo WS cmd (610 = 1:1, 611 = nhóm) để debounce 20s.
+    old_react_req_last: Arc<Mutex<std::collections::HashMap<u16, std::time::Instant>>>,
     /// Cooldown đồng bộ nền `/api/group/history` theo nhóm (30s) để tránh gọi lặp mỗi chu kỳ 45s.
     group_hist_cool: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
+    /// Danh sách nhóm phát hiện có tin mới hơn mốc cục bộ (`gid -> prev_local_ts`) đang chờ
+    /// `sync_group_history_once` lấp khoảng trống (không bị che mất bởi tin ngọn ở nhóm #6..N).
+    pub(crate) pending_group_gaps: Arc<Mutex<std::collections::HashMap<String, i64>>>,
     /// Kênh gửi lệnh qua WS realtime (cmd, subCmd, body). `None` khi chưa có
     /// kết nối; `request_old_reactions` dùng kênh này để không cần await.
     pub(crate) ws_out:
         Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<(u16, u8, String)>>>>,
-    /// WS realtime: `swap(true)` để start idempotent.
-    live_started: Arc<AtomicBool>,
-    /// Tăng mỗi lần start/stop; vòng lặp WS cũ thấy khác thì tự thoát.
-    live_generation: Arc<AtomicU64>,
+    /// Trạng thái vòng đời WS realtime nguyên tử (`running_gen` + `next_gen`).
+    live_state: Arc<Mutex<LiveState>>,
     /// Chờ WS `file_done` (cmd 601) cho upload asyncfile: fileId → fileUrl.
     pub upload_waiters:
         Arc<Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
@@ -111,13 +131,15 @@ impl AppCore {
             client: Arc::new(Mutex::new(None)),
             poll_cancel: Arc::new(AtomicBool::new(false)),
             qr_generation: Arc::new(AtomicU64::new(0)),
+            session_gen: Arc::new(AtomicU64::new(1)),
             last_status: Arc::new(Mutex::new(serde_json::json!({"state": "idle"}))),
             typing_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
             old_msg_req_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            old_react_req_last: Arc::new(Mutex::new(std::collections::HashMap::new())),
             group_hist_cool: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            pending_group_gaps: Arc::new(Mutex::new(std::collections::HashMap::new())),
             ws_out: Arc::new(Mutex::new(None)),
-            live_started: Arc::new(AtomicBool::new(false)),
-            live_generation: Arc::new(AtomicU64::new(0)),
+            live_state: Arc::new(Mutex::new(LiveState::default())),
             upload_waiters: Arc::new(Mutex::new(std::collections::HashMap::new())),
             group_enrich_cool: Arc::new(Mutex::new(std::collections::HashMap::new())),
             friends_raw_cache: Arc::new(Mutex::new(None)),
@@ -125,6 +147,46 @@ impl AppCore {
             onlines_cache: Arc::new(Mutex::new(None)),
             board_migrated: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Thế hệ phiên đăng nhập hiện tại (bắt đầu từ `1`).
+    pub fn current_session_gen(&self) -> u64 {
+        self.session_gen.load(Ordering::SeqCst)
+    }
+
+    /// Tăng thế hệ phiên đăng nhập khi login / logout / chuyển tài khoản để mọi tác vụ nền cũ tự huỷ.
+    pub fn bump_session_gen(&self) -> u64 {
+        self.session_gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Chụp chốt chặn `(session_gen, db_gen, uid)` trước khi nhả luồng `.await` / `spawn_blocking`.
+    pub(crate) fn session_guard(&self) -> SessionGuard {
+        let uid = self.current_uid().unwrap_or_default();
+        self.session_guard_for_uid(uid)
+    }
+
+    /// Chụp chốt chặn với `uid` đã trích xuất sẵn từ `SessionParts`.
+    pub(crate) fn session_guard_for_uid(&self, uid: String) -> SessionGuard {
+        SessionGuard {
+            session_gen: self.current_session_gen(),
+            db_gen: self.db.current_db_gen(),
+            uid,
+            had_db_owner: self.db.current_owner_uid().is_some(),
+        }
+    }
+
+    /// Kiểm tra tác vụ nền chụp `SessionGuard` trước `.await` có còn thuộc đúng phiên & chủ sở hữu DB hiện tại không.
+    pub(crate) fn check_session_guard(&self, guard: &SessionGuard) -> bool {
+        if self.current_session_gen() != guard.session_gen {
+            return false;
+        }
+        if self.db.current_db_gen() != guard.db_gen {
+            return false;
+        }
+        if guard.had_db_owner || self.db.current_owner_uid().is_some() {
+            return !guard.uid.is_empty() && self.db.matches_owner(&guard.uid);
+        }
+        true
     }
 
     /// `uid` đang đăng nhập trong RAM (nếu có).
@@ -136,9 +198,10 @@ impl AppCore {
     }
 
     /// Thư mục dữ liệu riêng theo tài khoản đang đăng nhập (`accounts/<uid>`),
-    /// fallback về `data_dir` nếu chưa có phiên.
+    /// fallback về `db.current_owner_uid()` hoặc `data_dir` nếu chưa có phiên.
     pub fn account_data_dir(&self) -> PathBuf {
         self.current_uid()
+            .or_else(|| self.db.current_owner_uid())
             .and_then(|uid| crate::db::account_dir(&self.data_dir, &uid))
             .unwrap_or_else(|| self.data_dir.clone())
     }
@@ -158,6 +221,9 @@ impl AppCore {
     /// Xoá toàn bộ cache trong RAM + HTTP cookie store khi đổi tài khoản / đăng xuất.
     pub fn reset_account_caches(&self) {
         self.invalidate_friends_cache();
+        if let Ok(mut m) = self.upload_waiters.lock() {
+            m.clear();
+        }
         if let Ok(mut m) = self.group_enrich_cool.lock() {
             m.clear();
         }
@@ -167,9 +233,16 @@ impl AppCore {
         if let Ok(mut m) = self.old_msg_req_last.lock() {
             m.clear();
         }
+        if let Ok(mut m) = self.old_react_req_last.lock() {
+            m.clear();
+        }
         if let Ok(mut m) = self.group_hist_cool.lock() {
             m.clear();
         }
+        if let Ok(mut m) = self.pending_group_gaps.lock() {
+            m.clear();
+        }
+        crate::live::clear_seen_reaction_actions();
         self.board_migrated.store(false, Ordering::SeqCst);
         if let Ok(mut cl) = self.client.lock() {
             *cl = None;
@@ -261,29 +334,43 @@ impl AppCore {
         self.qr_generation.load(Ordering::SeqCst)
     }
 
-    /// Bắt đầu listener WS realtime. `None` nếu đã chạy (idempotent).
+    /// Bắt đầu listener WS realtime nguyên tử. `None` nếu đã chạy (idempotent).
     pub(crate) fn begin_live(&self) -> Option<u64> {
-        if self.live_started.swap(true, Ordering::SeqCst) {
+        let mut st = Self::lock(&self.live_state).ok()?;
+        if st.running_gen.is_some() {
             return None;
         }
-        Some(self.live_generation.fetch_add(1, Ordering::SeqCst) + 1)
+        st.next_gen += 1;
+        let g = st.next_gen;
+        st.running_gen = Some(g);
+        Some(g)
     }
 
-    /// Dừng listener (logout/force logout). Vòng lặp generation cũ tự thoát.
+    /// Dừng listener nguyên tử (logout/force logout/login tài khoản mới).
+    /// Tăng `next_gen` và xoá `running_gen = None` dưới cùng một khoá để:
+    /// - vòng lặp WS cũ thấy `current_live_generation() != generation` và thoát tức thì;
+    /// - `begin_live()` kế tiếp không bao giờ bị kẹt dù `end_live(old)` chưa kịp chạy.
     pub(crate) fn stop_live(&self) {
-        self.live_started.store(false, Ordering::SeqCst);
-        self.live_generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut st) = Self::lock(&self.live_state) {
+            st.next_gen += 1;
+            st.running_gen = None;
+        }
+        self.clear_ws_out();
     }
 
-    /// Task listener kết thúc; chỉ mở cờ nếu chưa có thế hệ mới hơn.
+    /// Task listener kết thúc; chỉ nhả `running_gen` nếu vẫn đúng thế hệ đang chạy.
     pub(crate) fn end_live(&self, generation: u64) {
-        if self.current_live_generation() == generation {
-            self.live_started.store(false, Ordering::SeqCst);
+        if let Ok(mut st) = Self::lock(&self.live_state) {
+            if st.running_gen == Some(generation) {
+                st.running_gen = None;
+            }
         }
     }
 
     pub(crate) fn current_live_generation(&self) -> u64 {
-        self.live_generation.load(Ordering::SeqCst)
+        Self::lock(&self.live_state)
+            .map(|st| st.running_gen.unwrap_or(st.next_gen))
+            .unwrap_or(0)
     }
 
     /// Debounce typing chiều đi: `true` = vừa gửi trong 4s, caller nên bỏ qua.
@@ -329,35 +416,56 @@ impl AppCore {
 
     /// Yêu cầu server đẩy lại reaction cũ của hội thoại (zca-js
     /// `requestOldReactions`): cmd 610 (1-1) / 611 (nhóm), subCmd 1.
-    /// Best-effort: chưa có WS/không gửi được thì trả `{sent:false}`.
+    /// Best-effort: chưa có WS/không gửi được thì trả `{sent:false}`. Có debounce 20s theo cmd.
     pub fn request_old_reactions(&self, thread_id: &str) -> Result<Value, String> {
-        let cmd = old_reaction_cmd(self.is_group(thread_id));
-        let body = serde_json::json!({
-            "version": 1,
-            "cmd": cmd,
-            "subCmd": 1,
-            // Web dùng lastId:"1" cho lần đầu và kèm reqId (offline queue).
-            "data": {
-                "first": true,
-                "reqId": (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0) % 1_000_000_000) as u32,
-                "lastId": "1",
-                "preIds": [],
-            },
-        })
-        .to_string();
+        self.request_old_reactions_with_cooldown(
+            self.is_group(thread_id),
+            std::time::Duration::from_secs(20),
+        )
+    }
+
+    pub(crate) fn request_old_reactions_with_cooldown(
+        &self,
+        is_group: bool,
+        min_interval: std::time::Duration,
+    ) -> Result<Value, String> {
+        let cmd = old_reaction_cmd(is_group);
+        if !min_interval.is_zero() {
+            if let Ok(m) = Self::lock(&self.old_react_req_last) {
+                if m.get(&cmd).is_some_and(|t| t.elapsed() < min_interval) {
+                    return Ok(serde_json::json!({"sent": false, "debounced": true, "cmd": cmd}));
+                }
+            }
+        }
         let tx = {
             let slot = Self::lock(&self.ws_out)?;
             slot.clone()
         };
         let Some(tx) = tx else {
-            return Ok(serde_json::json!({"sent": false}));
+            return Ok(serde_json::json!({"sent": false, "cmd": cmd}));
         };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let req_id = format!("old_react_{cmd}_{now_ms}");
+        // `WsConnection::send_cmd` đã tự gắn 4-byte binary header `[1, cmd_lo, cmd_hi, sub]`,
+        // nên body gửi vào `ws_out` bắt buộc phải là JSON phẳng giống `request_old_messages`.
+        let body = serde_json::json!({
+            "first": true,
+            "reqId": req_id,
+            "lastId": "0",
+            "preIds": [],
+        })
+        .to_string();
         match tx.send((cmd, 1, body)) {
-            Ok(()) => Ok(serde_json::json!({"sent": true, "cmd": cmd})),
-            Err(_) => Ok(serde_json::json!({"sent": false, "reason": "ws đã đóng"})),
+            Ok(()) => {
+                if let Ok(mut m) = Self::lock(&self.old_react_req_last) {
+                    m.insert(cmd, std::time::Instant::now());
+                }
+                Ok(serde_json::json!({"sent": true, "cmd": cmd}))
+            }
+            Err(_) => Ok(serde_json::json!({"sent": false, "cmd": cmd, "reason": "ws đã đóng"})),
         }
     }
 
@@ -429,10 +537,12 @@ impl AppCore {
         if secret.is_empty() {
             return Err("chưa đăng nhập".into());
         }
+        let uid = ctx.uid.clone().unwrap_or_default();
         let imei = ctx.imei.clone().unwrap_or_default();
         let cookies = Self::lock(&self.cookies)?.clone();
         Ok(SessionParts {
             ctx,
+            uid,
             secret,
             imei,
             cookies,
@@ -446,6 +556,7 @@ impl AppCore {
     }
 
     pub(crate) fn clear_session_state(&self) -> Result<(), String> {
+        self.bump_session_gen();
         {
             let mut ctx = Self::lock(&self.ctx)?;
             ctx.uid = None;
@@ -632,6 +743,129 @@ mod tests {
         let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
         let v = core.request_old_reactions("u1").expect("offline vẫn Ok");
         assert_eq!(v["sent"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn request_old_reactions_sends_flat_payload_and_debounces() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-old-react-flat-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), ev_tx).expect("AppCore::new");
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        core.set_ws_out(ws_tx);
+
+        // 1:1 thread -> cmd 610, flat JSON payload (no double-wrapped version/cmd/data).
+        let r1 = core.request_old_reactions("1000001").expect("online Ok");
+        assert_eq!(r1["sent"], true);
+        assert_eq!(r1["cmd"], 610);
+        let (cmd, sub, body) = ws_rx.try_recv().expect("phải nhận lệnh WS 610");
+        assert_eq!((cmd, sub), (610, 1));
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["first"], true);
+        assert_eq!(v["lastId"], "0");
+        assert_eq!(v["preIds"], serde_json::json!([]));
+        assert!(
+            v["reqId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("old_react_610_")),
+            "reqId={}",
+            v["reqId"]
+        );
+        assert!(
+            v.get("version").is_none() && v.get("data").is_none(),
+            "send_cmd đã tự gắn header 4-byte, body bắt buộc phải phẳng: {body}"
+        );
+
+        // Gọi lặp ngay lập tức cùng cmd 610 -> bị debounce 20s.
+        let r2 = core.request_old_reactions("1000002").expect("debounced Ok");
+        assert_eq!(r2["sent"], false);
+        assert_eq!(r2["debounced"], true);
+        assert!(ws_rx.try_recv().is_err());
+
+        // Nhóm -> cmd 611 vẫn gửi bình thường, không bị chặn bởi debounce 610.
+        core.db.merge_group_ids(&["511554024108118419".to_string()]);
+        let r3 = core
+            .request_old_reactions("511554024108118419")
+            .expect("group Ok");
+        assert_eq!(r3["sent"], true);
+        assert_eq!(r3["cmd"], 611);
+        let (gcmd, gsub, gbody) = ws_rx.try_recv().expect("phải nhận lệnh WS 611");
+        assert_eq!((gcmd, gsub), (611, 1));
+        let gv: Value = serde_json::from_str(&gbody).unwrap();
+        assert!(
+            gv["reqId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("old_react_611_"))
+        );
+
+        // Reset tài khoản phải xoá luôn bảng debounce `old_react_req_last`.
+        let (ws_tx2, mut ws_rx2) = tokio::sync::mpsc::unbounded_channel();
+        core.reset_account_caches();
+        core.set_ws_out(ws_tx2);
+        let r4 = core.request_old_reactions("1000001").expect("after reset Ok");
+        assert_eq!(r4["sent"], true);
+        assert!(ws_rx2.try_recv().is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_live_lifecycle_prevents_stuck_started_race() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalo-app-live-lifecycle-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let core = AppCore::new(dir.clone(), tx).expect("AppCore::new");
+
+        // 1) Bắt đầu thế hệ 1; gọi lặp khi đang chạy phải trả None (idempotent).
+        let g1 = core.begin_live().expect("begin_live #1");
+        assert_eq!(g1, 1);
+        assert_eq!(core.current_live_generation(), g1);
+        assert_eq!(core.begin_live(), None);
+
+        let (ws_tx, _ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        core.set_ws_out(ws_tx);
+        assert!(core.ws_ready());
+
+        // 2) `stop_live()` phải đổi `current_live_generation()` ngay lập tức, xoá `ws_out`
+        //    và cho phép `begin_live()` mới thành công trước cả khi `end_live(g1)` kịp chạy!
+        core.stop_live();
+        assert!(!core.ws_ready());
+        assert_ne!(
+            core.current_live_generation(),
+            g1,
+            "vòng lặp WS cũ kiểm tra current_live_generation() != g1 phải thoát tức thì"
+        );
+
+        let g2 = core
+            .begin_live()
+            .expect("begin_live #2 không được bị kẹt khi g1 chưa gọi end_live");
+        assert!(g2 > g1);
+        assert_eq!(core.current_live_generation(), g2);
+
+        // 3) Task cũ `g1` kết thúc muộn gọi `end_live(g1)` KHÔNG được tắt nhầm `g2` đang chạy!
+        core.end_live(g1);
+        assert_eq!(core.begin_live(), None, "g2 vẫn đang chạy, không được mở trùng");
+        assert_eq!(core.current_live_generation(), g2);
+
+        // 4) Khi chính `g2` kết thúc -> `begin_live` tiếp theo mở sạch thế hệ mới.
+        core.end_live(g2);
+        let g3 = core.begin_live().expect("begin_live #3 sau khi g2 kết thúc");
+        assert!(g3 > g2);
+        core.end_live(g3);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
