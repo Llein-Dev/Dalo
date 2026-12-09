@@ -1,3 +1,10 @@
+[workspace]
+members = [
+    "crates/zalo-core",
+    "crates/zalo-app",
+    "crates/zalo-media",
+]
+
 [package]
 name = "zalux-r"
 version = "1.0.0"
@@ -33,7 +40,7 @@ cpal = "0.18"
 rfd = { version = "0.17", default-features = false, features = ["xdg-portal"] }
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
 zbus = { version = "6", default-features = false, features = ["proxy", "default-rt"] }
-ksni = { version = "0.3", default-features = false, features = ["blocking", "tokio"] }
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]
 rfd = "0.17"

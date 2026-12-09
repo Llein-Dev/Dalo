@@ -39,6 +39,7 @@ enum Buf {
 #[derive(Clone, Debug)]
 enum JsVal {
     Undefined,
+    #[allow(dead_code)]
     Num(f64),
     Str(String),
     Abuf(Buf),
@@ -228,7 +229,7 @@ impl Zproto {
         imp(&mut linker, "__wbg_new_78feb108b6472713", |mut c: Caller<'_, Host>| -> i32 {
             c.data_mut().add(JsVal::Array(Rc::new(RefCell::new(Vec::new()))))
         })?;
-        imp(&mut linker, "__wbg_push_737cfc8c1432c2c6", |mut c: Caller<'_, Host>, a: i32, v: i32| -> i32 {
+        imp(&mut linker, "__wbg_push_737cfc8c1432c2c6", |c: Caller<'_, Host>, a: i32, v: i32| -> i32 {
             let val = c.data().get(v);
             if let JsVal::Array(items) = c.data().get(a) {
                 let mut items = items.borrow_mut();
@@ -293,7 +294,7 @@ impl Zproto {
             c.data_mut().add(v)
         })?;
         imp(&mut linker, "__wbg_crypto_ed58b8e10a292839", |mut c: Caller<'_, Host>, _e: i32| -> i32 { c.data_mut().add(JsVal::Crypto) })?;
-        imp(&mut linker, "__wbindgen_is_object", |mut c: Caller<'_, Host>, e: i32| -> i32 {
+        imp(&mut linker, "__wbindgen_is_object", |c: Caller<'_, Host>, e: i32| -> i32 {
             let b = matches!(
                 c.data().get(e),
                 JsVal::Abuf(_)
@@ -311,9 +312,9 @@ impl Zproto {
         imp(&mut linker, "__wbg_process_5c1d670bc53614b8", |mut c: Caller<'_, Host>, _e: i32| -> i32 { c.data_mut().add(JsVal::Undefined) })?;
         imp(&mut linker, "__wbg_versions_c71aa1626a93e0a1", |mut c: Caller<'_, Host>, _e: i32| -> i32 { c.data_mut().add(JsVal::Undefined) })?;
         imp(&mut linker, "__wbg_node_02999533c4ea02e3", |mut c: Caller<'_, Host>, _e: i32| -> i32 { c.data_mut().add(JsVal::Undefined) })?;
-        imp(&mut linker, "__wbindgen_is_string", |mut c: Caller<'_, Host>, e: i32| -> i32 { matches!(c.data().get(e), JsVal::Str(_)) as i32 })?;
+        imp(&mut linker, "__wbindgen_is_string", |c: Caller<'_, Host>, e: i32| -> i32 { matches!(c.data().get(e), JsVal::Str(_)) as i32 })?;
         imp(&mut linker, "__wbg_require_79b1e9274cde3c87", |mut c: Caller<'_, Host>| -> i32 { c.data_mut().add(JsVal::Undefined) })?;
-        imp(&mut linker, "__wbindgen_is_function", |mut c: Caller<'_, Host>, e: i32| -> i32 { matches!(c.data().get(e), JsVal::Other) as i32 })?;
+        imp(&mut linker, "__wbindgen_is_function", |c: Caller<'_, Host>, e: i32| -> i32 { matches!(c.data().get(e), JsVal::Other) as i32 })?;
         imp(&mut linker, "__wbg_call_7cccdd69e0791ae2", |mut c: Caller<'_, Host>, _f: i32, _t: i32, _a: i32| -> i32 {
             c.data_mut().add(JsVal::Undefined)
         })?;
@@ -326,7 +327,7 @@ impl Zproto {
                 len: n,
             })
         })?;
-        imp(&mut linker, "__wbindgen_is_undefined", |mut c: Caller<'_, Host>, e: i32| -> i32 { matches!(c.data().get(e), JsVal::Undefined) as i32 })?;
+        imp(&mut linker, "__wbindgen_is_undefined", |c: Caller<'_, Host>, e: i32| -> i32 { matches!(c.data().get(e), JsVal::Undefined) as i32 })?;
         imp(&mut linker, "__wbg_newnoargs_105ed471475aaf50", |mut c: Caller<'_, Host>, _a: i32, _b: i32| -> i32 {
             c.data_mut().add(JsVal::PlainObj)
         })?;

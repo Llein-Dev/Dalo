@@ -115,10 +115,18 @@ fn decode_b64(s: &str) -> Result<Vec<u8>> {
         .map_err(|e| ZaloApiError::Crypto(format!("ws base64: {e}")))
 }
 
+const MAX_WS_INFLATE_BYTES: u64 = 16 * 1024 * 1024;
+
 fn inflate(bytes: &[u8]) -> Option<Vec<u8>> {
-    let try_dec = |mut d: Box<dyn Read>| {
+    let try_dec = |d: Box<dyn Read>| {
         let mut out = Vec::new();
-        d.read_to_end(&mut out).ok().filter(|_| !out.is_empty()).map(|_| out)
+        let mut limited = d.take(MAX_WS_INFLATE_BYTES + 1);
+        let n = limited.read_to_end(&mut out).ok()?;
+        if n == 0 || (n as u64) > MAX_WS_INFLATE_BYTES {
+            None
+        } else {
+            Some(out)
+        }
     };
     try_dec(Box::new(flate2::read::ZlibDecoder::new(bytes)))
         .or_else(|| try_dec(Box::new(flate2::read::DeflateDecoder::new(bytes))))
@@ -208,28 +216,24 @@ impl WsConnection {
 
     /// Đọc 1 bước từ socket, trả `WsPoll::Alive` khi nhận Ping/Pong để cập nhật mốc liveness.
     pub async fn next_poll(&mut self) -> Result<WsPoll> {
-        loop {
-            match self.stream.next().await {
-                Some(Ok(Message::Binary(b))) => return self.codec.decode(&b).map(WsPoll::Event),
-                Some(Ok(Message::Text(t))) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                        return Ok(WsPoll::Event(v));
-                    }
-                    return Ok(WsPoll::Alive);
+        match self.stream.next().await {
+            Some(Ok(Message::Binary(b))) => self.codec.decode(&b).map(WsPoll::Event),
+            Some(Ok(Message::Text(t))) => {
+                if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                    return Ok(WsPoll::Event(v));
                 }
-                Some(Ok(Message::Ping(p))) => {
-                    self.stream
-                        .send(Message::Pong(p))
-                        .await
-                        .map_err(|e| ZaloApiError::Message(format!("ws pong: {e}")))?;
-                    return Ok(WsPoll::Alive);
-                }
-                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {
-                    return Ok(WsPoll::Alive);
-                }
-                Some(Ok(Message::Close(_))) | None => return Ok(WsPoll::Closed),
-                Some(Err(e)) => return Err(ZaloApiError::Message(format!("ws: {e}"))),
+                Ok(WsPoll::Alive)
             }
+            Some(Ok(Message::Ping(p))) => {
+                self.stream
+                    .send(Message::Pong(p))
+                    .await
+                    .map_err(|e| ZaloApiError::Message(format!("ws pong: {e}")))?;
+                Ok(WsPoll::Alive)
+            }
+            Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => Ok(WsPoll::Alive),
+            Some(Ok(Message::Close(_))) | None => Ok(WsPoll::Closed),
+            Some(Err(e)) => Err(ZaloApiError::Message(format!("ws: {e}"))),
         }
     }
 
@@ -363,5 +367,20 @@ mod tests {
         raw.extend_from_slice(br#"{"encrypt":0,"data":""}"#);
         let v = decode_frame(&raw).expect("heartbeat ack with empty data must not break WS loop");
         assert!(v.is_object());
+    }
+
+    #[test]
+    fn inflate_rejects_oversized_payload_above_16_mib() {
+        use std::io::Write;
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..17 {
+            enc.write_all(&chunk).unwrap();
+        }
+        let compressed = enc.finish().unwrap();
+        assert!(
+            inflate(&compressed).is_none(),
+            "ws::inflate must reject payloads exceeding 16 MiB"
+        );
     }
 }

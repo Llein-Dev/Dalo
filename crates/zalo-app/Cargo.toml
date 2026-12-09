@@ -28,7 +28,7 @@ jxl-oxide = "0.11"
 [target.'cfg(target_os = "linux")'.dependencies]
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
-zbus = { version = "6", default-features = false, features = ["tokio"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
 futures-lite = "2"
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

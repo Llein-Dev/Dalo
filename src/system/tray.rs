@@ -2,9 +2,7 @@
 //! + context menu + pixel-baked unread badge.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::time::Duration;
 
-const POLL: Duration = Duration::from_millis(400);
 const TRAY_TITLE: &str = "Zalux";
 const ORDERING: Ordering = Ordering::SeqCst;
 
@@ -12,9 +10,15 @@ static BADGE_TOTAL: AtomicI64 = AtomicI64::new(0);
 static BADGE_DIRTY: AtomicBool = AtomicBool::new(true);
 /// Cờ báo cần dựng lại menu khay hệ thống (khi đổi ngôn ngữ `vi`/`en`).
 pub(crate) static MENU_DIRTY: AtomicBool = AtomicBool::new(false);
+static TRAY_NOTIFY: std::sync::OnceLock<tokio::sync::Notify> = std::sync::OnceLock::new();
+
+fn tray_notify() -> &'static tokio::sync::Notify {
+    TRAY_NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
 
 pub fn request_rebuild_menu() {
     MENU_DIRTY.store(true, ORDERING);
+    tray_notify().notify_one();
 }
 
 static FOCUSED: AtomicBool = AtomicBool::new(true);
@@ -76,6 +80,7 @@ pub fn set_unread(total: i64) {
     let clamped = total.max(0);
     if BADGE_TOTAL.swap(clamped, Ordering::SeqCst) != clamped {
         BADGE_DIRTY.store(true, Ordering::SeqCst);
+        tray_notify().notify_one();
     }
 }
 
@@ -259,13 +264,13 @@ pub fn bake_badge(rgba: &mut [u8], size: usize, label: &str) {
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use ksni::blocking::TrayMethods;
+    use ksni::TrayMethods;
     use serde_json::json;
     use tracing::warn;
 
     use super::{
-        badge_label, bake_badge, menu_event_is_echo, note_installed, unread_total, window_title,
-        BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, POLL, TRAY_ALIVE,
+        badge_label, bake_badge, menu_event_is_echo, note_installed, tray_notify, unread_total,
+        window_title, BADGE_DIRTY, EVENT_TX, MENU_DIRTY, ORDERING, TRAY_ALIVE,
     };
     use crate::i18n::{t, Lang};
     use crate::system::{window_state, EventTx};
@@ -397,29 +402,36 @@ mod platform {
             unread: unread_total(),
             event_tx,
         };
-        match tray.spawn() {
-            Ok(handle) => {
-                TRAY_ALIVE.store(true, ORDERING);
-                note_installed();
-                std::thread::Builder::new()
-                    .name("zalux-tray-sync".into())
-                    .spawn(move || loop {
-                        std::thread::sleep(POLL);
+        crate::app::tokio_rt().spawn(async move {
+            match tray.spawn().await {
+                Ok(handle) => {
+                    TRAY_ALIVE.store(true, ORDERING);
+                    note_installed();
+                    let notify = tray_notify();
+                    loop {
+                        notify.notified().await;
                         let badge_dirty = BADGE_DIRTY.swap(false, ORDERING);
                         let menu_dirty = MENU_DIRTY.swap(false, ORDERING);
                         if badge_dirty || menu_dirty {
                             let u = unread_total();
-                            handle.update(move |t| {
-                                t.unread = u;
-                            });
+                            if handle
+                                .update(move |t| {
+                                    t.unread = u;
+                                })
+                                .await
+                                .is_none()
+                            {
+                                TRAY_ALIVE.store(false, ORDERING);
+                                break;
+                            }
                         }
-                    })
-                    .ok();
+                    }
+                }
+                Err(e) => {
+                    warn!("[shell] không thể đăng ký DBus SNI tray: {e}");
+                }
             }
-            Err(e) => {
-                warn!("[shell] không thể đăng ký DBus SNI tray: {e}");
-            }
-        }
+        });
     }
 }
 

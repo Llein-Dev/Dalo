@@ -9348,6 +9348,7 @@ dependencies = [
  "url",
  "uuid",
  "wasmi",
+ "zalo-media",
  "zstd",
 ]
 

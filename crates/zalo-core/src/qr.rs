@@ -106,6 +106,7 @@ pub struct QrBegin {
     pub imei: String,
 }
 
+#[allow(dead_code)]
 fn find_code(v: &serde_json::Value) -> Option<String> {
     // token_id looks like `X3552.0.<ts>.<hex>`; accept any such string recursively.
     if let Some(s) = v.as_str() {
@@ -145,7 +146,7 @@ pub async fn request_qr(client: &reqwest::Client, ctx: &mut Context) -> Result<Q
     ctx.first_launch_ms = Some(ts_ms);
     let enc = encrypt_params(ctx, &payload, "reqqr", true)?;
     let encrypt_key = enc.enk.clone().ok_or_else(|| ZaloApiError::MissingParam("enk".into()))?;
-    let mut p = enc.params;
+    let p = enc.params;
     let url = make_url(ctx, REQQR_URL, &p, false)?;
     let http = client.get(&url).send().await?;
     crate::webqr::absorb_cookies(http.headers());
@@ -453,6 +454,7 @@ async fn fetch_json_tolerant(
     }
 }
 
+#[allow(dead_code)]
 fn urlencoding(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {

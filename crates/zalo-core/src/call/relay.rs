@@ -866,6 +866,7 @@ impl RelayClient {
     }
 
     /// Vị trí của `addr` trong danh sách candidate của mình (0xff nếu không có).
+    #[allow(dead_code)]
     fn p2p_index_of(&self, addr: &SocketAddr) -> u8 {
         self.p2p_candidates
             .lock()

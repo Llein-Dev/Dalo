@@ -44,10 +44,28 @@ pub fn split_chunks(mut buf: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// Giải nén zstd (payload sau khi giải mã).
+/// Trần cứng dung lượng tải 1 gói blob đồng bộ từ CDN (`64 MiB`).
+pub const MAX_SYNC_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Trần cứng dung lượng sau giải nén zstd của 1 chunk đồng bộ (`64 MiB`).
+pub const MAX_SYNC_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Giải nén zstd (payload sau khi giải mã), có trần bảo vệ chống zstd-bomb OOM.
 pub fn decompress(data: &[u8]) -> Result<Vec<u8>> {
-    zstd::stream::decode_all(std::io::Cursor::new(data))
-        .map_err(|e| ZaloApiError::Crypto(format!("sync zstd: {e}")))
+    use std::io::Read as _;
+    let dec = zstd::stream::Decoder::new(std::io::Cursor::new(data))
+        .map_err(|e| ZaloApiError::Crypto(format!("sync zstd init: {e}")))?;
+    let mut out = Vec::new();
+    let n = dec
+        .take((MAX_SYNC_DECOMPRESSED_BYTES as u64) + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| ZaloApiError::Crypto(format!("sync zstd: {e}")))?;
+    if n > MAX_SYNC_DECOMPRESSED_BYTES {
+        return Err(ZaloApiError::Crypto(format!(
+            "sync zstd vượt quá giới hạn {} MiB",
+            MAX_SYNC_DECOMPRESSED_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(out)
 }
 
 /// Tạo syncId 32 ký tự như Zalo PC.
@@ -283,12 +301,34 @@ pub async fn download(url: &str) -> Result<Vec<u8>> {
         })
         .as_ref()
         .map_err(|e| ZaloApiError::Message(format!("sync http client: {e}")))?;
-    let res = client.get(url).send().await?;
+    let mut res = client.get(url).send().await?;
     let status = res.status();
     if !status.is_success() {
         return Err(ZaloApiError::Message(format!("sync download HTTP {status}")));
     }
-    Ok(res.bytes().await?.to_vec())
+    if let Some(len) = res.content_length() {
+        if len > MAX_SYNC_DOWNLOAD_BYTES as u64 {
+            return Err(ZaloApiError::Message(format!(
+                "sync download vượt quá giới hạn {} bytes (content-length={len})",
+                MAX_SYNC_DOWNLOAD_BYTES
+            )));
+        }
+    }
+    let init_cap = res
+        .content_length()
+        .map(|l| (l as usize).min(MAX_SYNC_DOWNLOAD_BYTES))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(init_cap);
+    while let Some(chunk) = res.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > MAX_SYNC_DOWNLOAD_BYTES {
+            return Err(ZaloApiError::Message(format!(
+                "sync download vượt quá giới hạn {} bytes",
+                MAX_SYNC_DOWNLOAD_BYTES
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -310,5 +350,49 @@ mod tests {
         let plain = request_body("sid3", b"ek", b"ik", "host", "conversation", 0, &q, 0, "r3");
         assert_eq!(plain["data"]["syncType"], 0);
         assert_eq!(plain["data"]["tempKey"], "");
+    }
+
+    #[tokio::test]
+    async fn download_enforces_64_mib_limit_upfront_and_streaming() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1) Content-Length > 64 MiB bị từ chối ngay từ header mà không cần tải body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\nhi",
+                    MAX_SYNC_DOWNLOAD_BYTES + 1024
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+            }
+        });
+        let err = download(&format!("http://{addr}/big")).await.unwrap_err();
+        assert!(err.to_string().contains("vượt quá giới hạn"));
+        let _ = srv.await;
+
+        // 2) Payload hợp lệ dưới ngưỡng tải trọn vẹn bình thường.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener2.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf).await;
+                let body = b"sync-ok-payload";
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            }
+        });
+        let ok_bytes = download(&format!("http://{addr2}/small")).await.unwrap();
+        assert_eq!(ok_bytes, b"sync-ok-payload");
+        let _ = srv2.await;
     }
 }
