@@ -693,30 +693,44 @@
     const winEntry = pick("windows");
     const macEntry = pick("darwin") || pick("macos");
 
+    const updateReleaseMeta = () => {
+      const metaText = document.getElementById("releaseMetaText");
+      if (metaText && releaseVersion) {
+        metaText.textContent = `Phiên bản mới nhất ${releaseVersion} trên GitHub Releases.`;
+      }
+    };
+
     if (linuxEntry?.url) {
       OS_CATALOG.linux.primaryUrl = linuxEntry.url;
       OS_CATALOG.linux.sizeLabel = formatBytes(linuxEntry.size);
+      const appImgPkg = OS_CATALOG.linux.packages.find((p) => p.label === ".AppImage");
+      if (appImgPkg) appImgPkg.url = linuxEntry.url;
     }
     if (winEntry?.url) {
       OS_CATALOG.windows.primaryUrl = winEntry.url;
       OS_CATALOG.windows.sizeLabel = formatBytes(winEntry.size);
+      const zipPkg = OS_CATALOG.windows.packages.find((p) => p.label === ".zip");
+      if (zipPkg) zipPkg.url = winEntry.url;
     }
     if (macEntry?.url) {
       OS_CATALOG.macos.primaryUrl = macEntry.url;
       OS_CATALOG.macos.sizeLabel = formatBytes(macEntry.size);
+      const tarPkg = OS_CATALOG.macos.packages.find((p) => p.label === ".tar.gz");
+      if (tarPkg) tarPkg.url = macEntry.url;
     }
 
-    const metaText = document.getElementById("releaseMetaText");
-    if (metaText && releaseVersion) {
-      metaText.textContent = `Phiên bản mới nhất ${releaseVersion} trên GitHub Releases.`;
-    }
+    updateReleaseMeta();
   }
 
   function applyGithubRelease(rel) {
     const assets = Array.isArray(rel.assets) ? rel.assets : [];
     if (!assets.length) return;
-    if (!releaseVersion && rel.tag_name) {
+    if (rel.tag_name) {
       releaseVersion = rel.tag_name;
+      const metaText = document.getElementById("releaseMetaText");
+      if (metaText) {
+        metaText.textContent = `Phiên bản mới nhất ${releaseVersion} trên GitHub Releases.`;
+      }
     }
 
     const cleanExtLabel = (name, multiMac = false) => {
@@ -739,9 +753,39 @@
       return name;
     };
 
-    const linuxAssets = assets.filter((a) => /\.(appimage|deb|rpm)$/i.test(a.name));
-    const winAssets = assets.filter((a) => /\.(zip|exe|msi)$/i.test(a.name) && /win|x64|portable|setup/i.test(a.name));
-    const macAssets = assets.filter((a) => /\.(dmg|tar\.gz)$/i.test(a.name) && /mac|darwin|apple|aarch64|universal/i.test(a.name));
+    const linuxRank = (name) => {
+      const l = name.toLowerCase();
+      if (l.endsWith(".appimage")) return 0;
+      if (l.endsWith(".deb")) return 1;
+      if (l.endsWith(".rpm")) return 2;
+      return 9;
+    };
+    const winRank = (name) => {
+      const l = name.toLowerCase();
+      if (l.endsWith(".exe")) return 0;
+      if (l.endsWith(".msi")) return 1;
+      if (l.endsWith(".zip")) return 2;
+      return 9;
+    };
+    const macRank = (name) => {
+      const l = name.toLowerCase();
+      const isDmg = l.endsWith(".dmg");
+      const isArm = /arm64|aarch64/.test(l);
+      if (isDmg && isArm) return 0;
+      if (isDmg) return 1;
+      if (isArm) return 2;
+      return 3;
+    };
+
+    const linuxAssets = assets
+      .filter((a) => /\.(appimage|deb|rpm)$/i.test(a.name))
+      .sort((a, b) => linuxRank(a.name) - linuxRank(b.name));
+    const winAssets = assets
+      .filter((a) => /\.(zip|exe|msi)$/i.test(a.name) && /win|x64|portable|setup/i.test(a.name))
+      .sort((a, b) => winRank(a.name) - winRank(b.name));
+    const macAssets = assets
+      .filter((a) => /\.(dmg|tar\.gz)$/i.test(a.name) && /mac|darwin|apple|aarch64|universal/i.test(a.name))
+      .sort((a, b) => macRank(a.name) - macRank(b.name));
 
     if (linuxAssets.length) {
       const pref = linuxAssets.find((a) => /\.appimage$/i.test(a.name)) || linuxAssets[0];
