@@ -4,6 +4,7 @@
 pub mod call_actions;
 pub mod chat_actions;
 pub mod events;
+pub mod export;
 pub mod media_actions;
 pub mod media_cache;
 pub mod social_actions;

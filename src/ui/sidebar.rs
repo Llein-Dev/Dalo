@@ -1480,6 +1480,7 @@ impl SidebarView {
                                         *last_ts,
                                         pal,
                                         lang,
+                                        cx,
                                     ));
                                 }
                             }
@@ -4855,6 +4856,7 @@ fn render_strangers_group_row(
     last_ts: i64,
     pal: Palette,
     lang: Lang,
+    cx: &App,
 ) -> AnyElement {
     let time = fmt_rel_time(last_ts, lang);
     let st = store.clone();

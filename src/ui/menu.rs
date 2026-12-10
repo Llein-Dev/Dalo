@@ -1378,6 +1378,26 @@ pub fn render_thread_context_menu(
         ));
     }
 
+    // Export full conversation (HTML + JSON + TXT + local media)
+    {
+        let st = store.clone();
+        let tid_exp = tid.clone();
+        panel = panel.child(ctx_row(
+            "tctx-export",
+            IconKind::Download,
+            t(lang, "Tải toàn bộ hội thoại", "Export full conversation"),
+            false,
+            false,
+            false,
+            pal,
+            Some(make_close_mute(store.clone())),
+            move |_, cx| {
+                close_thread_menu(&st, cx);
+                crate::app::export::export_conversation(st.clone(), tid_exp.clone(), cx);
+            },
+        ));
+    }
+
     // Hide / Unhide
     {
         let st = store.clone();

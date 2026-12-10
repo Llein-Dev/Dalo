@@ -34,8 +34,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext, BoxShadow, Context, Entity,
     FocusHandle, Focusable, FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription,
-    Window, div, ease_out_quint, img, point, px, size,
+    MouseButton, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Window, div, ease_out_quint, img, point, px, size,
 };
 
 use crate::app::{AppEvent, AppStore, chat_actions, media_cache};

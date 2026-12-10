@@ -2609,6 +2609,29 @@ pub async fn history_local_fresh_async(tid: &str) -> Result<Vec<Message>, String
         .map_err(|e| e.to_string())?
 }
 
+/// Đọc trọn vẹn toàn bộ tin nhắn + danh sách tệp cục bộ của 1 hội thoại từ SQLite (WAL read-only)
+/// phục vụ tính năng **Tải toàn bộ hội thoại** (không giới hạn 200 tin, sắp xếp tăng dần theo thời gian).
+pub fn export_thread_snapshot(
+    tid: &str,
+) -> Result<(Vec<(Message, Value)>, Vec<zalo_app::db::LocalFileRow>), String> {
+    let rows = core().db.history(tid, None, Some(i64::MIN), 500_000)?;
+    let mut pairs: Vec<(Message, Value)> = rows
+        .into_iter()
+        .map(|row| {
+            let msg = message_from_row(&row);
+            (msg, row)
+        })
+        .collect();
+    pairs.sort_by_key(|(m, _)| m.ts);
+    let files = core()
+        .db
+        .list_local_files()
+        .into_iter()
+        .filter(|f| f.thread_id == tid)
+        .collect();
+    Ok((pairs, files))
+}
+
 /// Đồng bộ nền lịch sử nhóm + reaction cũ từ server; trả `Some(list)` nếu SQLite có
 /// tin nhắn mới hoặc khác bản cũ để UI cập nhật êm.
 pub async fn sync_history_remote(tid: &str) -> Result<Option<Vec<Message>>, String> {
