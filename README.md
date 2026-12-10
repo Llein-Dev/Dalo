@@ -5,15 +5,15 @@
 
 [**Trang giới thiệu**](https://todo-laterx.github.io/zalux-r/) · [**Tải về bản mới nhất**](https://github.com/todo-laterx/zalux-r/releases/latest) · [**Ghi chú phát hành**](https://github.com/todo-laterx/zalux-r/releases)
 
-Zalux được xây dựng từ gốc bằng **Rust** và **GPUI** (engine đồ họa bản địa của Zed), biên dịch thẳng xuống API đồ họa gốc của từng hệ điều hành (**DirectX** trên Windows, **Metal** trên macOS, **Vulkan** trên Linux) để giữ giao diện mượt mà, đầy đủ tính năng làm việc hằng ngày mà không gánh thêm lớp trình duyệt nhúng cồng kềnh.
+Zalux được xây dựng từ gốc bằng **Rust** và **GPUI** (engine dựng giao diện GPU của Zed), biên dịch thẳng xuống API đồ họa gốc của từng hệ điều hành (**DirectX** trên Windows, **Metal** trên macOS, **Vulkan** trên Linux) để giữ giao diện mượt mà, đầy đủ tính năng làm việc hằng ngày mà không gánh thêm lớp trình duyệt nhúng cồng kềnh.
 
 ---
 
 ## Điểm nổi bật
 
 - **Nhẹ gánh tài nguyên, không đánh đổi trải nghiệm:** Khoảng **~270 MB RAM** ngay cả với kho lịch sử & media lớn (nhẹ hơn ~6× so với mức 1.5–1.8 GB ở app gốc hay wrapper Electron), giao diện chỉn chu cả theme **Sáng**, **Tối** và **Theo hệ thống**.
-- **Nghe gọi đầy đủ 1:1 & họp nhóm:** Engine gọi thoại/video viết thuần Rust (Opus, H.264, SRTP/Zavi SFU) hỗ trợ gọi 1:1, họp nhóm, **chia sẻ màn hình**, âm thanh bản địa (PipeWire / WASAPI / CoreAudio) và khung trả lời nhanh ngay khi từ chối cuộc gọi.
-- **Nhắn tin & làm việc trọn vẹn:** Định dạng văn bản phong phú (`Aa` / ZStyle, dán HTML/Markdown giữ định dạng), gom cụm ảnh/video + **Lightbox** toàn màn hình (thu phóng, xoay, dải thumbnail), gửi/tải tệp dung lượng lớn, sticker động, emoji bản địa, **bình chọn nhóm (Poll)** hỗ trợ nhân bản nhanh bình chọn lặp lại, nhắc hẹn, thẻ OA/VietQR.
+- **Nghe gọi đầy đủ 1:1 & họp nhóm:** Engine gọi thoại/video viết thuần Rust (Opus, H.264, SRTP/Zavi SFU) hỗ trợ gọi 1:1, họp nhóm, **chia sẻ màn hình**, âm thanh trực tiếp qua hệ thống (PipeWire / WASAPI / CoreAudio) và khung trả lời nhanh ngay khi từ chối cuộc gọi.
+- **Nhắn tin & làm việc trọn vẹn:** Định dạng văn bản phong phú (`Aa` / ZStyle, dán HTML/Markdown giữ định dạng), gom cụm ảnh/video + **Lightbox** toàn màn hình (thu phóng, xoay, dải thumbnail), gửi/tải tệp dung lượng lớn, sticker động, bộ emoji đầy đủ, **bình chọn nhóm (Poll)** hỗ trợ nhân bản nhanh bình chọn lặp lại, nhắc hẹn, thẻ OA/VietQR.
 - **Quyền riêng tư & dữ liệu tại chỗ:**
   - Chặn gửi trạng thái *Đang soạn tin*, *Đã nhận*, *Đã xem*.
   - Lưu lại **tin nhắn đã thu hồi** và thùng rác ngay trên thanh điều hướng.
@@ -31,7 +31,7 @@ Zalux được xây dựng từ gốc bằng **Rust** và **GPUI** (engine đồ
 
 Tải trực tiếp tại trang [**GitHub Releases**](https://github.com/todo-laterx/zalux-r/releases/latest) hoặc trên [**trang chủ Zalux**](https://todo-laterx.github.io/zalux-r/#download):
 
-| Hệ điều hành | Đồ họa bản địa | Gói cài đặt | Tự động cập nhật |
+| Hệ điều hành | Đồ họa GPU | Gói cài đặt | Tự động cập nhật |
 |---|---|---|---|
 | **Windows** (10 / 11 x64) | DirectX GPUI | `Zalux-Setup-x64.exe` (Cài đặt) · `zalux-r-windows-x64.zip` (Portable) | Hỗ trợ trực tiếp |
 | **macOS** (Apple Silicon & Intel) | Metal GPUI | `Zalux-macos-arm64.dmg` · `Zalux-macos-x64.dmg` · `.app.tar.gz` | Hỗ trợ trực tiếp |
