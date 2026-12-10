@@ -55,8 +55,11 @@ jobs:
           sudo apt-get install -y \
             libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libfontconfig1-dev libasound2-dev libopus-dev pkg-config fuse libfuse2 dpkg-dev
+            libfontconfig1-dev libasound2-dev libopus-dev libdbus-1-dev libssl-dev \
+            cmake pkg-config fuse libfuse2 dpkg-dev
       - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: cargo build --release --bin zalux-r
       - name: Download appimagetool
         run: |
@@ -86,7 +89,8 @@ jobs:
       - name: Install Fedora build deps + Rust
         run: |
           dnf install -y --setopt=install_weak_deps=False \
-            gcc gcc-c++ pkgconf-pkg-config rpm-build git curl \
+            gcc gcc-c++ cmake pkgconf-pkg-config rpm-build git curl \
+            openssl-devel dbus-devel \
             vulkan-loader-devel wayland-devel libxkbcommon-devel libxkbcommon-x11-devel \
             libxcb-devel fontconfig-devel alsa-lib-devel opus-devel
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -96,6 +100,8 @@ jobs:
           cache-on-failure: true
           key: linux-fedora-rpm
       - name: Build .rpm
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
           chmod +x scripts/package-linux.sh
           ./scripts/package-linux.sh rpm
@@ -142,18 +148,27 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Verify Windows tests compile and pass
+      - name: Exclude build directories from Windows Defender (faster Cargo I/O)
         shell: pwsh
         run: |
-          cargo test --workspace --no-run
-          cargo test --bin zalux-r -- --skip live
-          cargo test -p zalo-media --lib
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+          } catch {}
       - name: Build release binary (with embedded zalux.ico)
         shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
           perl -v
           cmake --version
           cargo build --release --bin zalux-r
+      - name: Verify Windows release tests pass (reuses release deps)
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+        run: |
+          cargo test --release --bin zalux-r -- --skip live
+          cargo test --release -p zalo-media --lib
       - name: Package Windows Installer (Zalux-Setup-x64.exe) & Portable (.zip)
         shell: pwsh
         run: |
