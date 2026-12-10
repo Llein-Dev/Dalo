@@ -246,7 +246,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     } else {
         hexa(0xffffff, 0.35)
     };
-    let me_tip = SharedString::from(display_name.clone());
+    let me_tip = SharedString::from(format!(
+        "{display_name} · {}",
+        t(lang, "Chuyển tài khoản (Ctrl+Shift+A)", "Switch account (Ctrl+Shift+A)")
+    ));
     let me_btn = div()
         .id("rail-me")
         .relative()
@@ -264,16 +267,12 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .tooltip(move |window, cx| Tooltip::new(me_tip.clone()).build(window, cx))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            social_actions::open_person_card(
-                st_me.clone(),
-                api::GroupMember {
-                    uid: uid_click.clone(),
-                    name: name_click.clone(),
-                    avatar: av_click.clone(),
-                    ..Default::default()
-                },
-                cx,
-            );
+            let accounts_now = api::list_accounts();
+            st_me.update(cx, |s, cx| {
+                s.saved_accounts = accounts_now;
+                s.account_menu_open = !s.account_menu_open;
+                cx.notify();
+            });
         })
         .child(render_avatar(
             store,

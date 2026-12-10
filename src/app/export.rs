@@ -629,14 +629,15 @@ pub fn export_conversation(store: Entity<AppStore>, thread_id: String, cx: &mut 
             if s.session_gen != session_gen {
                 return;
             }
-            s.toast = t(
-                lang,
-                "Đang xuất toàn bộ hội thoại…",
-                "Exporting full conversation…",
-            )
-            .to_string();
-            s.toast_error = false;
-            cx.notify();
+            s.show_toast(
+                t(
+                    lang,
+                    "Đang xuất toàn bộ hội thoại…",
+                    "Exporting full conversation…",
+                ),
+                false,
+                cx,
+            );
         });
 
         let tid_bg = meta.thread_id.clone();
@@ -669,7 +670,7 @@ pub fn export_conversation(store: Entity<AppStore>, thread_id: String, cx: &mut 
             }
             match result {
                 Ok(summary) => {
-                    s.toast = if lang == Lang::Vi {
+                    let msg = if lang == Lang::Vi {
                         format!(
                             "Đã xuất {} tin nhắn · {} tệp",
                             summary.message_count, summary.media_copied
@@ -680,15 +681,17 @@ pub fn export_conversation(store: Entity<AppStore>, thread_id: String, cx: &mut 
                             summary.message_count, summary.media_copied
                         )
                     };
-                    s.toast_error = false;
+                    s.show_toast(msg, false, cx);
                     open_local(&summary.export_dir.to_string_lossy());
                 }
                 Err(err) => {
-                    s.toast = format!("{}: {err}", t(lang, "Xuất hội thoại lỗi", "Export failed"));
-                    s.toast_error = true;
+                    s.show_toast(
+                        format!("{}: {err}", t(lang, "Xuất hội thoại lỗi", "Export failed")),
+                        true,
+                        cx,
+                    );
                 }
             }
-            cx.notify();
         });
     })
     .detach();

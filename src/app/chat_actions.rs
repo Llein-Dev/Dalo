@@ -439,6 +439,15 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
             if !me.uid.is_empty() && s.my_uid.is_empty() {
                 s.my_uid = me.uid.clone();
             }
+            let uid_prof = if !me.uid.is_empty() {
+                me.uid.clone()
+            } else {
+                s.my_uid.clone()
+            };
+            if !uid_prof.is_empty() && !me.name.trim().is_empty() {
+                api::update_account_profile(&uid_prof, &me.name, &me.avatar);
+                s.saved_accounts = api::list_accounts();
+            }
             s.me = me;
             cx.notify();
         });

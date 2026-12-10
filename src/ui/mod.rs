@@ -1,5 +1,6 @@
 //! Root GPUI Shell và điều phối toàn bộ giao diện Zalux (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
+pub mod accounts;
 pub mod active_call_window;
 pub mod bubbles;
 pub mod call;
@@ -35,7 +36,7 @@ use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext, BoxShadow, Context, Entity,
     FocusHandle, Focusable, FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage,
-    Subscription, Window, div, ease_out_quint, img, point, px, size,
+    Subscription, Window, WindowControlArea, div, ease_out_quint, img, point, px, size,
 };
 
 use crate::app::{AppEvent, AppStore, chat_actions, media_cache};
@@ -123,16 +124,10 @@ fn render_custom_titlebar(
         .flex_1()
         .min_w(px(24.0))
         .h_full()
+        .window_control_area(WindowControlArea::Drag)
         .flex()
         .items_center()
         .justify_center()
-        .on_mouse_down(MouseButton::Left, |ev, window, _| {
-            if ev.click_count >= 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
-        })
         .when(show_cmd_pill, |d| {
             d.child(
                 div()
@@ -184,27 +179,43 @@ fn render_custom_titlebar(
             )
         });
 
+    let glyph_min = div()
+        .w(px(10.0))
+        .h(px(1.25))
+        .rounded(px(1.0))
+        .bg(pal.text2)
+        .into_any_element();
+
+    let glyph_max = div()
+        .size(px(9.5))
+        .rounded(px(1.5))
+        .border_1()
+        .border_color(pal.text2)
+        .into_any_element();
+
+    let glyph_close = icon(IconKind::Close, 12.5, pal.text2);
+
     let win_btn = |id: &'static str,
-                   kind: IconKind,
+                   area: WindowControlArea,
+                   glyph: AnyElement,
                    is_close: bool,
                    on_click: fn(&mut Window, &mut App)| {
         let hover_bg = if is_close { pal.danger } else { pal.hover_subtle };
-        let icon_fg = pal.text2;
         div()
             .id(id)
-            .w(px(38.0))
+            .w(px(44.0))
             .h_full()
+            .window_control_area(area)
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, window, cx| {
                 cx.stop_propagation();
                 on_click(window, cx);
             })
-            .child(icon(kind, 13.0, icon_fg))
+            .child(glyph)
     };
 
     let mut controls = div()
@@ -214,7 +225,8 @@ fn render_custom_titlebar(
         .flex_shrink_0()
         .child(win_btn(
             "zalux-win-min",
-            IconKind::Minimize,
+            WindowControlArea::Min,
+            glyph_min,
             false,
             |window, _| window.minimize_window(),
         ));
@@ -222,7 +234,8 @@ fn render_custom_titlebar(
     if logged_in {
         controls = controls.child(win_btn(
             "zalux-win-max",
-            IconKind::Maximize,
+            WindowControlArea::Max,
+            glyph_max,
             false,
             |window, _| window.zoom_window(),
         ));
@@ -230,7 +243,8 @@ fn render_custom_titlebar(
 
     controls = controls.child(win_btn(
         "zalux-win-close",
-        IconKind::Close,
+        WindowControlArea::Close,
+        glyph_close,
         true,
         |window, _| window.remove_window(),
     ));
@@ -246,14 +260,7 @@ fn render_custom_titlebar(
         .flex()
         .items_center()
         .justify_between()
-        .on_mouse_down(MouseButton::Left, |ev, window, _| {
-            if ev.click_count >= 2 {
-                window.zoom_window();
-            } else {
-                window.start_window_move();
-            }
-        })
-        .child(left_brand)
+        .child(left_brand.window_control_area(WindowControlArea::Drag))
         .child(center_drag)
         .child(controls)
         .into_any_element()
@@ -536,6 +543,18 @@ impl RootShell {
                     cx.notify();
                     return true;
                 }
+                if s.add_account_open {
+                    s.add_account_open = false;
+                    s.qr_image = None;
+                    s.qr_busy = false;
+                    cx.notify();
+                    return true;
+                }
+                if s.account_menu_open {
+                    s.account_menu_open = false;
+                    cx.notify();
+                    return true;
+                }
                 if s.show_info {
                     s.show_info = false;
                     cx.notify();
@@ -688,6 +707,20 @@ impl RootShell {
                 self.store.update(cx, |s, cx| {
                     s.rail_tab = target_tab;
                     s.search_open = false;
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // Mở/đóng nhanh Account Switcher (Ctrl+Shift+A)
+        if ctrl_or_cmd && shift && key.eq_ignore_ascii_case("a") {
+            if self.store.read(cx).logged_in {
+                let accounts_now = crate::api::list_accounts();
+                self.store.update(cx, |s, cx| {
+                    s.saved_accounts = accounts_now;
+                    s.account_menu_open = !s.account_menu_open;
                     cx.notify();
                 });
                 cx.stop_propagation();
@@ -1138,6 +1171,14 @@ impl Render for RootShell {
         // đồng thời vẫn cho phép popup cảm xúc & chi tiết cảm xúc chung ở tầng 65 nổi phía trên) ---
         if lightbox_open {
             root = root.child(gpui::deferred(lightbox::render_lightbox(&self.lightbox)).with_priority(55));
+        }
+
+        // --- Account Switcher Popover & Modal Thêm tài khoản ---
+        if let Some(sw) = accounts::render_account_switcher_overlay(&self.store, cx) {
+            root = root.child(gpui::deferred(sw).with_priority(62));
+        }
+        if let Some(add_m) = accounts::render_add_account_modal(&self.store, cx) {
+            root = root.child(gpui::deferred(add_m).with_priority(64));
         }
 
         // --- Toast thông báo ---

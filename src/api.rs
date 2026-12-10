@@ -50,6 +50,40 @@ pub fn current_session_gen() -> u64 {
     core().current_session_gen()
 }
 
+/// Một tài khoản đã đăng nhập lưu trong `accounts.json` phục vụ Account Switcher.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct SavedAccount {
+    pub uid: String,
+    pub name: String,
+    pub avatar: String,
+    pub last_active_ts: i64,
+}
+
+pub fn list_accounts() -> Vec<SavedAccount> {
+    core()
+        .list_accounts()
+        .into_iter()
+        .map(|a| SavedAccount {
+            uid: a.uid,
+            name: a.name,
+            avatar: a.avatar,
+            last_active_ts: a.last_active_ts,
+        })
+        .collect()
+}
+
+pub fn update_account_profile(uid: &str, name: &str, avatar: &str) {
+    core().update_account_profile(uid, name, avatar);
+}
+
+pub async fn switch_account(uid: &str) -> Result<Value, String> {
+    core().switch_account_session(uid).await
+}
+
+pub async fn start_add_account_qr() -> Result<Value, String> {
+    core().qr_start_add_account().await
+}
+
 pub fn take_events() -> Option<UnboundedReceiver<(String, Value)>> {
     shared().events.lock().ok()?.take()
 }

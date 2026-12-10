@@ -21,6 +21,158 @@ const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
 #[cfg(not(test))]
 const KEYRING_USER: &str = "session";
 const SESSION_FILE: &str = "session.json";
+const ACCOUNTS_INDEX_FILE: &str = "accounts.json";
+pub const MAX_SAVED_ACCOUNTS: usize = 5;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountEntry {
+    pub uid: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub last_active_ts: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct AccountsIndex {
+    #[serde(default)]
+    active_uid: Option<String>,
+    #[serde(default)]
+    accounts: Vec<AccountEntry>,
+}
+
+fn now_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn sanitize_uid_segment(uid: &str) -> Option<String> {
+    let clean = uid.trim();
+    if clean.is_empty()
+        || clean.len() > 64
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+pub fn account_session_path(data_dir: &Path, uid: &str) -> Option<PathBuf> {
+    let clean = sanitize_uid_segment(uid)?;
+    Some(data_dir.join("accounts").join(clean).join(SESSION_FILE))
+}
+
+fn accounts_index_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(ACCOUNTS_INDEX_FILE)
+}
+
+fn read_accounts_index(data_dir: &Path) -> AccountsIndex {
+    let path = accounts_index_path(data_dir);
+    let mut idx: AccountsIndex = std::fs::read(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_default();
+    // Lọc bản ghi rỗng hoặc không còn tệp phiên hợp lệ.
+    idx.accounts.retain(|a| !a.uid.trim().is_empty());
+    // Tự động migrate phiên đơn cũ ở `<data_dir>/session.json` sang `accounts/<uid>/session.json`.
+    if let Some(legacy) = read_session(data_dir) {
+        if let Some(acct_sess_path) = account_session_path(data_dir, &legacy.uid) {
+            if !acct_sess_path.is_file() {
+                let _ = write_session_to_path(&acct_sess_path, &legacy);
+            }
+        }
+        if !idx.accounts.iter().any(|a| a.uid == legacy.uid) {
+            idx.accounts.push(AccountEntry {
+                uid: legacy.uid.clone(),
+                name: String::new(),
+                avatar: String::new(),
+                last_active_ts: now_unix_ms(),
+            });
+            if idx.active_uid.is_none() {
+                idx.active_uid = Some(legacy.uid);
+            }
+            let _ = write_accounts_index(data_dir, &idx);
+        }
+    }
+    idx
+}
+
+fn write_accounts_index(data_dir: &Path, idx: &AccountsIndex) -> Result<(), String> {
+    use std::io::Write as _;
+    let path = accounts_index_path(data_dir);
+    let tmp = data_dir.join(format!("{ACCOUNTS_INDEX_FILE}.tmp"));
+    let raw = serde_json::to_vec_pretty(idx).map_err(|e| e.to_string())?;
+    let mut f = std::fs::File::create(&tmp).map_err(|e| format!("mở {}: {e}", tmp.display()))?;
+    f.write_all(&raw)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("ghi {}: {e}", tmp.display()))?;
+    drop(f);
+    std::fs::rename(&tmp, &path).map_err(|e| format!("đổi tên {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn upsert_account_in_index(
+    data_dir: &Path,
+    uid: &str,
+    name: Option<&str>,
+    avatar: Option<&str>,
+    set_active: bool,
+) -> Result<(), String> {
+    let clean = sanitize_uid_segment(uid).ok_or_else(|| "uid không hợp lệ".to_string())?;
+    let mut idx = read_accounts_index(data_dir);
+    let now = now_unix_ms();
+    if let Some(existing) = idx.accounts.iter_mut().find(|a| a.uid == clean) {
+        if let Some(n) = name.filter(|s| !s.trim().is_empty()) {
+            existing.name = n.trim().to_string();
+        }
+        if let Some(av) = avatar.filter(|s| !s.trim().is_empty()) {
+            existing.avatar = av.trim().to_string();
+        }
+        if set_active {
+            existing.last_active_ts = now;
+        }
+    } else {
+        if idx.accounts.len() >= MAX_SAVED_ACCOUNTS {
+            return Err(format!(
+                "Đã đạt tối đa {MAX_SAVED_ACCOUNTS} tài khoản trên cùng thiết bị"
+            ));
+        }
+        idx.accounts.push(AccountEntry {
+            uid: clean.clone(),
+            name: name.unwrap_or("").trim().to_string(),
+            avatar: avatar.unwrap_or("").trim().to_string(),
+            last_active_ts: now,
+        });
+    }
+    if set_active {
+        idx.active_uid = Some(clean);
+    }
+    write_accounts_index(data_dir, &idx)
+}
+
+fn remove_account_from_index(data_dir: &Path, uid: &str) -> Option<String> {
+    let mut idx = read_accounts_index(data_dir);
+    idx.accounts.retain(|a| a.uid != uid);
+    if idx.active_uid.as_deref() == Some(uid) {
+        idx.active_uid = idx
+            .accounts
+            .iter()
+            .max_by_key(|a| a.last_active_ts)
+            .map(|a| a.uid.clone());
+    }
+    let next = idx.active_uid.clone();
+    let _ = write_accounts_index(data_dir, &idx);
+    if let Some(p) = account_session_path(data_dir, uid) {
+        let _ = std::fs::remove_file(p);
+    }
+    next
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionFile {
@@ -84,8 +236,11 @@ pub(crate) fn peek_session_uid(data_dir: &Path) -> Option<String> {
 }
 
 fn read_session(data_dir: &Path) -> Option<SessionFile> {
-    let path = session_path(data_dir);
-    let raw = std::fs::read(&path).ok()?;
+    read_session_from_path(&session_path(data_dir))
+}
+
+fn read_session_from_path(path: &Path) -> Option<SessionFile> {
+    let raw = std::fs::read(path).ok()?;
     match serde_json::from_slice::<SessionFile>(&raw) {
         Ok(s) if !s.uid.is_empty() => Some(s),
         Ok(_) => None,
@@ -98,10 +253,19 @@ fn read_session(data_dir: &Path) -> Option<SessionFile> {
 }
 
 fn write_session(data_dir: &Path, sess: &SessionFile) -> Result<(), String> {
+    if let Some(acct_path) = account_session_path(data_dir, &sess.uid) {
+        let _ = write_session_to_path(&acct_path, sess);
+    }
+    write_session_to_path(&session_path(data_dir), sess)
+}
+
+fn write_session_to_path(path: &Path, sess: &SessionFile) -> Result<(), String> {
     use std::io::Write as _;
 
-    let path = session_path(data_dir);
-    let tmp = data_dir.join(format!("{SESSION_FILE}.tmp"));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
     let raw = serde_json::to_vec_pretty(sess).map_err(|e| e.to_string())?;
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).write(true).truncate(true);
@@ -128,7 +292,7 @@ fn write_session(data_dir: &Path, sess: &SessionFile) -> Result<(), String> {
         .and_then(|()| f.sync_all())
         .map_err(|e| format!("ghi {}: {e}", tmp.display()))?;
     drop(f);
-    std::fs::rename(&tmp, &path).map_err(|e| format!("đổi tên {}: {e}", path.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("đổi tên {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -374,6 +538,7 @@ impl AppCore {
                     // Vẫn dùng được trong RAM; chỉ mất phiên khi khởi động lại.
                     eprintln!("[session] không ghi được session.json: {e}");
                 }
+                let _ = upsert_account_in_index(&self.data_dir, &sess.uid, None, None, true);
 
                 {
                     if let Ok(mut ctx) = Self::lock(&self.ctx) {
@@ -674,6 +839,10 @@ impl AppCore {
                 let _ = std::fs::remove_file(self.data_dir.join(name));
             }
         }
+        let cur_uid = self.current_uid().or_else(|| self.db.current_owner_uid());
+        let next_uid = cur_uid
+            .as_deref()
+            .and_then(|u| remove_account_from_index(&self.data_dir, u));
         match std::fs::remove_file(session_path(&self.data_dir)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -683,7 +852,305 @@ impl AppCore {
         if wipe {
             self.emit("data-wiped", json!({}));
         }
+        // Nếu vẫn còn tài khoản khác đã lưu, tự động đồng bộ `session.json` gốc cho tài khoản kế tiếp.
+        if let Some(ref next) = next_uid {
+            if let Some(next_path) = account_session_path(&self.data_dir, next) {
+                if let Some(next_sess) = read_session_from_path(&next_path) {
+                    let _ = write_session_to_path(&session_path(&self.data_dir), &next_sess);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Danh sách các tài khoản đã đăng nhập trên máy (sắp xếp tài khoản mới dùng gần nhất trước).
+    pub fn list_accounts(&self) -> Vec<AccountEntry> {
+        let mut idx = read_accounts_index(&self.data_dir);
+        idx.accounts
+            .sort_by(|a, b| b.last_active_ts.cmp(&a.last_active_ts));
+        idx.accounts
+    }
+
+    /// Cập nhật tên & ảnh đại diện của tài khoản trong `accounts.json` để Account Switcher luôn sắc nét.
+    pub fn update_account_profile(&self, uid: &str, name: &str, avatar: &str) {
+        let _ = upsert_account_in_index(
+            &self.data_dir,
+            uid,
+            Some(name),
+            Some(avatar),
+            false,
+        );
+    }
+
+    /// Chuyển đổi tức thì sang một tài khoản đã đăng nhập (`accounts/<target_uid>/session.json`)
+    /// mà không cần quét QR lại; cô lập tuyệt đối bằng `bump_session_gen()` + `db.switch_account()`.
+    pub async fn switch_account_session(&self, target_uid: &str) -> Result<Value, String> {
+        let clean_uid = sanitize_uid_segment(target_uid)
+            .ok_or_else(|| "UID tài khoản không hợp lệ".to_string())?;
+        if self.current_uid().as_deref() == Some(clean_uid.as_str()) {
+            return Ok(json!({"logged_in": true, "uid": clean_uid, "unchanged": true}));
+        }
+
+        let data_dir = self.data_dir.clone();
+        let db = self.db.clone();
+        let uid_bg = clean_uid.clone();
+
+        // Dừng live WS & tăng session_gen TRƯỚC khi hoán đổi DB để chặn mọi tác vụ nền của tài khoản cũ.
+        self.stop_live();
+        crate::sync::reset_state(self);
+        self.bump_session_gen();
+        self.reset_account_caches();
+
+        let loaded = tokio::task::spawn_blocking(move || -> Result<(SessionFile, String, String), String> {
+            let sess_path = account_session_path(&data_dir, &uid_bg)
+                .ok_or_else(|| "Đường dẫn phiên không hợp lệ".to_string())?;
+            let sess = read_session_from_path(&sess_path)
+                .ok_or_else(|| "Không tìm thấy phiên đăng nhập của tài khoản này — vui lòng đăng nhập lại bằng QR".to_string())?;
+
+            let (secret, cookies) = if let Some(ref enc) = sess.encrypted_secrets {
+                let mk = crate::vault::load_or_create_master_key()
+                    .ok_or_else(|| "OS Keyring không khả dụng để giải mã phiên".to_string())?;
+                crate::vault::decrypt_session_secrets(&mk, &sess.uid, enc)?
+            } else {
+                let s = sess.secret_key.clone().unwrap_or_default();
+                let c = sess.cookies.clone();
+                (s, c)
+            };
+
+            if secret.is_empty() || cookies.is_empty() {
+                return Err("Phiên đăng nhập đã hết hạn hoặc thiếu thông tin".into());
+            }
+            db.switch_account(&data_dir, &sess.uid)?;
+            let _ = write_session_to_path(&session_path(&data_dir), &sess);
+            let _ = upsert_account_in_index(&data_dir, &sess.uid, None, None, true);
+            Ok((sess, secret, cookies))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let (sess, secret, cookies) = loaded;
+        {
+            let mut ctx = Self::lock(&self.ctx)?;
+            ctx.uid = Some(sess.uid.clone());
+            ctx.secret_key = Some(secret);
+            ctx.imei = sess.imei.clone();
+        }
+        if let Ok(mut c) = Self::lock(&self.cookies) {
+            *c = cookies.clone();
+        }
+        if let Ok(mut sm) = Self::lock(&self.service_map) {
+            *sm = sess.service_map.clone();
+        }
+        if let Ok(mut ws) = Self::lock(&self.zpw_ws) {
+            *ws = sess.zpw_ws.clone();
+        }
+        zalo_core::webqr::seed_cookie_string(&cookies);
+
+        let core_arc = Arc::new(self.clone());
+        crate::live::start(Arc::clone(&core_arc));
+        tokio::spawn(async move {
+            if matches!(core_arc.validate_session().await, Some(false)) {
+                core_arc.force_logout();
+            }
+        });
+        Ok(json!({"logged_in": true, "uid": sess.uid}))
+    }
+
+    /// Tạo mã QR để **thêm tài khoản mới** mà KHÔNG xóa phiên hiện tại.
+    /// Nếu người dùng bấm Hủy, tài khoản đang mở vẫn hoạt động bình thường.
+    pub async fn qr_start_add_account(&self) -> Result<Value, String> {
+        let idx = read_accounts_index(&self.data_dir);
+        if idx.accounts.len() >= MAX_SAVED_ACCOUNTS {
+            return Err(format!(
+                "Đã đạt giới hạn tối đa {MAX_SAVED_ACCOUNTS} tài khoản"
+            ));
+        }
+        // Dùng HttpClient mới độc lập cho luồng QR để không làm hỏng phiên hiện tại nếu hủy.
+        let client = HttpClient::builder()
+            .cookie_store(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        let mut work_ctx = create_pc_context(None);
+        work_ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
+
+        self.set_cancel(false);
+        let generation = self.next_qr_generation();
+        self.set_last_status(json!({"state": "starting"}));
+
+        let begun = qr::request_qr(&client, &mut work_ctx)
+            .await
+            .map_err(|e| e.to_string())?;
+        self.emit_status(json!({
+            "state": "waiting",
+            "image": begun.qr_image_b64,
+        }));
+
+        let core = self.clone();
+        let scan_url = begun.scan_url.clone();
+        let confirm_url = begun.confirm_url.clone();
+        let timeout_secs = begun.timeout_secs.max(60) as u64;
+        let interval_secs = begun.retry_secs.max(2) as u64;
+        tokio::spawn(async move {
+            core.run_add_account_qr_poll(
+                client,
+                work_ctx,
+                scan_url,
+                confirm_url,
+                timeout_secs,
+                interval_secs,
+                generation,
+            )
+            .await;
+        });
+
+        Ok(json!({
+            "image": begun.qr_image_b64,
+            "timeout": begun.timeout_secs,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_add_account_qr_poll(
+        self,
+        client: HttpClient,
+        mut work_ctx: zalo_core::context::Context,
+        scan_url: String,
+        confirm_url: String,
+        timeout_secs: u64,
+        interval_secs: u64,
+        generation: u64,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(60));
+        loop {
+            if generation != self.current_qr_generation() || self.cancel_flag() {
+                self.emit_status(json!({"state": "cancelled"}));
+                return;
+            }
+            if Instant::now() > deadline {
+                self.emit_status(json!({"state": "expired"}));
+                return;
+            }
+            match qr::poll_scan(&client, &scan_url).await {
+                Ok(qr::QrStatus::Waiting) => {}
+                Ok(qr::QrStatus::Scanned { avatar, name }) => {
+                    self.emit_status(json!({
+                        "state": "scanned",
+                        "avatar": avatar,
+                        "name": name,
+                    }));
+                    break;
+                }
+                Ok(qr::QrStatus::Expired) => {
+                    self.emit_status(json!({"state": "expired"}));
+                    return;
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_secs(interval_secs.max(2))).await;
+        }
+
+        let confirm_deadline = deadline + Duration::from_secs(60);
+        let confirm_data = loop {
+            if generation != self.current_qr_generation() || self.cancel_flag() {
+                self.emit_status(json!({"state": "cancelled"}));
+                return;
+            }
+            if Instant::now() > confirm_deadline {
+                self.emit_status(json!({"state": "expired"}));
+                return;
+            }
+            match qr::poll_confirm(&client, &confirm_url).await {
+                Ok(qr::QrStatus::Confirmed(data)) => break data,
+                Ok(qr::QrStatus::Expired) => {
+                    self.emit_status(json!({"state": "expired"}));
+                    return;
+                }
+                _ => {}
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        };
+
+        self.emit_status(json!({"state": "confirmed"}));
+        match qr::complete_login(&client, &mut work_ctx).await {
+            Ok(sess) => {
+                self.stop_live();
+                self.bump_session_gen();
+                if let Err(e) = self.db.switch_account(&self.data_dir, &sess.uid) {
+                    self.emit_status(json!({"state": "error", "message": e}));
+                    return;
+                }
+                let cookies = zalo_core::webqr::cookie_header();
+                self.reset_account_caches();
+                zalo_core::webqr::seed_cookie_string(&cookies);
+                crate::sync::reset_state(&self);
+
+                let encrypted_secrets = crate::vault::load_or_create_master_key().and_then(|mk| {
+                    crate::vault::encrypt_session_secrets(&mk, &sess.uid, &sess.secret_key, &cookies)
+                        .ok()
+                });
+                let sealed = encrypted_secrets.is_some();
+                let file = SessionFile {
+                    uid: sess.uid.clone(),
+                    encrypted_secrets,
+                    secret_key: if sealed { None } else { Some(sess.secret_key.clone()) },
+                    imei: Some(if sess.imei.is_empty() {
+                        work_ctx.imei.clone().unwrap_or_default()
+                    } else {
+                        sess.imei.clone()
+                    }),
+                    cookies: if sealed { String::new() } else { cookies.clone() },
+                    service_map: sess.service_map.clone(),
+                    zpw_ws: sess.zpw_ws.clone(),
+                };
+                let _ = write_session(&self.data_dir, &file);
+                let _ = upsert_account_in_index(&self.data_dir, &sess.uid, None, None, true);
+
+                if let Ok(mut ctx) = Self::lock(&self.ctx) {
+                    *ctx = work_ctx;
+                    ctx.uid = Some(sess.uid.clone());
+                    ctx.secret_key = Some(sess.secret_key.clone());
+                    ctx.imei = file.imei.clone();
+                }
+                if let Ok(mut c) = Self::lock(&self.cookies) {
+                    *c = cookies;
+                }
+                if let Ok(mut sm) = Self::lock(&self.service_map) {
+                    *sm = sess.service_map.clone();
+                }
+                if let Ok(mut ws) = Self::lock(&self.zpw_ws) {
+                    *ws = sess.zpw_ws.clone();
+                }
+
+                let sync_intent = qr::detect_mobile_sync_intent(&confirm_data, &sess.raw_login_info);
+                let fresh_db = self.db.setting("initial_sync_done").is_none()
+                    && self.db.message_count() == 0;
+                let auto_sync = match sync_intent.enabled {
+                    Some(true) => true,
+                    Some(false) => {
+                        self.db.set_setting("initial_sync_done", "skipped");
+                        false
+                    }
+                    None => fresh_db,
+                };
+                self.emit(
+                    "qr-done",
+                    json!({"uid": sess.uid, "ws": sess.zpw_ws, "auto_sync": auto_sync}),
+                );
+                let core_arc = Arc::new(self.clone());
+                crate::live::start(core_arc.clone());
+                if auto_sync {
+                    crate::sync::spawn_initial_sync(
+                        core_arc,
+                        sess.uid.clone(),
+                        0,
+                        sync_intent.temp_key,
+                    );
+                }
+            }
+            Err(e) => {
+                self.emit_status(json!({"state": "error", "message": e.to_string()}));
+            }
+        }
     }
 
     fn emit_status(&self, value: Value) {

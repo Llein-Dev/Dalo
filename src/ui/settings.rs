@@ -2595,6 +2595,11 @@ impl SettingsModalView {
                 pal,
             ))
             .child(kbd_chip("Ctrl+1..4", t(lang, "Chuyển tab", "Switch tabs"), pal))
+            .child(kbd_chip(
+                "Ctrl+Shift+A",
+                t(lang, "Chuyển tài khoản", "Switch account"),
+                pal,
+            ))
             .child(kbd_chip("Ctrl+,", t(lang, "Thiết lập", "Settings"), pal))
             .child(kbd_chip(
                 "Ctrl+V",

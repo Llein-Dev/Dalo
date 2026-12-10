@@ -33,6 +33,10 @@ pub struct AppStore {
     pub qr_busy: bool,
     pub qr_name: String,
     pub qr_avatar: String,
+    pub saved_accounts: Vec<api::SavedAccount>,
+    pub account_menu_open: bool,
+    pub add_account_open: bool,
+    pub switching_account: bool,
 
     // --- Hội thoại & Tin nhắn ---
     pub threads: Vec<api::Thread>,
@@ -270,6 +274,10 @@ impl AppStore {
             qr_busy: false,
             qr_name: String::new(),
             qr_avatar: String::new(),
+            saved_accounts: api::list_accounts(),
+            account_menu_open: false,
+            add_account_open: false,
+            switching_account: false,
             threads: Vec::new(),
             active: None,
             messages: Vec::new(),

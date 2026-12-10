@@ -43,7 +43,7 @@ fn reset_last_sync_reload() {
     }
 }
 
-fn clear_all_static_ui_caches() {
+pub(crate) fn clear_all_static_ui_caches() {
     crate::ui::rich::clear_link_cache();
     crate::ui::info::clear_person_cache();
     crate::ui::bubbles::clear_bubble_static_caches();
@@ -618,6 +618,10 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         s.qr_msg.clear();
         s.qr_err = false;
         s.qr_busy = false;
+        s.add_account_open = false;
+        s.account_menu_open = false;
+        s.switching_account = false;
+        s.saved_accounts = api::list_accounts();
         s.me = api::MeProfile {
             name: qr_name,
             avatar: qr_avatar,
