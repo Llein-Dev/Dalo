@@ -3148,6 +3148,18 @@ fn message_content(
         if action_low == "zinstant.bankcard" {
             return Some("[Tài khoản ngân hàng]".to_string());
         }
+        let raw_title = o.get("title").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+        if action_low.contains("call")
+            || raw_title.eq_ignore_ascii_case("sendBubbleMessage")
+            || raw_title.eq_ignore_ascii_case("sendGroupCallMessage")
+        {
+            return non_empty("description")
+                .filter(|d| {
+                    !d.eq_ignore_ascii_case("sendBubbleMessage")
+                        && !d.eq_ignore_ascii_case("sendGroupCallMessage")
+                })
+                .or_else(|| Some("[Cuộc gọi]".to_string()));
+        }
         if is_rtf {
             non_empty("title").or_else(|| non_empty("description"))
         } else {

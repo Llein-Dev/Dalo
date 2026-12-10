@@ -342,7 +342,28 @@ pub fn decode_content(content: &str) -> Option<Value> {
     let root = parse_jsonish(content)?;
     let root = deep_decode(&root);
     match root {
-        Value::Object(_) => Some(root),
+        Value::Object(mut map) => {
+            // Giải cứu các dòng OA cũ lỡ bị bọc dưới `{"text": "[{...},{...}]"}` hoặc `{"text": "{...}"}`:
+            if map.get("attaches").is_none() && map.get("title").is_none() {
+                match map.get("text").cloned() {
+                    Some(Value::Array(items)) if !items.is_empty() => {
+                        if let Some(first) = items.first().and_then(Value::as_object) {
+                            for (k, v) in first {
+                                map.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                        map.insert("attaches".to_string(), Value::Array(items));
+                    }
+                    Some(Value::Object(inner)) if !inner.is_empty() => {
+                        for (k, v) in inner {
+                            map.entry(k).or_insert(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(Value::Object(map))
+        }
         Value::Array(items) if !items.is_empty() => {
             let mut map = items
                 .first()
@@ -407,16 +428,22 @@ fn decode_zinstant_data_blob(zin_data: &Value) -> Value {
         .unwrap_or(Value::Null)
 }
 
-fn as_str(v: Option<&Value>) -> Option<&str> {
-    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+fn is_null_placeholder(s: &str) -> bool {
+    s.eq_ignore_ascii_case("null") || s.eq_ignore_ascii_case("undefined")
 }
 
-/// String từ giá trị JSON (accept number/bool nhỏ, bỏ qua cấu trúc).
+fn as_str(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_null_placeholder(s))
+}
+
+/// String từ giá trị JSON (accept number/bool nhỏ, bỏ qua cấu trúc và chuỗi `"null"`/`"undefined"`).
 fn as_scalar(v: Option<&Value>) -> Option<String> {
     match v? {
         Value::String(s) => {
             let t = s.trim();
-            (!t.is_empty()).then(|| t.to_string())
+            (!t.is_empty() && !is_null_placeholder(t)).then(|| t.to_string())
         }
         Value::Number(n) => Some(n.to_string()),
         Value::Bool(b) => Some(b.to_string()),
@@ -803,9 +830,20 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
         .unwrap_or(Value::Null);
 
     let action = field(&[&root], &["action"]).unwrap_or_default();
-    if action.eq_ignore_ascii_case("rtf") {
-        // Tin định dạng văn bản RTF (`action: "rtf"` + `params.styles`) render bằng `rtf::parse_rtf`,
-        // KHÔNG để rơi vào OA RichCard làm mất màu sắc/in đậm/xuống dòng.
+    let action_low = action.to_ascii_lowercase();
+    let root_title_low = field(&[&root], &["title"])
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if action_low == "rtf"
+        || action_low.contains("call")
+        || root_title_low == "sendbubblemessage"
+        || root_title_low == "sendgroupcallmessage"
+    {
+        // Tin định dạng văn bản RTF (`action: "rtf"`) và nhật ký cuộc gọi 1:1 / nhóm
+        // (`recommened.calltime`, `recommened.misscall`, `recommened.groupcall`,
+        // `sendBubbleMessage`, `sendGroupCallMessage`) có renderer chuyên biệt,
+        // KHÔNG để rơi vào OA RichCard.
         return None;
     }
     let att_type = field(&[&root], &["attType"]).unwrap_or_default();
@@ -813,8 +851,20 @@ pub fn rich_from_content(msg_type: &str, content: &str) -> Option<RichMessage> {
         || msg_type == "msginfo.actionlist";
     let is_webcontent = matches!(
         msg_type.as_str(),
-        "chat.webcontent" | "chat.webcontent.v2" | "webchat" | "chat.list.action" | "chat.ecard"
-    );
+        "chat.webcontent"
+            | "chat.webcontent.v2"
+            | "webchat"
+            | "chat.list.action"
+            | "chat.list"
+            | "chat.ecard"
+            | "15"
+            | "24"
+            | "52"
+            | "53"
+            | "61"
+    ) || msg_type.starts_with("chat.list.")
+        || msg_type.starts_with("chat.oa")
+        || msg_type.starts_with("oa.");
 
     let mut rich = RichMessage::default();
 

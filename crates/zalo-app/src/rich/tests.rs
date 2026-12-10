@@ -1272,3 +1272,42 @@ fn rich_from_content_decodes_zns_sections_long_chau_and_mbbank() {
     assert_eq!(cta_btns[1].1, "https://mbbank.com.vn/presale");
     assert!(cta_btns[1].2.starts_with("zns.secondary"));
 }
+
+#[test]
+fn rich_from_content_strips_literal_null_and_rescues_wrapped_oa_array() {
+    let arr = json!([
+        {
+            "title": "+20% Viettel - Thứ Năm may mắn, nạp thẻ liền tay!",
+            "description": "Tặng 20% giá trị thẻ nạp trong ngày khuyến mại.",
+            "href": "https://oa.zalo.me/viettel/promo",
+            "thumb": "https://cdn.zadn.vn/viettel-banner.jpg"
+        },
+        {
+            "title": "Nạp ngay trên Zalo",
+            "description": "null",
+            "href": "https://oa.zalo.me/viettel/topup",
+            "thumb": "https://cdn.zadn.vn/topup-icon.png"
+        }
+    ]);
+    // 1. Dạng mảng OA chuẩn có `"description": "null"` ở thẻ con.
+    let r1 = rich_from_content("chat.list.action", &arr.to_string()).expect("OA array");
+    assert_eq!(r1.title, "+20% Viettel - Thứ Năm may mắn, nạp thẻ liền tay!");
+    assert_eq!(r1.banner, "https://cdn.zadn.vn/viettel-banner.jpg");
+    let sub = r1
+        .cards
+        .iter()
+        .find(|c| c.title == "Nạp ngay trên Zalo")
+        .expect("sub-card Nạp ngay trên Zalo");
+    assert!(
+        sub.description.is_empty(),
+        "chuỗi 'null' phải bị lọc sạch: {:?}",
+        sub.description
+    );
+
+    // 2. Dạng dòng cũ lỡ bị `embed_meta_in_content` bọc dưới `{"text": "[...]"}`.
+    let wrapped = json!({ "text": arr.to_string() }).to_string();
+    let r2 = rich_from_content("chat.list.action", &wrapped).expect("rescued wrapped OA array");
+    assert_eq!(r2.title, "+20% Viettel - Thứ Năm may mắn, nạp thẻ liền tay!");
+    assert_eq!(r2.banner, "https://cdn.zadn.vn/viettel-banner.jpg");
+    assert!(r2.cards.iter().any(|c| c.title == "Nạp ngay trên Zalo" && c.description.is_empty()));
+}

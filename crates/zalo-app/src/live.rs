@@ -912,11 +912,14 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             let to = s("idTo");
             let msg_type = s("msgType");
             let mentions_val = crate::chat::extract_mentions_from_msg(m);
-            let content_json = crate::chat::embed_meta_in_content(
-                m.get("content"),
-                m.get("quote"),
-                m.get("propertyExt"),
-                mentions_val.as_ref(),
+            let content_json = crate::chat::embed_oa_extras_in_content(
+                crate::chat::embed_meta_in_content(
+                    m.get("content"),
+                    m.get("quote"),
+                    m.get("propertyExt"),
+                    mentions_val.as_ref(),
+                ),
+                m,
             );
             // `chat.delete` = hoạt động xoá: xoá target trong DB local và
             // không lưu/không hiện dòng notice như một bubble. Xử lý trước
@@ -1069,11 +1072,10 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 core.db.remember_conversation(&thread, "", "", "group");
                 core.db.merge_group_ids(std::slice::from_ref(&thread));
             }
-            let mut text = match m.get("content") {
-                Some(Value::String(t)) => t.clone(),
-                Some(Value::Object(o)) => crate::chat::object_content_text(o, &msg_type),
-                _ => media_label(&msg_type).to_string(),
-            };
+            let mut text = crate::chat::content_value_text(m.get("content"), &msg_type);
+            if text.is_empty() {
+                text = media_label(&msg_type).to_string();
+            }
             if should_decode_text(&msg_type, &content_json, &text) {
                 if let Some(decoded) = decode_action_text(&msg_type, &content_json, &text) {
                     if !decoded.trim().is_empty() {

@@ -1504,8 +1504,23 @@ pub fn message_from_row(v: &Value) -> Message {
         None
     } else {
         match kind.as_str() {
-            "chat.webcontent" | "chat.webcontent.v2" | "webchat" | "chat.list.action"
-            | "msginfo.actionlist" | "chat.ecard" | "chat.recommended" => {
+            "chat.webcontent"
+            | "chat.webcontent.v2"
+            | "webchat"
+            | "chat.list.action"
+            | "chat.list"
+            | "msginfo.actionlist"
+            | "chat.ecard"
+            | "chat.recommended"
+            | "15"
+            | "24"
+            | "52"
+            | "53"
+            | "61" => zalo_app::rich::rich_from_content(&kind, &content),
+            k if k.starts_with("chat.list.")
+                || k.starts_with("chat.oa")
+                || k.starts_with("oa.") =>
+            {
                 zalo_app::rich::rich_from_content(&kind, &content)
             }
             _ => None,
@@ -1751,24 +1766,43 @@ pub fn message_from_row(v: &Value) -> Message {
         }
         "chat.recommended" | "chat.link" | "chat.webcontent" | "chat.contact" | "chat.vcard" => {
             let action = str_of(&c, "action");
+            let action_low = action.to_ascii_lowercase();
+            let raw_title = str_of(&c, "title");
             let params = match c.get("params") {
                 Some(Value::String(s)) => parse_jsonish(s),
                 Some(v @ Value::Object(_)) => v.clone(),
                 _ => Value::Null,
             };
-            if action.to_lowercase().contains("call") {
+            let is_call_msg = action_low.contains("call")
+                || raw_title.eq_ignore_ascii_case("sendBubbleMessage")
+                || raw_title.eq_ignore_ascii_case("sendGroupCallMessage")
+                || (kind == "chat.recommended"
+                    && (params.get("calltype").is_some()
+                        || params.get("callType").is_some()
+                        || params.get("callId").is_some()
+                        || params.get("call_id").is_some()));
+            if is_call_msg {
                 let ct = params
                     .get("calltype")
                     .or_else(|| params.get("callType"))
                     .or_else(|| params.get("type"))
                     .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
                     .unwrap_or(0);
-                let is_group_action = action.to_ascii_lowercase().contains("groupcall");
+                let is_group_action = action_low.contains("groupcall")
+                    || raw_title.eq_ignore_ascii_case("sendGroupCallMessage")
+                    || params.get("groupId").is_some();
                 let is_video = matches!(ct, 1 | 3 | 6);
-                let detail = if is_video {
-                    format!("{action}|video")
-                } else {
+                let base_action = if !action.is_empty() {
                     action
+                } else if is_group_action {
+                    "recommened.groupcall".to_string()
+                } else {
+                    "recommened.calltime".to_string()
+                };
+                let detail = if is_video {
+                    format!("{base_action}|video")
+                } else {
+                    base_action
                 };
                 let title = if is_group_action {
                     if is_video {
@@ -1785,6 +1819,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 } else {
                     text.clone()
                 };
+                rich = None;
                 attachment = Some(Attachment {
                     kind: "call".into(),
                     url: String::new(),
@@ -8598,10 +8633,48 @@ mod tests {
         let m_call = row(
             "chat.recommended",
             "0:43",
-            r#"{"action":"recommened.calltime","params":"{\"calltype\":0,\"duration\":43}"}"#,
+            r#"{"action":"recommened.calltime","title":"sendBubbleMessage","params":"{\"calltype\":0,\"duration\":43}"}"#,
+        );
+        assert!(
+            m_call.rich.is_none(),
+            "cuộc gọi 1:1 không được bị RichCard chiếm chỗ"
         );
         assert_eq!(m_call.attachment.as_ref().unwrap().kind, "call");
         assert_eq!(preview_text(&m_call), "Cuộc gọi thoại");
+
+        let m_miss = row(
+            "chat.recommended",
+            "Cuộc gọi nhỡ",
+            r#"{"action":"recommened.misscall","title":"sendBubbleMessage","params":"{\"calltype\":1,\"duration\":0}"}"#,
+        );
+        assert!(
+            m_miss.rich.is_none(),
+            "cuộc gọi nhỡ không được bị RichCard chiếm chỗ"
+        );
+        assert_eq!(m_miss.attachment.as_ref().unwrap().kind, "call");
+
+        let m_gcall = row(
+            "chat.recommended",
+            "[Cuộc gọi]",
+            r#"{"action":"recommened.groupcall","title":"sendGroupCallMessage","description":"Cuộc gọi video nhóm","params":"{\"callId\":1448727589,\"type\":1,\"duration\":45}"}"#,
+        );
+        assert!(
+            m_gcall.rich.is_none(),
+            "cuộc gọi nhóm không được bị RichCard chiếm chỗ"
+        );
+        assert_eq!(m_gcall.attachment.as_ref().unwrap().kind, "call");
+        assert!(m_gcall.attachment.as_ref().unwrap().detail.contains("groupcall"));
+
+        let m_live_bubble = row(
+            "chat.recommended",
+            "Cuộc gọi",
+            r#"{"title":"sendBubbleMessage","description":"Cuộc gọi","params":"{\"calltype\":0,\"duration\":12}"}"#,
+        );
+        assert!(
+            m_live_bubble.rich.is_none(),
+            "sendBubbleMessage không có action vẫn phải render call bubble"
+        );
+        assert_eq!(m_live_bubble.attachment.as_ref().unwrap().kind, "call");
 
         // 5. chat.list.action
         let m = row("chat.list.action", "Đăng nhập Zalo thành công", r#"{"action":"action.open.logindevices"}"#);

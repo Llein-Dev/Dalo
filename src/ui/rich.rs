@@ -592,10 +592,13 @@ pub fn render_rich_card(
         }
     }
 
-    // Phụ đề
-    if !view.subtitle.is_empty()
-        && view.subtitle.trim().to_lowercase() != title_norm
-        && view.subtitle.trim().to_lowercase() != first_block_plain
+    // Phụ đề (lọc bỏ giá trị giữ chỗ "null" / "undefined")
+    let sub_clean = view.subtitle.trim();
+    if !sub_clean.is_empty()
+        && !sub_clean.eq_ignore_ascii_case("null")
+        && !sub_clean.eq_ignore_ascii_case("undefined")
+        && sub_clean.to_lowercase() != title_norm
+        && sub_clean.to_lowercase() != first_block_plain
     {
         let sub_el = div()
             .text_size(px(12.5))
@@ -695,13 +698,17 @@ pub fn render_rich_card(
                     .child(c.title.clone()),
             );
         }
-        if !c.description.is_empty() {
+        let card_desc = c.description.trim();
+        if !card_desc.is_empty()
+            && !card_desc.eq_ignore_ascii_case("null")
+            && !card_desc.eq_ignore_ascii_case("undefined")
+        {
             meta = meta.child(
                 div()
                     .text_size(px(11.5))
                     .line_height(px(16.0))
                     .text_color(pal.muted)
-                    .child(c.description.clone()),
+                    .child(card_desc.to_string()),
             );
         }
         mini = mini.child(meta);

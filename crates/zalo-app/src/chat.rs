@@ -7210,7 +7210,7 @@ pub(crate) fn extract_mentions_from_msg(m: &Value) -> Option<Value> {
 
 /// Gộp `quote`, `propertyExt`, và `mentions` cấp ngoài của Zalo server vào chuỗi `content` JSON
 /// để SQLite và UI (`bubbles::quote_of`, `rtf::parse_rtf`, mention highlight) luôn thấy đủ
-/// kể cả khi `content` gốc là chuỗi plain text.
+/// kể cả khi `content` gốc là chuỗi plain text hoặc mảng OA (`chat.list.action`).
 pub(crate) fn embed_meta_in_content(
     content: Option<&Value>,
     quote: Option<&Value>,
@@ -7243,19 +7243,32 @@ pub(crate) fn embed_meta_in_content(
         };
     }
 
+    let array_to_map = |items: Vec<Value>| -> serde_json::Map<String, Value> {
+        let mut m = items
+            .first()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if !items.is_empty() {
+            m.insert("attaches".to_string(), Value::Array(items));
+        }
+        m
+    };
+
     let mut map = match content {
         Some(Value::Object(o)) => o.clone(),
-        Some(Value::String(s)) => {
-            if let Ok(Value::Object(o)) = serde_json::from_str::<Value>(s.trim()) {
-                o
-            } else {
+        Some(Value::Array(items)) => array_to_map(items.clone()),
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(s.trim()) {
+            Ok(Value::Object(o)) => o,
+            Ok(Value::Array(items)) => array_to_map(items),
+            _ => {
                 let mut m = serde_json::Map::new();
                 if !s.is_empty() {
                     m.insert("text".into(), Value::String(s.clone()));
                 }
                 m
             }
-        }
+        },
         _ => serde_json::Map::new(),
     };
     if let Some(q) = valid_quote {
@@ -7272,6 +7285,115 @@ pub(crate) fn embed_meta_in_content(
         map.entry("mentions".to_string()).or_insert(ms);
     }
     Value::Object(map).to_string()
+}
+
+/// Bảo toàn các trường cấu trúc OA (`attaches`, `params`, `extraData`, `zinstantData`, `zinstantMsg`,
+/// `extInfo`, `remains`, `extra`) khi server gửi ở cấp ngoài của object tin nhắn `m` thay vì bên trong `content`.
+pub(crate) fn embed_oa_extras_in_content(base: String, m: &Value) -> String {
+    const OA_KEYS: [&str; 8] = [
+        "attaches",
+        "params",
+        "extraData",
+        "zinstantData",
+        "zinstantMsg",
+        "extInfo",
+        "remains",
+        "extra",
+    ];
+    let has_extra = OA_KEYS.iter().any(|k| {
+        m.get(*k).is_some_and(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+            _ => true,
+        })
+    });
+    if !has_extra {
+        return base;
+    }
+    let mut map = match serde_json::from_str::<Value>(base.trim()) {
+        Ok(Value::Object(o)) => o,
+        Ok(Value::Array(items)) => {
+            let mut m0 = items
+                .first()
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if !items.is_empty() {
+                m0.insert("attaches".to_string(), Value::Array(items));
+            }
+            m0
+        }
+        _ => {
+            let mut m0 = serde_json::Map::new();
+            if !base.trim().is_empty() {
+                m0.insert("text".to_string(), Value::String(base.clone()));
+            }
+            m0
+        }
+    };
+    for k in OA_KEYS {
+        if let Some(v) = m.get(k) {
+            let usable = match v {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => !o.is_empty(),
+                _ => true,
+            };
+            if usable {
+                map.entry(k.to_string()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    // Nếu có `attaches[0]` dạng object mà top-level chưa có title/description/thumb/href -> nâng lên.
+    if let Some(first) = map
+        .get("attaches")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_object)
+        .cloned()
+    {
+        for k in ["title", "description", "thumb", "href", "action", "params"] {
+            if let Some(v) = first.get(k) {
+                if !v.is_null() && v.as_str().map(|s| !s.trim().is_empty()).unwrap_or(true) {
+                    map.entry(k.to_string()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// Rút văn bản hiển thị an toàn từ trường `content` bất kể là String, Object hay Array (OA broadcast).
+pub(crate) fn content_value_text(content: Option<&Value>, msg_type: &str) -> String {
+    match content {
+        Some(Value::Object(o)) => object_content_text(o, msg_type),
+        Some(Value::Array(items)) => items
+            .first()
+            .and_then(Value::as_object)
+            .map(|o| object_content_text(o, msg_type))
+            .unwrap_or_else(|| media_label(msg_type).to_string()),
+        Some(Value::String(t)) => {
+            let trimmed = t.trim();
+            if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    match parsed {
+                        Value::Object(o) => return object_content_text(&o, msg_type),
+                        Value::Array(items) => {
+                            if let Some(o) = items.first().and_then(Value::as_object) {
+                                return object_content_text(o, msg_type);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            t.clone()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Chuẩn hoá danh sách thread ID đang bị tắt thông báo (active mute) từ phản hồi
@@ -7429,6 +7551,19 @@ pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: 
     }
     if action.eq_ignore_ascii_case("zinstant.bankcard") {
         return "[Tài khoản ngân hàng]".to_string();
+    }
+    let action_low = action.to_ascii_lowercase();
+    let raw_title = o.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let is_call = action_low.contains("call")
+        || raw_title.eq_ignore_ascii_case("sendBubbleMessage")
+        || raw_title.eq_ignore_ascii_case("sendGroupCallMessage");
+    if is_call {
+        return non_empty("description")
+            .filter(|d| {
+                !d.eq_ignore_ascii_case("sendBubbleMessage")
+                    && !d.eq_ignore_ascii_case("sendGroupCallMessage")
+            })
+            .unwrap_or_else(|| "[Cuộc gọi]".to_string());
     }
     let found = if is_rtf {
         non_empty("title").or_else(|| non_empty("description"))
@@ -8359,17 +8494,16 @@ fn ingest_preload_messages_blocking(
         }
         let msg_type = s("msgType");
         let mentions_val = extract_mentions_from_msg(m);
-        let content = embed_meta_in_content(
-            m.get("content"),
-            m.get("quote"),
-            m.get("propertyExt"),
-            mentions_val.as_ref(),
+        let content = embed_oa_extras_in_content(
+            embed_meta_in_content(
+                m.get("content"),
+                m.get("quote"),
+                m.get("propertyExt"),
+                mentions_val.as_ref(),
+            ),
+            m,
         );
-        let mut text = match m.get("content") {
-            Some(Value::String(t)) => t.clone(),
-            Some(Value::Object(o)) => object_content_text(o, &msg_type),
-            _ => String::new(),
-        };
+        let mut text = content_value_text(m.get("content"), &msg_type);
         if should_decode_text(&msg_type, &content, &text) {
             if let Some(decoded) = decode_action_text(&msg_type, &content, &text) {
                 if !decoded.trim().is_empty() {
@@ -11932,6 +12066,48 @@ mod live_debug_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embed_meta_and_oa_extras_preserve_array_broadcast_with_property_ext() {
+        let oa_arr = json!([
+            {
+                "title": "+20% Viettel - Thứ Năm may mắn",
+                "description": "Tặng 20% giá trị thẻ nạp",
+                "thumb": "https://cdn.zadn.vn/vt.jpg",
+                "href": "https://oa.zalo.me/vt"
+            },
+            {
+                "title": "Nạp ngay trên Zalo",
+                "description": "null",
+                "thumb": "https://cdn.zadn.vn/topup.png",
+                "href": "https://oa.zalo.me/topup"
+            }
+        ]);
+        let prop = json!({ "type": 0, "subType": 0 });
+        // 1. content là Value::Array kèm propertyExt.
+        let out_arr = embed_meta_in_content(Some(&oa_arr), None, Some(&prop), None);
+        let parsed: Value = serde_json::from_str(&out_arr).expect("valid json");
+        assert_eq!(parsed["title"], "+20% Viettel - Thứ Năm may mắn");
+        assert_eq!(parsed["thumb"], "https://cdn.zadn.vn/vt.jpg");
+        assert_eq!(parsed["attaches"].as_array().unwrap().len(), 2);
+
+        // 2. content là chuỗi JSON array kèm propertyExt.
+        let arr_str = Value::String(oa_arr.to_string());
+        let out_str = embed_meta_in_content(Some(&arr_str), None, Some(&prop), None);
+        let parsed2: Value = serde_json::from_str(&out_str).expect("valid json");
+        assert_eq!(parsed2["attaches"].as_array().unwrap().len(), 2);
+        assert_eq!(content_value_text(Some(&oa_arr), "chat.list.action"), "Tặng 20% giá trị thẻ nạp");
+
+        // 3. content là plain text nhưng `m` mang `attaches` cấp ngoài.
+        let msg_top = json!({
+            "content": "+20% Viettel - Thứ Năm may mắn",
+            "attaches": oa_arr
+        });
+        let merged = embed_oa_extras_in_content("+20% Viettel - Thứ Năm may mắn".into(), &msg_top);
+        let p3: Value = serde_json::from_str(&merged).expect("valid json");
+        assert_eq!(p3["thumb"], "https://cdn.zadn.vn/vt.jpg");
+        assert_eq!(p3["attaches"].as_array().unwrap().len(), 2);
     }
 
     #[tokio::test]
