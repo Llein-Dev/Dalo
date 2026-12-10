@@ -1626,23 +1626,17 @@ pub fn render_message_row(
 
             if is_media_only {
                 bubble_box = bubble_box
-                    .rounded(px(14.0))
+                    .rounded(px(12.0))
                     .overflow_hidden()
                     .border_1()
-                    .border_color(bubble_border);
-                if is_flashing {
-                    bubble_box = bubble_box.border_2().shadow_md();
-                }
+                    .border_color(if is_flashing { pal.accent } else { bubble_border });
             } else if is_has_media {
-                // Ảnh/Album kèm chú thích: ảnh tràn sát mép trên/trái/phải trong cùng card bo 14px như chat.zalo.me.
+                // Ảnh/Album kèm chú thích: ảnh tràn sát mép trên/trái/phải trong cùng card bo 12px.
                 bubble_box = bubble_box
-                    .rounded(px(14.0))
+                    .rounded(px(12.0))
                     .overflow_hidden()
                     .border_1()
-                    .border_color(bubble_border);
-                if is_flashing {
-                    bubble_box = bubble_box.border_2().shadow_md();
-                }
+                    .border_color(if is_flashing { pal.accent } else { bubble_border });
             } else if !is_sticker_row && !is_poll {
                 bubble_box = bubble_box
                     .px(px(13.0))

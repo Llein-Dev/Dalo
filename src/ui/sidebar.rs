@@ -42,6 +42,7 @@ use crate::ui::theme::{Palette, hex, hexa, palette};
 
 /// Chiều cao cố định mỗi dòng hội thoại trong `uniform_list` (khớp `.thread` + dòng reaction thứ 3).
 const THREAD_ROW_HEIGHT_PX: f32 = 66.0;
+const THREAD_ROW_COMPACT_HEIGHT_PX: f32 = 54.0;
 const SIDEBAR_WIDTH_PX: f32 = 320.0;
 const SIDEBAR_COMPACT_WIDTH_PX: f32 = 260.0;
 
@@ -4654,20 +4655,20 @@ fn render_thread_row(
         gpui::transparent_black()
     };
     let row_border = if active {
-        if pal.is_dark {
-            hexa(0x3f9bff, 0.28)
-        } else {
-            hexa(0x0068ff, 0.24)
-        }
+        pal.mine_border
     } else {
         gpui::transparent_black()
     };
     let hover_bg = if active {
         pal.accent_soft
-    } else if pal.is_dark {
-        hexa(0xffffff, 0.045)
     } else {
-        pal.surface2
+        pal.hover_subtle
+    };
+    let compact_density = store.read(cx).shell_settings.density == "compact";
+    let row_h = if compact_density {
+        THREAD_ROW_COMPACT_HEIGHT_PX
+    } else {
+        THREAD_ROW_HEIGHT_PX
     };
 
     let st_left = store.clone();
@@ -4677,7 +4678,7 @@ fn render_thread_row(
 
     div()
         .w_full()
-        .h(px(THREAD_ROW_HEIGHT_PX))
+        .h(px(row_h))
         .flex_shrink_0()
         .overflow_hidden()
         .px(px(7.0))
@@ -4690,8 +4691,8 @@ fn render_thread_row(
                 .w_full()
                 .h_full()
                 .overflow_hidden()
-                .px(px(9.0))
-                .rounded(px(11.0))
+                .px(px(if compact_density { 8.0 } else { 9.0 }))
+                .rounded(px(9.0))
                 .bg(row_bg)
                 .border_1()
                 .border_color(row_border)
@@ -4879,15 +4880,16 @@ fn render_strangers_group_row(
         ));
     }
 
-    let hover_bg = if pal.is_dark {
-        hexa(0xffffff, 0.045)
+    let hover_bg = pal.hover_subtle;
+    let row_h = if store.read(cx).shell_settings.density == "compact" {
+        THREAD_ROW_COMPACT_HEIGHT_PX
     } else {
-        pal.surface2
+        THREAD_ROW_HEIGHT_PX
     };
 
     div()
         .w_full()
-        .h(px(THREAD_ROW_HEIGHT_PX))
+        .h(px(row_h))
         .px(px(7.0))
         .py(px(1.0))
         .child(
@@ -4896,7 +4898,7 @@ fn render_strangers_group_row(
                 .w_full()
                 .h_full()
                 .px(px(9.0))
-                .rounded(px(11.0))
+                .rounded(px(9.0))
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .flex()

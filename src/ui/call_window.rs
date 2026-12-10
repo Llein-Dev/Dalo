@@ -17,10 +17,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt as _, App, AsyncApp, BoxShadow, Context, ElementId, Entity,
-    FontWeight, MouseButton, SharedString, Subscription, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowHandle, WindowKind, WindowOptions, div,
-    linear_color_stop, linear_gradient, point, px, size,
+    Animation, AnimationExt as _, App, AsyncApp, Context, ElementId, Entity, FontWeight,
+    MouseButton, SharedString, Subscription, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowHandle, WindowKind, WindowOptions, div, px, size,
 };
 
 use crate::app::{AppStore, IncomingPopupState, call_actions};
@@ -432,25 +431,10 @@ impl Render for IncomingCallWindowView {
                         .id("inc-btn-accept")
                         .size(px(54.0))
                         .rounded_full()
-                        .bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(hex(0x2ee070), 0.0),
-                            linear_color_stop(hex(0x15a34a), 1.0),
-                        ))
-                        .shadow(vec![BoxShadow {
-                            color: hexa(0x16a34a, 0.42),
-                            offset: point(px(0.0), px(6.0)),
-                            blur_radius: px(16.0),
-                            spread_radius: px(0.0),
-                            inset: false,
-                        }])
-                        .hover(|s| {
-                            s.bg(linear_gradient(
-                                180.0,
-                                linear_color_stop(hex(0x3df080), 0.0),
-                                linear_color_stop(hex(0x19b854), 1.0),
-                            ))
-                        })
+                        .bg(hex(0x16a34a))
+                        .border_1()
+                        .border_color(hexa(0xffffff, 0.14))
+                        .hover(|s| s.bg(hex(0x15803d)))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -508,25 +492,10 @@ impl Render for IncomingCallWindowView {
                     .id("inc-btn-decline")
                     .size(px(54.0))
                     .rounded_full()
-                    .bg(linear_gradient(
-                        180.0,
-                        linear_color_stop(hex(0xff5663), 0.0),
-                        linear_color_stop(hex(0xd92234), 1.0),
-                    ))
-                    .shadow(vec![BoxShadow {
-                        color: hexa(0xd92234, 0.40),
-                        offset: point(px(0.0), px(6.0)),
-                        blur_radius: px(16.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    }])
-                    .hover(|s| {
-                        s.bg(linear_gradient(
-                            180.0,
-                            linear_color_stop(hex(0xff6e7a), 0.0),
-                            linear_color_stop(hex(0xeb3042), 1.0),
-                        ))
-                    })
+                    .bg(hex(0xdc2626))
+                    .border_1()
+                    .border_color(hexa(0xffffff, 0.14))
+                    .hover(|s| s.bg(hex(0xb91c1c)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -559,14 +528,10 @@ impl Render for IncomingCallWindowView {
             .px(px(20.0))
             .pt(px(16.0))
             .pb(px(22.0))
-            .bg(linear_gradient(
-                162.0,
-                linear_color_stop(hex(0x142648), 0.0),
-                linear_color_stop(hex(0x080f1d), 1.0),
-            ))
+            .bg(hex(0x14161b))
             .border_1()
-            .border_color(hexa(0x76b8ff, 0.36))
-            .rounded(px(20.0))
+            .border_color(hexa(0xffffff, 0.14))
+            .rounded(px(16.0))
             .overflow_hidden()
             .flex()
             .flex_col()

@@ -70,15 +70,16 @@ fn open_main_window(
         WindowBounds::Windowed(bounds)
     };
     let initial_title = if logged_in && !me_name.is_empty() {
-        format!("Zalux - {me_name}")
+        format!("Dalo - {me_name}")
     } else {
-        "Zalux".to_string()
+        "Dalo".to_string()
     };
 
     let opts = WindowOptions {
         window_bounds: Some(window_bounds),
         titlebar: Some(TitlebarOptions {
             title: Some(initial_title.into()),
+            appears_transparent: true,
             ..Default::default()
         }),
         focus: !selftest::is_headless_self_test(),
@@ -87,7 +88,7 @@ fn open_main_window(
         is_minimizable: true,
         app_id: Some("zalux-r".to_string()),
         window_min_size: Some(size(px(boot_win.min_w as f32), px(boot_win.min_h as f32))),
-        window_decorations: Some(WindowDecorations::Server),
+        window_decorations: Some(WindowDecorations::Client),
         icon,
         ..Default::default()
     };

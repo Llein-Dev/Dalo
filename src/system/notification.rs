@@ -408,7 +408,7 @@ fn show(req: &NotificationRequest) {
 
     let open_lbl = crate::i18n::tr("Mở hội thoại", "Open chat");
     let mut n = Notification::new();
-    n.appname("Zalux")
+    n.appname("Dalo")
         .summary(&req.title)
         .body(&req.body)
         .hint(Hint::Category("im.received".to_string()))
@@ -439,7 +439,7 @@ fn show(req: &NotificationRequest) {
 #[cfg(not(target_os = "linux"))]
 fn show(req: &NotificationRequest) {
     let _ = notify_rust::Notification::new()
-        .appname("Zalux")
+        .appname("Dalo")
         .summary(&req.title)
         .body(&req.body)
         .show();
@@ -493,7 +493,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             let accept_lbl = crate::i18n::t(lang, "Nghe máy", "Answer");
             let decline_lbl = crate::i18n::t(lang, "Từ chối", "Decline");
             let mut n = Notification::new();
-            n.appname("Zalux")
+            n.appname("Dalo")
                 .summary(&title)
                 .body(body)
                 .id(INCOMING_CALL_NOTIF_ID)
@@ -546,7 +546,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
                 "Open the floating call window to answer or decline.",
             );
             let _ = notify_rust::Notification::new()
-                .appname("Zalux")
+                .appname("Dalo")
                 .summary(&title)
                 .body(body)
                 .show();
@@ -562,7 +562,7 @@ pub fn close_incoming_call_notification() {
             use notify_rust::{Notification, Timeout};
             // Gửi replace nhanh với timeout 1ms để đóng sạch banner Critical trên mọi DE.
             let _ = Notification::new()
-                .appname("Zalux")
+                .appname("Dalo")
                 .id(INCOMING_CALL_NOTIF_ID)
                 .summary("")
                 .body("")

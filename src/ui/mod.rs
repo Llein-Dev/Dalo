@@ -32,13 +32,232 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, BoxShadow, MouseButton, div, ease_out_quint, point, px, size,
-    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, Styled, Subscription, Window,
+    Animation, AnimationExt as _, AnyElement, App, AppContext, BoxShadow, Context, Entity,
+    FocusHandle, Focusable, FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription,
+    Window, div, ease_out_quint, img, point, px, size,
 };
 
-use crate::app::{chat_actions, AppEvent, AppStore};
+use crate::app::{AppEvent, AppStore, chat_actions, media_cache};
+use crate::i18n::{Lang, t};
 use crate::system;
+use crate::ui::icons::{IconKind, icon};
+
+const TITLEBAR_H_PX: f32 = 34.0;
+
+/// Thanh tiêu đề riêng (Client-Side Decoration) đồng bộ hoàn toàn với theme Zalux:
+/// - Bên trái: Logo 16px + tên `Zalux` + tên tài khoản (khi đã đăng nhập).
+/// - Giữa: Vùng kéo thả cửa sổ (`start_window_move`, double-click để phóng to/khôi phục)
+///   kèm nút tìm kiếm nhanh `Ctrl+K` gọn gàng kiểu Linear khi cửa sổ đủ rộng.
+/// - Bên phải: 3 nút Thu nhỏ · Phóng to/Khôi phục · Đóng chuẩn native.
+fn render_custom_titlebar(
+    store: &Entity<AppStore>,
+    logged_in: bool,
+    me_name: &str,
+    vw: f64,
+    lang: Lang,
+    pal: theme::Palette,
+) -> AnyElement {
+    let bar_bg = if pal.is_dark { pal.rail } else { pal.bg2 };
+    let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+        div()
+            .size(px(16.0))
+            .rounded(px(4.0))
+            .overflow_hidden()
+            .flex_shrink_0()
+            .child(
+                img(ImageSource::Render(logo))
+                    .size(px(16.0))
+                    .rounded(px(4.0))
+                    .object_fit(ObjectFit::Cover),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .size(px(16.0))
+            .rounded(px(4.0))
+            .bg(pal.accent)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .child(icon(IconKind::Chat, 10.0, pal.accent_ink))
+            .into_any_element()
+    };
+
+    let mut left_brand = div()
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .pl(px(10.0))
+        .pr(px(8.0))
+        .h_full()
+        .flex_shrink_0()
+        .child(logo_el)
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.text)
+                .child("Dalo"),
+        );
+
+    if logged_in && !me_name.is_empty() {
+        left_brand = left_brand
+            .child(div().text_size(px(11.5)).text_color(pal.faint).child("·"))
+            .child(
+                div()
+                    .max_w(px(180.0))
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .child(me_name.to_string()),
+            );
+    }
+
+    // Nút tìm kiếm nhanh kiểu Command Bar mini trên titlebar (chỉ hiện khi đã đăng nhập & đủ rộng).
+    let show_cmd_pill = logged_in && vw >= 680.0;
+    let st_cmd = store.clone();
+    let center_drag = div()
+        .id("zalux-titlebar-drag")
+        .flex_1()
+        .min_w(px(24.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, |ev, window, _| {
+            if ev.click_count >= 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
+        .when(show_cmd_pill, |d| {
+            d.child(
+                div()
+                    .id("zalux-titlebar-search")
+                    .h(px(22.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface2).border_color(pal.border_strong))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_cmd.update(cx, |s, cx| {
+                            s.rail_tab = 0;
+                            s.search_open = true;
+                            if s.compact_layout {
+                                s.compact_sidebar_open = true;
+                                s.show_info = false;
+                                s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::Search, 11.5, pal.muted))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .child(t(lang, "Tìm hội thoại…", "Search chats…")),
+                    )
+                    .child(
+                        div()
+                            .ml(px(6.0))
+                            .px(px(4.5))
+                            .py(px(0.5))
+                            .rounded(px(4.0))
+                            .bg(pal.surface2)
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.faint)
+                            .child("Ctrl+K"),
+                    ),
+            )
+        });
+
+    let win_btn = |id: &'static str,
+                   kind: IconKind,
+                   is_close: bool,
+                   on_click: fn(&mut Window, &mut App)| {
+        let hover_bg = if is_close { pal.danger } else { pal.hover_subtle };
+        let icon_fg = pal.text2;
+        div()
+            .id(id)
+            .w(px(38.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            })
+            .child(icon(kind, 13.0, icon_fg))
+    };
+
+    let mut controls = div()
+        .h_full()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .child(win_btn(
+            "zalux-win-min",
+            IconKind::Minimize,
+            false,
+            |window, _| window.minimize_window(),
+        ));
+
+    if logged_in {
+        controls = controls.child(win_btn(
+            "zalux-win-max",
+            IconKind::Maximize,
+            false,
+            |window, _| window.zoom_window(),
+        ));
+    }
+
+    controls = controls.child(win_btn(
+        "zalux-win-close",
+        IconKind::Close,
+        true,
+        |window, _| window.remove_window(),
+    ));
+
+    div()
+        .id("zalux-custom-titlebar")
+        .w_full()
+        .h(px(TITLEBAR_H_PX))
+        .flex_shrink_0()
+        .bg(bar_bg)
+        .border_b_1()
+        .border_color(pal.line_soft)
+        .flex()
+        .items_center()
+        .justify_between()
+        .on_mouse_down(MouseButton::Left, |ev, window, _| {
+            if ev.click_count >= 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
+        .child(left_brand)
+        .child(center_drag)
+        .child(controls)
+        .into_any_element()
+}
 
 /// Ngưỡng thu gọn cột danh sách (sidebar) sang ngăn kéo nổi overlay phủ lên màn hoạt động.
 const COMPACT_SIDEBAR_BP: f64 = 900.0;
@@ -384,6 +603,98 @@ impl RootShell {
             return;
         }
 
+        let alt = event.keystroke.modifiers.alt;
+
+        // Jump to Next Unread (Ctrl+Shift+U hoặc Alt+U)
+        if (ctrl_or_cmd && shift && key.eq_ignore_ascii_case("u"))
+            || (alt && !ctrl_or_cmd && key.eq_ignore_ascii_case("u"))
+        {
+            let next_tid = {
+                let s = self.store.read(cx);
+                if !s.logged_in {
+                    None
+                } else {
+                    let visible: Vec<&crate::api::Thread> =
+                        s.threads.iter().filter(|th| !th.hidden).collect();
+                    let cur_pos = s
+                        .active
+                        .as_deref()
+                        .and_then(|aid| visible.iter().position(|th| th.id == aid));
+                    let start = cur_pos.map(|i| i + 1).unwrap_or(0);
+                    let len = visible.len();
+                    (0..len)
+                        .map(|off| visible[(start + off) % len])
+                        .find(|th| th.unread > 0 && s.active.as_deref() != Some(th.id.as_str()))
+                        .map(|th| th.id.clone())
+                }
+            };
+            if let Some(tid) = next_tid {
+                self.store.update(cx, |s, _| {
+                    s.rail_tab = 0;
+                    s.search_open = false;
+                });
+                crate::app::chat_actions::select_thread(self.store.clone(), tid, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // Chuyển hội thoại trước / sau bằng Alt+Up / Alt+Down
+        if alt && !ctrl_or_cmd && (key == "up" || key == "down") {
+            let next_tid = {
+                let s = self.store.read(cx);
+                if !s.logged_in || s.rail_tab != 0 {
+                    None
+                } else {
+                    let visible: Vec<&crate::api::Thread> =
+                        s.threads.iter().filter(|th| !th.hidden).collect();
+                    if visible.is_empty() {
+                        None
+                    } else {
+                        let cur = s
+                            .active
+                            .as_deref()
+                            .and_then(|aid| visible.iter().position(|th| th.id == aid));
+                        let target = match (cur, key) {
+                            (Some(i), "up") => i.saturating_sub(1),
+                            (Some(i), _) => (i + 1).min(visible.len() - 1),
+                            (None, _) => 0,
+                        };
+                        let cand = visible[target].id.clone();
+                        if s.active.as_deref() == Some(cand.as_str()) {
+                            None
+                        } else {
+                            Some(cand)
+                        }
+                    }
+                }
+            };
+            if let Some(tid) = next_tid {
+                crate::app::chat_actions::select_thread(self.store.clone(), tid, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // Chuyển nhanh 4 tab thanh điều hướng trái (Ctrl+1..4)
+        if ctrl_or_cmd && !shift && !alt && matches!(key, "1" | "2" | "3" | "4") {
+            if self.store.read(cx).logged_in {
+                let target_tab = match key {
+                    "1" => 0,
+                    "2" => 1,
+                    "3" => 2,
+                    _ => 4,
+                };
+                self.store.update(cx, |s, cx| {
+                    s.rail_tab = target_tab;
+                    s.search_open = false;
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if (ctrl_or_cmd && key == ",") || (ctrl_or_cmd && shift && key.eq_ignore_ascii_case("p")) {
             if self.store.read(cx).logged_in {
                 self.store.update(cx, |s, cx| {
@@ -474,9 +785,9 @@ impl Render for RootShell {
         }
 
         let title = if logged_in && !me_name.is_empty() {
-            format!("Zalux - {me_name}")
+            format!("Dalo - {me_name}")
         } else {
-            "Zalux".to_string()
+            "Dalo".to_string()
         };
         if title != self.last_window_title {
             self.last_window_title = title.clone();
@@ -484,6 +795,8 @@ impl Render for RootShell {
         }
 
         let pal = theme::palette(&theme_name);
+        let lang = self.store.read(cx).lang();
+        let custom_titlebar = render_custom_titlebar(&self.store, logged_in, &me_name, vw, lang, pal);
 
         // Ưu tiên tuyệt đối bộ font màu `sbix` "Zalo Emoji" tổng hợp từ sprite Zalo
         // (mọi emoji gõ nhanh `:D`, `:)`, `:))` trong ô nhập dưới đều lên đúng bộ Zalo).
@@ -505,10 +818,21 @@ impl Render for RootShell {
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::on_key_down))
                 .relative()
+                .flex()
+                .flex_col()
                 .size_full()
+                .overflow_hidden()
                 .bg(pal.bg)
                 .text_color(pal.text)
-                .child(login::render_login(&self.store, window, cx))
+                .child(custom_titlebar)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .overflow_hidden()
+                        .child(login::render_login(&self.store, window, cx)),
+                )
                 .when(!toast.is_empty(), |d| {
                     d.child(common::toast_banner(&toast, toast_error, pal))
                 });
@@ -559,7 +883,8 @@ impl Render for RootShell {
             .size_full()
             .overflow_hidden()
             .bg(pal.bg)
-            .text_color(pal.text);
+            .text_color(pal.text)
+            .child(custom_titlebar);
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if let Some(bar) = call_bar {

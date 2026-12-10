@@ -9,10 +9,14 @@ members = [
 name = "zalux-r"
 version = "1.0.0"
 edition = "2021"
-description = "Zalux Rush - native desktop client for Zalo"
+description = "Dalo - native GPU-accelerated desktop client for Zalo (community edition built on Zalux)"
 license = "GPL-3.0-only"
-authors = ["Zalux Contributors"]
+authors = ["Dalo & Open-Source Community", "Zalux Contributors"]
 repository = "https://github.com/todo-laterx/zalux-r"
+
+[[bin]]
+name = "dalo"
+path = "src/main.rs"
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }

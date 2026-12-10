@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-const TRAY_TITLE: &str = "Zalux";
+const TRAY_TITLE: &str = "Dalo";
 const ORDERING: Ordering = Ordering::SeqCst;
 
 static BADGE_TOTAL: AtomicI64 = AtomicI64::new(0);
@@ -372,7 +372,7 @@ mod platform {
             let lang = Lang::from_code(&settings.lang);
             vec![
                 StandardItem {
-                    label: t(lang, "Mở Zalux", "Open Zalux").to_string(),
+                    label: t(lang, "Mở Dalo", "Open Dalo").to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.emit(json!({ "action": "show-main" }));
                     }),
@@ -581,7 +581,7 @@ mod platform {
         if hmenu.is_null() {
             return;
         }
-        let lbl_open = wide_nul(t(lang, "Mở Zalux", "Open Zalux"));
+        let lbl_open = wide_nul(t(lang, "Mở Dalo", "Open Dalo"));
         let lbl_settings = wide_nul(t(lang, "Cài đặt", "Settings"));
         let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
 
@@ -772,8 +772,8 @@ mod tests {
 
     #[test]
     fn window_title_with_badge() {
-        assert_eq!(window_title(0), "Zalux");
-        assert_eq!(window_title(3), "(3) Zalux");
+        assert_eq!(window_title(0), "Dalo");
+        assert_eq!(window_title(3), "(3) Dalo");
     }
 
     fn blank(size: usize) -> Vec<u8> {

@@ -155,7 +155,7 @@ pub fn render_login(store: &Entity<AppStore>, window: &mut Window, cx: &mut App)
                                 .text_size(px(19.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(pal.text)
-                                .child("Zalux"),
+                                .child("Dalo"),
                         )
                         .child(
                             div()

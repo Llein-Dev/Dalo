@@ -752,6 +752,7 @@ impl SettingsModalView {
         let cur_lang = lang.code();
         let cur_theme = cfg.theme.clone();
         let cur_font = cfg.font_size.clone();
+        let cur_density = cfg.density.clone();
 
         let st_th_dark = self.store.clone();
         let st_th_light = self.store.clone();
@@ -761,6 +762,8 @@ impl SettingsModalView {
         let st_fn_sm = self.store.clone();
         let st_fn_md = self.store.clone();
         let st_fn_lg = self.store.clone();
+        let st_den_comf = self.store.clone();
+        let st_den_comp = self.store.clone();
         let st_enter = self.store.clone();
         let st_noti = self.store.clone();
         let st_preview = self.store.clone();
@@ -924,6 +927,44 @@ impl SettingsModalView {
                     ),
                 ],
             ))
+            // 4. Mật độ hiển thị (Thoải mái / Gọn gàng)
+            .child(inline_seg_card(
+                IconKind::Sliders,
+                t(lang, "Mật độ hiển thị", "Display density"),
+                pal,
+                vec![
+                    seg_btn(
+                        "set-density-comfortable",
+                        None,
+                        t(lang, "Thoải mái", "Comfortable"),
+                        cur_density != "compact",
+                        pal,
+                        move |window, cx| {
+                            apply_shell_patch(
+                                &st_den_comf,
+                                json!({ "density": "comfortable" }),
+                                Some(window),
+                                cx,
+                            );
+                        },
+                    ),
+                    seg_btn(
+                        "set-density-compact",
+                        None,
+                        t(lang, "Gọn gàng", "Compact"),
+                        cur_density == "compact",
+                        pal,
+                        move |window, cx| {
+                            apply_shell_patch(
+                                &st_den_comp,
+                                json!({ "density": "compact" }),
+                                Some(window),
+                                cx,
+                            );
+                        },
+                    ),
+                ],
+            ))
             .child(
                 div()
                     .mt(px(4.0))
@@ -1003,8 +1044,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Vẫn bắn thông báo khi Zalux đang hiện phía trước",
-                    "Send alerts even when Zalux is in foreground",
+                    "Vẫn bắn thông báo khi Dalo đang hiện phía trước",
+                    "Send alerts even when Dalo is in foreground",
                 ),
                 cfg.notify_when_focused,
                 !cfg.notifications,
@@ -1315,8 +1356,8 @@ impl SettingsModalView {
                             .text_color(pal.text2)
                             .child(t(
                                 lang,
-                                "Các tuỳ chọn này chỉ áp dụng cho Zalux trên máy tính, không đổi cài đặt Zalo điện thoại.",
-                                "These shields apply locally inside Zalux on desktop without modifying your Zalo mobile settings.",
+                                "Các tuỳ chọn này chỉ áp dụng cho Dalo trên máy tính, không đổi cài đặt Zalo điện thoại.",
+                                "These shields apply locally inside Dalo on desktop without modifying your Zalo mobile settings.",
                             )),
                     ),
             )
@@ -2376,7 +2417,7 @@ impl SettingsModalView {
                                             .text_size(px(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
-                                            .child("Zalux"),
+                                            .child("Dalo"),
                                     )
                                     .child(pill_badge(
                                         cur_ver,
@@ -2489,8 +2530,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Tự mở Zalux khi bạn đăng nhập máy tính",
-                    "Launch Zalux automatically when you sign in",
+                    "Tự mở Dalo khi bạn đăng nhập máy tính",
+                    "Launch Dalo automatically when you sign in",
                 ),
                 cfg.autostart,
                 false,
@@ -2541,12 +2582,20 @@ impl SettingsModalView {
             .items_center()
             .gap_x(px(16.0))
             .gap_y(px(8.0))
+            .child(kbd_chip("Ctrl+K", t(lang, "Tìm hội thoại", "Search chats"), pal))
+            .child(kbd_chip("Ctrl+F", t(lang, "Tìm trong chat", "Find in chat"), pal))
             .child(kbd_chip(
-                "Ctrl+Shift+P",
-                t(lang, "Thiết lập", "Settings"),
+                "Ctrl+Shift+U",
+                t(lang, "Chưa đọc tiếp theo", "Next unread"),
                 pal,
             ))
-            .child(kbd_chip("Ctrl+K", t(lang, "Tìm hội thoại", "Search chats"), pal))
+            .child(kbd_chip(
+                "Alt+↑ / ↓",
+                t(lang, "Chuyển hội thoại", "Switch chat"),
+                pal,
+            ))
+            .child(kbd_chip("Ctrl+1..4", t(lang, "Chuyển tab", "Switch tabs"), pal))
+            .child(kbd_chip("Ctrl+,", t(lang, "Thiết lập", "Settings"), pal))
             .child(kbd_chip(
                 "Ctrl+V",
                 t(lang, "Dán ảnh / tệp", "Paste media"),
@@ -2592,8 +2641,8 @@ impl SettingsModalView {
                     .text_center()
                     .child(t(
                         lang,
-                        "Zalux là dự án độc lập, không liên kết với VNG / Zalo.",
-                        "Zalux is an independent project, not affiliated with VNG / Zalo.",
+                        "Dalo — đóng góp bởi bạn & cộng đồng mã nguồn mở (phát triển từ Zalux, GPL-3.0-only). Không liên kết với VNG / Zalo.",
+                        "Dalo — contributed by you & the open-source community (built on Zalux, GPL-3.0-only). Not affiliated with VNG / Zalo.",
                     )),
             );
 
@@ -2732,7 +2781,7 @@ impl Render for SettingsModalView {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
-                            .child(t(lang, "Thiết lập Zalux", "Zalux Settings")),
+                            .child(t(lang, "Thiết lập Dalo", "Dalo Settings")),
                     ),
             )
             .child(

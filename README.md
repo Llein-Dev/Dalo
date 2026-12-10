@@ -1,7 +1,9 @@
-# Zalux (`zalux-r`)
+# Dalo (`dalo`)
 
-> **Ứng dụng nhắn tin & gọi điện máy tính viết thuần Rust trên GPUI.**  
+> **Ứng dụng nhắn tin & gọi điện máy tính viết thuần Rust trên GPUI — phiên bản cộng đồng phát triển từ Zalux.**  
 > Không Electron · Không WebView · Một tệp thực thi gọn nhẹ cho **Windows · macOS · Linux**.
+
+*Ghi nhận đóng góp: **Dalo** được phát triển và tùy biến bởi bạn cùng cộng đồng mã nguồn mở (dựa trên nền tảng mã nguồn mở [Zalux](https://github.com/todo-laterx/zalux-r), giấy phép GNU GPL v3.0).*
 
 [**Trang giới thiệu**](https://todo-laterx.github.io/zalux-r/) · [**Tải về bản mới nhất**](https://github.com/todo-laterx/zalux-r/releases/latest) · [**Ghi chú phát hành**](https://github.com/todo-laterx/zalux-r/releases)
 

@@ -2344,29 +2344,55 @@ fn render_empty_pane(
     let logo = media_cache::zalux_logo();
     let logo_el: AnyElement = if let Some(img_arc) = logo {
         div()
-            .size(px(64.0))
-            .rounded(px(16.0))
+            .size(px(56.0))
+            .rounded(px(14.0))
             .overflow_hidden()
             .bg(pal.surface2)
-            .shadow_md()
+            .border_1()
+            .border_color(pal.border)
             .child(
                 img(ImageSource::Render(img_arc))
-                    .size(px(64.0))
-                    .rounded(px(16.0))
+                    .size(px(56.0))
+                    .rounded(px(14.0))
                     .object_fit(ObjectFit::Cover),
             )
             .into_any_element()
     } else {
         div()
-            .size(px(64.0))
-            .rounded(px(16.0))
+            .size(px(56.0))
+            .rounded(px(14.0))
             .bg(pal.accent)
             .flex()
             .items_center()
             .justify_center()
-            .shadow_md()
-            .child(icon(IconKind::Chat, 30.0, hex(0xffffff)))
+            .child(icon(IconKind::Chat, 26.0, pal.accent_ink))
             .into_any_element()
+    };
+
+    let hint_row = |keys: &'static str, label: &'static str| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .px(px(7.0))
+                    .py(px(2.0))
+                    .rounded(px(6.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text2)
+                    .child(keys),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(pal.muted)
+                    .child(label),
+            )
     };
 
     let st_open = store.clone();
@@ -2380,21 +2406,31 @@ fn render_empty_pane(
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(12.0))
+        .gap(px(14.0))
         .p(px(24.0))
         .child(logo_el)
         .child(
             div()
-                .text_size(px(18.0))
+                .text_size(px(17.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.text)
                 .child(t(lang, "Chọn một hội thoại", "Select a conversation")),
         )
         .child(
             div()
-                .text_size(px(13.5))
-                .text_color(pal.muted)
-                .child(t(lang, "Tin nhắn sẽ hiện ở đây.", "Messages will appear here.")),
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(hint_row("Ctrl+K", t(lang, "Tìm hội thoại", "Search chats")))
+                .child(hint_row(
+                    "Ctrl+Shift+U",
+                    t(lang, "Chưa đọc tiếp theo", "Jump to next unread"),
+                ))
+                .child(hint_row(
+                    "Alt+↑ / ↓",
+                    t(lang, "Chuyển hội thoại", "Switch conversations"),
+                ))
+                .child(hint_row("Ctrl+,", t(lang, "Thiết lập", "Settings"))),
         )
         .when(compact_layout, |el| {
             el.child(

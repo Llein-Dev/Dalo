@@ -74,18 +74,10 @@ fn rail_nav_btn(
                 } else {
                     pal.rail_active
                 },
+                pal.rail_active_border,
+                pal.accent_ink,
                 if pal.is_dark {
-                    hexa(0x3f9bff, 0.42)
-                } else {
-                    hexa(0xffffff, 0.34)
-                },
-                if pal.is_dark {
-                    hex(0xffffff)
-                } else {
-                    hex(0xffffff)
-                },
-                if pal.is_dark {
-                    hexa(0x0b7cff, 0.24)
+                    pal.accent_soft
                 } else {
                     pal.rail_active
                 },
@@ -93,39 +85,27 @@ fn rail_nav_btn(
         } else {
             (
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.09)
+                    pal.hover_subtle
                 } else {
-                    hexa(0xffffff, 0.14)
+                    pal.rail_hover
                 },
-                if pal.is_dark {
-                    hexa(0x0b7cff, 0.18)
-                } else {
-                    hexa(0xffffff, 0.24)
-                },
+                pal.border,
                 if pal.is_dark {
                     pal.accent_fg
                 } else {
-                    hex(0xffffff)
+                    pal.accent_ink
                 },
-                if pal.is_dark {
-                    hexa(0x0b7cff, 0.22)
-                } else {
-                    hexa(0xffffff, 0.22)
-                },
+                pal.rail_hover,
             )
         }
     } else if active {
         (
             pal.rail_active,
-            if pal.is_dark {
-                hexa(0x3f9bff, 0.28)
-            } else {
-                hexa(0xffffff, 0.24)
-            },
+            pal.rail_active_border,
             if pal.is_dark {
                 pal.accent_fg
             } else {
-                hex(0xffffff)
+                pal.accent_ink
             },
             pal.rail_active,
         )
@@ -250,7 +230,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     };
 
     let display_name = if me_name.trim().is_empty() {
-        "Zalux".to_string()
+        "Dalo".to_string()
     } else {
         me_name.clone()
     };

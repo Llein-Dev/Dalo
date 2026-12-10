@@ -14,7 +14,7 @@ use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity,
     FontWeight, MouseButton, MouseMoveEvent, MouseUpEvent, SharedString, Subscription, Window,
-    div, linear_color_stop, linear_gradient, point, px,
+    div, point, px,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -429,30 +429,17 @@ impl Render for CallPillView {
             .h(px(46.0))
             .rounded_l_full()
             .rounded_r(px(0.0))
-            .bg(linear_gradient(
-                135.0,
-                linear_color_stop(hexa(0x101c30, 0.96), 0.0),
-                linear_color_stop(hexa(0x0a111e, 0.98), 1.0),
-            ))
+            .bg(hex(0x16181e))
             .border_1()
             .border_r_0()
-            .border_color(hexa(0x3f9bff, if expanded { 0.56 } else { 0.42 }))
-            .shadow(vec![
-                BoxShadow {
-                    color: hexa(0x000000, if expanded { 0.62 } else { 0.52 }),
-                    offset: point(px(-8.0), px(10.0)),
-                    blur_radius: px(if expanded { 34.0 } else { 26.0 }),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hexa(0x0b7cff, if expanded { 0.30 } else { 0.22 }),
-                    offset: point(px(0.0), px(0.0)),
-                    blur_radius: px(18.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ])
+            .border_color(hexa(0xffffff, if expanded { 0.18 } else { 0.12 }))
+            .shadow(vec![BoxShadow {
+                color: hexa(0x000000, if expanded { 0.45 } else { 0.34 }),
+                offset: point(px(-4.0), px(6.0)),
+                blur_radius: px(if expanded { 20.0 } else { 14.0 }),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
             .overflow_hidden()
             .flex()
             .items_center()

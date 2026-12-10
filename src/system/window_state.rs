@@ -98,6 +98,8 @@ pub struct ShellSettings {
     pub lang: String,
     /// Cỡ chữ tin nhắn: `"sm"` | `"md"` | `"lg"`.
     pub font_size: String,
+    /// Mật độ hiển thị: `"comfortable"` (thoải mái) | `"compact"` (gọn gàng).
+    pub density: String,
     /// Nhấn Enter để gửi (`false` → Ctrl+Enter gửi, Enter xuống dòng).
     pub send_on_enter: bool,
     /// Bắn desktop notification khi có tin nhắn mới.
@@ -155,6 +157,7 @@ impl Default for ShellSettings {
             theme: "dark".into(),
             lang: "vi".into(),
             font_size: "md".into(),
+            density: "comfortable".into(),
             send_on_enter: true,
             notifications: true,
             notify_hide_preview: false,
@@ -244,6 +247,13 @@ impl ShellSettings {
                     if let Some(s) = v.as_str() {
                         if matches!(s, "sm" | "md" | "lg") {
                             out.font_size = s.to_string();
+                        }
+                    }
+                }
+                "density" => {
+                    if let Some(s) = v.as_str() {
+                        if matches!(s, "comfortable" | "compact") {
+                            out.density = s.to_string();
                         }
                     }
                 }
@@ -815,6 +825,7 @@ mod tests {
             theme: "light".into(),
             lang: "en".into(),
             font_size: "lg".into(),
+            density: "compact".into(),
             send_on_enter: false,
             notifications: false,
             notify_hide_preview: true,
@@ -842,6 +853,7 @@ mod tests {
         assert_eq!(v["theme"], "light");
         assert_eq!(v["lang"], "en");
         assert_eq!(v["font_size"], "lg");
+        assert_eq!(v["density"], "compact");
         assert_eq!(v["send_on_enter"], false);
         assert_eq!(v["notifications"], false);
         assert_eq!(v["notify_hide_preview"], true);
@@ -865,6 +877,7 @@ mod tests {
         let merged = base.merged_with_patch(&serde_json::json!({
             "theme": "light",
             "font_size": "lg",
+            "density": "compact",
             "send_on_enter": false,
             "notify_hide_preview": true,
             "notify_when_focused": true,
@@ -872,6 +885,7 @@ mod tests {
         }));
         assert_eq!(merged.theme, "light");
         assert_eq!(merged.font_size, "lg");
+        assert_eq!(merged.density, "compact");
         assert!(!merged.send_on_enter);
         assert!(merged.notify_hide_preview);
         assert!(merged.notify_when_focused);
@@ -881,8 +895,10 @@ mod tests {
         let rejected = merged.merged_with_patch(&serde_json::json!({
             "theme": "neon-rainbow",
             "font_size": "huge",
+            "density": "ultra-wide",
         }));
         assert_eq!(rejected.theme, "light");
+        assert_eq!(rejected.density, "compact");
         assert_eq!(rejected.font_size, "lg");
     }
 
