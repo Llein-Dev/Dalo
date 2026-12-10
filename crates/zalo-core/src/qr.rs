@@ -60,10 +60,16 @@ fn pc_login_payload(ctx: &Context, ts_sec: i64) -> serde_json::Value {
     })
 }
 
-/// Lab-only HTTP(S) proxy (e.g. `ZALO_LAB_PROXY=http://127.0.0.1:8080`).
-/// Cho phép định tuyến qua HTTPS proxy cục bộ khi biến môi trường proxy được cấu hình.
+/// Lab-only HTTP(S) proxy (chỉ bật trong bản debug; bản release luôn vô hiệu hóa).
 pub fn lab_proxy() -> Option<String> {
-    std::env::var("ZALO_LAB_PROXY").ok().filter(|s| !s.is_empty())
+    #[cfg(debug_assertions)]
+    {
+        std::env::var("ZALO_LAB_PROXY").ok().filter(|s| !s.is_empty())
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
 }
 
 pub fn http_client_ua(ua: &str) -> Result<reqwest::Client> {

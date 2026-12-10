@@ -1036,7 +1036,8 @@ impl MediaTransport {
             let hex: String = srtp.iter().take(16).map(|b| format!("{b:02x}")).collect();
             dbg(&format!("recv#{seen} len={} head={hex}", srtp.len()));
         }
-        // Dump toàn bộ SRTP nhận được để phân tích key/auth offline (chỉ khi bật env).
+        // Dump toàn bộ SRTP nhận được để phân tích key/auth offline (chỉ cho phép ở bản debug).
+        #[cfg(debug_assertions)]
         if std::env::var_os("ZCALL_DUMP_SRTP").is_some() && seen < 200 {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new()

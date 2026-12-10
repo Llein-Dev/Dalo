@@ -883,6 +883,7 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                         add(s);
                     }
                 }
+                #[cfg(debug_assertions)]
                 if let Ok(extra) = std::env::var("ZALUX_FALLBACK_RELAYS") {
                     for ip in extra.split(',').map(str::trim) {
                         add(ip);

@@ -98,14 +98,17 @@ pub fn jarred_client(path: &str, ua: &str) -> Result<HttpClient> {
         jar.add_cookie_str(&format!("{name}={value}; Domain={domain}"), &url);
     }
     eprintln!("[webqr] jarred_client ready");
-    let mut b = reqwest::Client::builder()
+    let b = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(20))
         .http1_only()
         .cookie_provider(Arc::new(jar))
         .user_agent(ua.to_string());
-    if let Some(px) = std::env::var("ZALO_LAB_PROXY").ok().filter(|s| !s.is_empty()) {
-        b = b.proxy(reqwest::Proxy::all(px).map_err(|e| ZaloApiError::Message(e.to_string()))?);
-    }
+    #[cfg(debug_assertions)]
+    let b = if let Some(px) = std::env::var("ZALO_LAB_PROXY").ok().filter(|s| !s.is_empty()) {
+        b.proxy(reqwest::Proxy::all(px).map_err(|e| ZaloApiError::Message(e.to_string()))?)
+    } else {
+        b
+    };
     b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
 }
 
