@@ -270,6 +270,7 @@ mod tests {
     /// `sender=` destination mà signal không mang destination.
     /// Chạy tay (cần session DBus):
     /// `cargo test dock_badge::emit_update_live -- --ignored --nocapture`
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "cần session DBus thật: cargo test emit_update_live -- --ignored --nocapture"]
     fn emit_update_live_signal_roundtrip() {

@@ -195,7 +195,6 @@ fn configure_hardware_vulkan_icd() {
     }
 }
 
-#[cfg(unix)]
 fn rotate_log_if_oversized(log_path: &std::path::Path, max_bytes: u64) {
     if let Ok(meta) = std::fs::metadata(log_path) {
         if meta.len() >= max_bytes {
@@ -291,12 +290,49 @@ fn main() {
     }
 
     // Khởi tạo hệ thống ghi log (`tracing-subscriber`).
+    // Trên Windows GUI (`windows_subsystem = "windows"`), ghi trực tiếp vào `<data_dir>/app.log`
+    // quay vòng 2 MB (trừ khi đặt `ZALUX_STDERR=1`) để dễ chẩn đoán sự cố mà không cần cửa sổ console.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zbus=warn,ksni=warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    #[cfg(target_os = "windows")]
+    {
+        let use_file = std::env::var("ZALUX_STDERR").ok().as_deref() != Some("1")
+            && !selftest::is_headless_self_test();
+        let file_writer = if use_file {
+            zalo_app::default_data_dir().ok().and_then(|dir| {
+                let _ = std::fs::create_dir_all(&dir);
+                let log_path = dir.join("app.log");
+                rotate_log_if_oversized(&log_path, 2 * 1024 * 1024);
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .ok()
+            })
+        } else {
+            None
+        };
+        if let Some(file) = file_writer {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+        } else {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .try_init();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .try_init();
+    }
 
     // Đánh dấu mốc boot cho startup grace gate của tray/SNI menu echo.
     system::note_boot();

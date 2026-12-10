@@ -1877,7 +1877,7 @@ fn decode_any_image(path: &std::path::Path) -> Result<image::DynamicImage, Strin
     }
 
     // Fallback cuối cho AVIF/HEIF nếu hệ thống có `ffmpeg`.
-    let mut ff_cmd = std::process::Command::new("ffmpeg");
+    let mut ff_cmd = std::process::Command::new(zalo_media::video::ffmpeg_executable());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
@@ -2726,7 +2726,46 @@ fn disk_space_of(path: &Path) -> (u64, u64) {
     (0, 0)
 }
 
-#[cfg(not(unix))]
+#[cfg(target_os = "windows")]
+fn disk_space_of(path: &Path) -> (u64, u64) {
+    use std::os::windows::ffi::OsStrExt as _;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let mut probe = path;
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => return (0, 0),
+        }
+    }
+    let wide: Vec<u16> = probe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut avail: u64 = 0;
+    let mut total: u64 = 0;
+    let mut free: u64 = 0;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free)
+    };
+    if ok != 0 {
+        (total, avail)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(not(any(unix, target_os = "windows")))]
 fn disk_space_of(_path: &Path) -> (u64, u64) {
     (0, 0)
 }

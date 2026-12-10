@@ -72,7 +72,7 @@ depends = "$auto, libvulkan1, libwayland-client0, libxkbcommon0"
 recommends = "ffmpeg"
 extended-description = """\
 Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
-supporting native 120Hz rendering, 1-1 & group audio/video calls, sync-v2 history, \
+supporting smooth native rendering, 1-1 & group audio/video calls, sync-v2 history, \
 ZStyle/RTF messages, interactive polls, and floating incoming call alerts."""
 assets = [
     ["target/release/zalux-r", "usr/bin/zalux-r", "755"],

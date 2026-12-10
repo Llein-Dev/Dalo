@@ -584,6 +584,7 @@
       primaryUrl: `${RELEASES_PAGE}/latest`,
       sizeLabel: "",
       packages: [
+        { label: ".exe", url: `${RELEASES_PAGE}/latest` },
         { label: ".zip", url: `${RELEASES_PAGE}/latest` }
       ]
     },
@@ -718,7 +719,7 @@
       releaseVersion = rel.tag_name;
     }
 
-    const cleanExtLabel = (name) => {
+    const cleanExtLabel = (name, multiMac = false) => {
       const lower = name.toLowerCase();
       if (lower.endsWith(".appimage")) return ".AppImage";
       if (lower.endsWith(".deb")) return ".deb";
@@ -726,37 +727,50 @@
       if (lower.endsWith(".msi")) return ".msi";
       if (lower.endsWith(".exe")) return ".exe";
       if (lower.endsWith(".zip")) return ".zip";
-      if (lower.endsWith(".dmg")) return ".dmg";
-      if (lower.endsWith(".app.tar.gz") || lower.endsWith(".tar.gz")) return ".tar.gz";
+      const macTag = multiMac
+        ? /arm64|aarch64/.test(lower)
+          ? " (Apple Silicon)"
+          : /x64|x86_64|intel/.test(lower)
+            ? " (Intel)"
+            : ""
+        : "";
+      if (lower.endsWith(".dmg")) return `.dmg${macTag}`;
+      if (lower.endsWith(".app.tar.gz") || lower.endsWith(".tar.gz")) return `.tar.gz${macTag}`;
       return name;
     };
 
     const linuxAssets = assets.filter((a) => /\.(appimage|deb|rpm)$/i.test(a.name));
-    const winAssets = assets.filter((a) => /\.(zip|exe|msi)$/i.test(a.name) && /win|x64|portable/i.test(a.name));
+    const winAssets = assets.filter((a) => /\.(zip|exe|msi)$/i.test(a.name) && /win|x64|portable|setup/i.test(a.name));
     const macAssets = assets.filter((a) => /\.(dmg|tar\.gz)$/i.test(a.name) && /mac|darwin|apple|aarch64|universal/i.test(a.name));
 
     if (linuxAssets.length) {
       const pref = linuxAssets.find((a) => /\.appimage$/i.test(a.name)) || linuxAssets[0];
       OS_CATALOG.linux.primaryUrl = pref.browser_download_url;
-      OS_CATALOG.linux.sizeLabel = OS_CATALOG.linux.sizeLabel || formatBytes(pref.size);
+      OS_CATALOG.linux.sizeLabel = formatBytes(pref.size) || OS_CATALOG.linux.sizeLabel;
       OS_CATALOG.linux.packages = linuxAssets.map((a) => ({
         label: cleanExtLabel(a.name),
         url: a.browser_download_url
       }));
     }
     if (winAssets.length) {
-      OS_CATALOG.windows.primaryUrl = winAssets[0].browser_download_url;
-      OS_CATALOG.windows.sizeLabel = OS_CATALOG.windows.sizeLabel || formatBytes(winAssets[0].size);
+      const pref = winAssets.find((a) => /\.exe$/i.test(a.name)) || winAssets[0];
+      OS_CATALOG.windows.primaryUrl = pref.browser_download_url;
+      OS_CATALOG.windows.sizeLabel = formatBytes(pref.size) || OS_CATALOG.windows.sizeLabel;
       OS_CATALOG.windows.packages = winAssets.map((a) => ({
         label: cleanExtLabel(a.name),
         url: a.browser_download_url
       }));
     }
     if (macAssets.length) {
-      OS_CATALOG.macos.primaryUrl = macAssets[0].browser_download_url;
-      OS_CATALOG.macos.sizeLabel = OS_CATALOG.macos.sizeLabel || formatBytes(macAssets[0].size);
+      const multiMac = macAssets.filter((a) => /\.dmg$/i.test(a.name)).length > 1;
+      const pref =
+        macAssets.find((a) => /arm64|aarch64/i.test(a.name) && /\.dmg$/i.test(a.name)) ||
+        macAssets.find((a) => /\.dmg$/i.test(a.name)) ||
+        macAssets[0];
+      OS_CATALOG.macos.primaryUrl = pref.browser_download_url;
+      OS_CATALOG.macos.sizeLabel = formatBytes(pref.size) || OS_CATALOG.macos.sizeLabel;
       OS_CATALOG.macos.packages = macAssets.map((a) => ({
-        label: cleanExtLabel(a.name),
+        label: cleanExtLabel(a.name, multiMac),
         url: a.browser_download_url
       }));
     }
@@ -766,10 +780,12 @@
     detectedOs = detectVisitorOs();
     renderSelectedOs(detectedOs);
 
+    let hasManifest = false;
     try {
       const res = await fetch(REPO_LATEST_JSON, { cache: "no-store" });
       if (res.ok) {
         applyLatestJson(await res.json());
+        hasManifest = true;
       }
     } catch (_) {
       // Repo may not have a public release published yet
@@ -781,15 +797,17 @@
       });
       if (apiRes.ok) {
         applyGithubRelease(await apiRes.json());
-      } else {
+      } else if (!hasManifest) {
         OS_CATALOG.linux.primaryUrl = RELEASES_PAGE;
         OS_CATALOG.windows.primaryUrl = RELEASES_PAGE;
         OS_CATALOG.macos.primaryUrl = RELEASES_PAGE;
       }
     } catch (_) {
-      OS_CATALOG.linux.primaryUrl = RELEASES_PAGE;
-      OS_CATALOG.windows.primaryUrl = RELEASES_PAGE;
-      OS_CATALOG.macos.primaryUrl = RELEASES_PAGE;
+      if (!hasManifest) {
+        OS_CATALOG.linux.primaryUrl = RELEASES_PAGE;
+        OS_CATALOG.windows.primaryUrl = RELEASES_PAGE;
+        OS_CATALOG.macos.primaryUrl = RELEASES_PAGE;
+      }
     }
 
     renderSelectedOs(selectedOs);

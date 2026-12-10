@@ -1,6 +1,6 @@
-//! Opus 16k mono + liệt kê thiết bị ALSA/PulseAudio.
+//! Opus 16k mono + thu/phát âm thanh đa nền tảng (Linux PulseAudio/PipeWire AEC; Windows WASAPI & macOS CoreAudio qua `cpal`).
 
-use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -27,6 +27,7 @@ fn normalize_pulse_device(dev: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn spawn_pulse_capture(input: &str) -> Option<Child> {
     Command::new("ffmpeg")
         .args([
@@ -69,6 +70,7 @@ fn spawn_pulse_capture(input: &str) -> Option<Child> {
         .ok()
 }
 
+#[allow(dead_code)]
 fn spawn_pulse_playback(output: &str) -> Option<(Child, ChildStdin)> {
     let mut child = Command::new("ffmpeg")
         .args([
@@ -114,6 +116,7 @@ fn spawn_pulse_playback(output: &str) -> Option<(Child, ChildStdin)> {
 /// Playback riêng cho `GroupAudioEngine` (không chạm `AudioEngine` của gọi 1-1):
 /// `-fragment_size 1280` (= 40 ms @ 16 kHz mono s16le = 2 khung 20 ms) để PipeWire
 /// không cạn buffer mỗi lần scheduler trễ 1–2 ms gây tiếng "rẹc rẹc".
+#[allow(dead_code)]
 fn spawn_group_pulse_playback(output: &str) -> Option<(Child, ChildStdin)> {
     let mut child = Command::new("ffmpeg")
         .args([
@@ -164,8 +167,10 @@ fn spawn_group_pulse_playback(output: &str) -> Option<(Child, ChildStdin)> {
 // Nếu máy không có PipeWire/AEC plugin (thuần PulseAudio/ALSA) thì trả `None`
 // và engine quay về thu/phát trực tiếp như cũ.
 
+#[allow(dead_code)]
 static EC_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+#[allow(dead_code)]
 const EC_CONFIG: &str = r#"context.properties = {
     log.level = 0
     default.clock.rate = 48000
@@ -206,6 +211,7 @@ context.modules = [
 ]
 "#;
 
+#[allow(dead_code)]
 fn command_exists(name: &str) -> bool {
     std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
@@ -222,6 +228,7 @@ fn env_flag(name: &str, default: bool) -> bool {
     }
 }
 
+#[allow(dead_code)]
 fn pactl_device_names(kind: &str) -> Vec<String> {
     let Ok(out) = Command::new("pactl")
         .args(["list", "short", kind])
@@ -245,6 +252,7 @@ fn pactl_device_names(kind: &str) -> Vec<String> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn ec_target(name: &str) -> String {
     let name = name.trim();
     if name.is_empty() || name == "default" {
@@ -266,74 +274,81 @@ struct EchoCancel {
 
 impl EchoCancel {
     fn start(mic: &str, speaker: &str, noise_suppression: bool) -> Option<Self> {
-        if !command_exists("pipewire") || !command_exists("pactl") {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (mic, speaker, noise_suppression);
             return None;
         }
-        let tag = format!(
-            "zalux_ec_{}_{}",
-            std::process::id(),
-            EC_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        );
-        let source = format!("{tag}_source");
-        let sink = format!("{tag}_sink");
-        let conf = std::env::temp_dir().join(format!("{tag}.conf"));
-        let text = EC_CONFIG
-            .replace("@TAG@", &tag)
-            .replace("@MIC@", &ec_target(mic))
-            .replace("@SPEAKER@", &ec_target(speaker))
-            .replace("@NS@", if noise_suppression { "true" } else { "false" });
-        std::fs::write(&conf, text).ok()?;
-
-        let mut cmd = Command::new("pipewire");
-        cmd.arg("-c")
-            .arg(&conf)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
         #[cfg(target_os = "linux")]
         {
-            use std::os::unix::process::CommandExt;
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                    Ok(())
-                });
+            if !command_exists("pipewire") || !command_exists("pactl") {
+                return None;
             }
-        }
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => {
+            let tag = format!(
+                "zalux_ec_{}_{}",
+                std::process::id(),
+                EC_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            );
+            let source = format!("{tag}_source");
+            let sink = format!("{tag}_sink");
+            let conf = std::env::temp_dir().join(format!("{tag}.conf"));
+            let text = EC_CONFIG
+                .replace("@TAG@", &tag)
+                .replace("@MIC@", &ec_target(mic))
+                .replace("@SPEAKER@", &ec_target(speaker))
+                .replace("@NS@", if noise_suppression { "true" } else { "false" });
+            std::fs::write(&conf, text).ok()?;
+
+            let mut cmd = Command::new("pipewire");
+            cmd.arg("-c")
+                .arg(&conf)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    cmd.pre_exec(|| {
+                        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                        Ok(())
+                    });
+                }
+            }
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = std::fs::remove_file(&conf);
+                    return None;
+                }
+            };
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut ready = false;
+            while Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                if pactl_device_names("sources").iter().any(|n| n == &source)
+                    && pactl_device_names("sinks").iter().any(|n| n == &sink)
+                {
+                    ready = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            if !ready {
+                let _ = child.kill();
+                let _ = child.wait();
                 let _ = std::fs::remove_file(&conf);
                 return None;
             }
-        };
-
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut ready = false;
-        while Instant::now() < deadline {
-            if child.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            if pactl_device_names("sources").iter().any(|n| n == &source)
-                && pactl_device_names("sinks").iter().any(|n| n == &sink)
-            {
-                ready = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
+            Some(Self {
+                source,
+                sink,
+                conf,
+                child,
+            })
         }
-        if !ready {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = std::fs::remove_file(&conf);
-            return None;
-        }
-        Some(Self {
-            source,
-            sink,
-            conf,
-            child,
-        })
     }
 
     fn stop(&mut self) {
@@ -364,6 +379,341 @@ fn kill_and_reap(slot: &Mutex<Option<Child>>) {
     if let Some(mut c) = slot.lock().unwrap().take() {
         let _ = c.kill();
         let _ = c.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backend âm thanh native đa nền tảng (`cpal`: Windows WASAPI / macOS CoreAudio)
+// Biên dịch & kiểm kiểu trên mọi OS; kích hoạt tại runtime trên non-Linux.
+// ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+struct StreamingDownsampler {
+    src_rate: f64,
+    dst_rate: f64,
+    phase: f64,
+    prev_sample: f32,
+    has_prev: bool,
+    pending: Vec<i16>,
+}
+
+#[allow(dead_code)]
+impl StreamingDownsampler {
+    fn new(src_rate: u32, dst_rate: u32) -> Self {
+        Self {
+            src_rate: src_rate.max(8_000) as f64,
+            dst_rate: dst_rate.max(8_000) as f64,
+            phase: 0.0,
+            prev_sample: 0.0,
+            has_prev: false,
+            pending: Vec::with_capacity(FRAME_SAMPLES * 2),
+        }
+    }
+
+    fn push_mono_f32(&mut self, samples: &[f32], mut on_frame: impl FnMut(Vec<i16>)) {
+        if samples.is_empty() {
+            return;
+        }
+        let step = self.src_rate / self.dst_rate;
+        let len = samples.len();
+        let mut pos = self.phase;
+        while pos < len as f64 {
+            let idx_f = pos.floor();
+            let frac = (pos - idx_f) as f32;
+            let s0 = if idx_f < 0.0 {
+                if self.has_prev {
+                    self.prev_sample
+                } else {
+                    samples[0]
+                }
+            } else {
+                samples[idx_f as usize]
+            };
+            let next_i = (idx_f as isize + 1).clamp(0, (len - 1) as isize) as usize;
+            let s1 = samples[next_i];
+            let val = (s0 + (s1 - s0) * frac).clamp(-1.0, 1.0);
+            self.pending.push((val * 32767.0).round() as i16);
+            if self.pending.len() >= FRAME_SAMPLES {
+                let frame: Vec<i16> = self.pending.drain(..FRAME_SAMPLES).collect();
+                on_frame(frame);
+            }
+            pos += step;
+        }
+        self.phase = pos - len as f64;
+        self.prev_sample = *samples.last().unwrap_or(&0.0);
+        self.has_prev = true;
+    }
+}
+
+#[allow(dead_code)]
+fn find_cpal_input_device(name: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    let trimmed = name.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+        let low = trimmed.to_ascii_lowercase();
+        if let Ok(devs) = host.input_devices() {
+            let mut sub_match: Option<cpal::Device> = None;
+            for d in devs {
+                let dn = dev_name(&d, "");
+                if dn.eq_ignore_ascii_case(trimmed) {
+                    return Some(d);
+                }
+                if sub_match.is_none() && dn.to_ascii_lowercase().contains(&low) {
+                    sub_match = Some(d);
+                }
+            }
+            if sub_match.is_some() {
+                return sub_match;
+            }
+        }
+    }
+    host.default_input_device()
+}
+
+#[allow(dead_code)]
+fn find_cpal_output_device(name: &str) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    let trimmed = name.trim();
+    if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+        let low = trimmed.to_ascii_lowercase();
+        if let Ok(devs) = host.output_devices() {
+            let mut sub_match: Option<cpal::Device> = None;
+            for d in devs {
+                let dn = dev_name(&d, "");
+                if dn.eq_ignore_ascii_case(trimmed) {
+                    return Some(d);
+                }
+                if sub_match.is_none() && dn.to_ascii_lowercase().contains(&low) {
+                    sub_match = Some(d);
+                }
+            }
+            if sub_match.is_some() {
+                return sub_match;
+            }
+        }
+    }
+    host.default_output_device()
+}
+
+#[allow(dead_code)]
+struct CpalCapture {
+    _stream: cpal::Stream,
+    rx: Receiver<Vec<i16>>,
+    alive: Arc<AtomicBool>,
+}
+
+#[allow(dead_code)]
+impl CpalCapture {
+    fn open(dev_name_hint: &str) -> Option<Self> {
+        let device = find_cpal_input_device(dev_name_hint)?;
+        let def_cfg = device.default_input_config().ok()?;
+        let src_rate = def_cfg.sample_rate().max(8_000);
+        let channels = (def_cfg.channels() as usize).max(1);
+        let fmt = def_cfg.sample_format();
+        let stream_cfg: cpal::StreamConfig = def_cfg.into();
+
+        let (tx, rx) = sync_channel::<Vec<i16>>(16);
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_err = alive.clone();
+        let err_fn = move |_err: cpal::Error| {
+            alive_err.store(false, Ordering::Relaxed);
+        };
+
+        let mut ds = StreamingDownsampler::new(src_rate, SAMPLE_RATE);
+        let stream = match fmt {
+            cpal::SampleFormat::F32 => device
+                .build_input_stream(
+                    stream_cfg,
+                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                        let mut mono = Vec::with_capacity(data.len() / channels + 1);
+                        for frame in data.chunks(channels) {
+                            let sum: f32 = frame.iter().copied().sum();
+                            mono.push(sum / frame.len().max(1) as f32);
+                        }
+                        ds.push_mono_f32(&mono, |f| {
+                            let _ = tx.try_send(f);
+                        });
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            cpal::SampleFormat::I16 => device
+                .build_input_stream(
+                    stream_cfg,
+                    move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                        let mut mono = Vec::with_capacity(data.len() / channels + 1);
+                        for frame in data.chunks(channels) {
+                            let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
+                            mono.push(sum / frame.len().max(1) as f32);
+                        }
+                        ds.push_mono_f32(&mono, |f| {
+                            let _ = tx.try_send(f);
+                        });
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            cpal::SampleFormat::U16 => device
+                .build_input_stream(
+                    stream_cfg,
+                    move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                        let mut mono = Vec::with_capacity(data.len() / channels + 1);
+                        for frame in data.chunks(channels) {
+                            let sum: f32 =
+                                frame.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).sum();
+                            mono.push(sum / frame.len().max(1) as f32);
+                        }
+                        ds.push_mono_f32(&mono, |f| {
+                            let _ = tx.try_send(f);
+                        });
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            _ => return None,
+        };
+        stream.play().ok()?;
+        Some(Self {
+            _stream: stream,
+            rx,
+            alive,
+        })
+    }
+
+    fn recv_frame(&self, stop: &AtomicBool, reload: &AtomicBool) -> Option<Vec<i16>> {
+        while !stop.load(Ordering::Relaxed)
+            && !reload.load(Ordering::Relaxed)
+            && self.alive.load(Ordering::Relaxed)
+        {
+            match self.rx.recv_timeout(Duration::from_millis(40)) {
+                Ok(frame) => return Some(frame),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        None
+    }
+}
+
+#[allow(dead_code)]
+struct CpalPlayback {
+    _stream: cpal::Stream,
+    ring: Arc<Mutex<VecDeque<f32>>>,
+    dst_rate: u32,
+    max_ring_samples: usize,
+    alive: Arc<AtomicBool>,
+}
+
+#[allow(dead_code)]
+impl CpalPlayback {
+    fn open(dev_name_hint: &str) -> Option<Self> {
+        let device = find_cpal_output_device(dev_name_hint)?;
+        let def_cfg = device.default_output_config().ok()?;
+        let dst_rate = def_cfg.sample_rate().max(8_000);
+        let channels = (def_cfg.channels() as usize).max(1);
+        let fmt = def_cfg.sample_format();
+        let stream_cfg: cpal::StreamConfig = def_cfg.into();
+
+        // Giữ bộ đệm tối đa ~240 ms mono ở tốc độ mẫu thiết bị để giữ độ trễ thấp.
+        let max_ring_samples = ((dst_rate as usize) * 240 / 1000).max(2048);
+        let ring: Arc<Mutex<VecDeque<f32>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(max_ring_samples)));
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_err = alive.clone();
+        let err_fn = move |_err: cpal::Error| {
+            alive_err.store(false, Ordering::Relaxed);
+        };
+
+        let ring_cb = ring.clone();
+        let stream = match fmt {
+            cpal::SampleFormat::F32 => device
+                .build_output_stream(
+                    stream_cfg,
+                    move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for frame in data.chunks_mut(channels) {
+                                let s = q.pop_front().unwrap_or(0.0);
+                                frame.fill(s);
+                            }
+                        } else {
+                            data.fill(0.0);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            cpal::SampleFormat::I16 => device
+                .build_output_stream(
+                    stream_cfg,
+                    move |data: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for frame in data.chunks_mut(channels) {
+                                let s = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0)
+                                    .round() as i16;
+                                frame.fill(s);
+                            }
+                        } else {
+                            data.fill(0);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            cpal::SampleFormat::U16 => device
+                .build_output_stream(
+                    stream_cfg,
+                    move |data: &mut [u16], _: &cpal::OutputCallbackInfo| {
+                        if let Ok(mut q) = ring_cb.lock() {
+                            for frame in data.chunks_mut(channels) {
+                                let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                                let s = ((f * 32767.0) + 32768.0).clamp(0.0, 65535.0) as u16;
+                                frame.fill(s);
+                            }
+                        } else {
+                            data.fill(32768);
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?,
+            _ => return None,
+        };
+        stream.play().ok()?;
+        Some(Self {
+            _stream: stream,
+            ring,
+            dst_rate,
+            max_ring_samples,
+            alive,
+        })
+    }
+
+    fn write_pcm_16k(&self, pcm: &[i16]) -> bool {
+        if !self.alive.load(Ordering::Relaxed) {
+            return false;
+        }
+        if pcm.is_empty() {
+            return true;
+        }
+        let mono_f32: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
+        let out = resample_linear(&mono_f32, SAMPLE_RATE, self.dst_rate);
+        if let Ok(mut q) = self.ring.lock() {
+            while q.len().saturating_add(out.len()) > self.max_ring_samples {
+                if q.pop_front().is_none() {
+                    break;
+                }
+            }
+            q.extend(out);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -444,58 +794,91 @@ impl AudioEngine {
                     Err(_) => return,
                 };
                 let silence = [0i16; FRAME_SAMPLES];
+                #[cfg(target_os = "linux")]
                 let mut raw = [0u8; FRAME_SAMPLES * 2];
 
                 while !stop.load(Ordering::Relaxed) {
                     cap_reload.store(false, Ordering::Relaxed);
                     let dev = input_dev.lock().unwrap().clone();
-                    let child = spawn_pulse_capture(&dev).or_else(|| {
-                        if dev != "default" {
-                            spawn_pulse_capture("default")
-                        } else {
-                            None
-                        }
-                    });
-                    let Some(mut child) = child else {
-                        thread::sleep(Duration::from_millis(200));
-                        continue;
-                    };
-                    let Some(mut stdout) = child.stdout.take() else {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        thread::sleep(Duration::from_millis(200));
-                        continue;
-                    };
-                    kill_and_reap(&store);
-                    *store.lock().unwrap() = Some(child);
-
-                    let mut closed = false;
-                    while !stop.load(Ordering::Relaxed) && !cap_reload.load(Ordering::Relaxed) {
-                        if stdout.read_exact(&mut raw).is_err() {
-                            break;
-                        }
-                        let pkt_res = if muted_cap.load(Ordering::Relaxed) {
-                            enc.encode(&silence)
-                        } else {
-                            let pcm: Vec<i16> = raw
-                                .chunks_exact(2)
-                                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                                .collect();
-                            enc.encode(&pcm)
+                    #[cfg(target_os = "linux")]
+                    {
+                        let child = spawn_pulse_capture(&dev).or_else(|| {
+                            if dev != "default" {
+                                spawn_pulse_capture("default")
+                            } else {
+                                None
+                            }
+                        });
+                        let Some(mut child) = child else {
+                            thread::sleep(Duration::from_millis(200));
+                            continue;
                         };
-                        if let Ok(pkt) = pkt_res {
-                            if tx.send(pkt).is_err() {
-                                closed = true;
+                        let Some(mut stdout) = child.stdout.take() else {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            thread::sleep(Duration::from_millis(200));
+                            continue;
+                        };
+                        kill_and_reap(&store);
+                        *store.lock().unwrap() = Some(child);
+
+                        let mut closed = false;
+                        while !stop.load(Ordering::Relaxed) && !cap_reload.load(Ordering::Relaxed) {
+                            if stdout.read_exact(&mut raw).is_err() {
                                 break;
                             }
+                            let pkt_res = if muted_cap.load(Ordering::Relaxed) {
+                                enc.encode(&silence)
+                            } else {
+                                let pcm: Vec<i16> = raw
+                                    .chunks_exact(2)
+                                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                    .collect();
+                                enc.encode(&pcm)
+                            };
+                            if let Ok(pkt) = pkt_res {
+                                if tx.send(pkt).is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        kill_and_reap(&store);
+                        if closed || stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !cap_reload.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(120));
                         }
                     }
-                    kill_and_reap(&store);
-                    if closed || stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if !cap_reload.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(120));
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = &store;
+                        let Some(cap) = CpalCapture::open(&dev) else {
+                            thread::sleep(Duration::from_millis(250));
+                            continue;
+                        };
+                        let mut closed = false;
+                        while let Some(pcm) = cap.recv_frame(&stop, &cap_reload) {
+                            let pkt_res = if muted_cap.load(Ordering::Relaxed) {
+                                enc.encode(&silence)
+                            } else {
+                                enc.encode(&pcm)
+                            };
+                            if let Ok(pkt) = pkt_res {
+                                if tx.send(pkt).is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        drop(cap);
+                        if closed || stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !cap_reload.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(120));
+                        }
                     }
                 }
             });
@@ -514,6 +897,7 @@ impl AudioEngine {
                     Ok(d) => d,
                     Err(_) => return,
                 };
+                #[cfg(target_os = "linux")]
                 let open_sink = |store: &Mutex<Option<Child>>, dev: &str| -> Option<ChildStdin> {
                     kill_and_reap(store);
                     let spawned = spawn_pulse_playback(dev).or_else(|| {
@@ -528,9 +912,15 @@ impl AudioEngine {
                     Some(stdin)
                 };
 
+                #[cfg(target_os = "linux")]
                 let mut stdin_opt: Option<ChildStdin> = {
                     let initial = output_dev.lock().unwrap().clone();
                     open_sink(&store, &initial)
+                };
+                #[cfg(not(target_os = "linux"))]
+                let mut cpal_sink: Option<CpalPlayback> = {
+                    let initial = output_dev.lock().unwrap().clone();
+                    CpalPlayback::open(&initial)
                 };
 
                 // seq mở rộng = (ROC << 16) | seq. Đệm 2 gói (~40 ms) trước khi phát;
@@ -544,10 +934,17 @@ impl AudioEngine {
                 let mut next_tick = Instant::now() + tick;
 
                 while !stop.load(Ordering::Relaxed) {
+                    #[cfg(target_os = "linux")]
                     if play_reload.swap(false, Ordering::Relaxed) || stdin_opt.is_none() {
                         drop(stdin_opt.take());
                         let dev = output_dev.lock().unwrap().clone();
                         stdin_opt = open_sink(&store, &dev);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    if play_reload.swap(false, Ordering::Relaxed) || cpal_sink.is_none() {
+                        drop(cpal_sink.take());
+                        let dev = output_dev.lock().unwrap().clone();
+                        cpal_sink = CpalPlayback::open(&dev);
                     }
 
                     while let Ok((seq, pkt)) = prx.try_recv() {
@@ -638,16 +1035,25 @@ impl AudioEngine {
                     if let Some(frame) = frame {
                         if speaker_off.load(Ordering::Relaxed) {
                             // Loa đang tắt: vẫn tiến jitter buffer nhưng không ghi ra thiết bị.
-                        } else if let Some(stdin) = stdin_opt.as_mut() {
-                            let mut bytes = Vec::with_capacity(frame.len() * 2);
-                            for s in frame {
-                                bytes.extend_from_slice(&s.to_le_bytes());
+                        } else {
+                            #[cfg(target_os = "linux")]
+                            if let Some(stdin) = stdin_opt.as_mut() {
+                                let mut bytes = Vec::with_capacity(frame.len() * 2);
+                                for s in frame {
+                                    bytes.extend_from_slice(&s.to_le_bytes());
+                                }
+                                if stdin.write_all(&bytes).is_err() {
+                                    drop(stdin_opt.take());
+                                    kill_and_reap(&store);
+                                } else {
+                                    let _ = stdin.flush();
+                                }
                             }
-                            if stdin.write_all(&bytes).is_err() {
-                                drop(stdin_opt.take());
-                                kill_and_reap(&store);
-                            } else {
-                                let _ = stdin.flush();
+                            #[cfg(not(target_os = "linux"))]
+                            if let Some(sink) = cpal_sink.as_ref() {
+                                if !sink.write_pcm_16k(&frame) {
+                                    drop(cpal_sink.take());
+                                }
                             }
                         }
                     }
@@ -660,7 +1066,10 @@ impl AudioEngine {
                         next_tick = now + tick;
                     }
                 }
+                #[cfg(target_os = "linux")]
                 drop(stdin_opt.take());
+                #[cfg(not(target_os = "linux"))]
+                drop(cpal_sink.take());
                 kill_and_reap(&store);
             });
         }
@@ -1095,6 +1504,7 @@ impl GroupAudioEngine {
                     Err(_) => return,
                 };
                 let silence = [0i16; FRAME_SAMPLES];
+                #[cfg(target_os = "linux")]
                 let mut raw = [0u8; FRAME_SAMPLES * 2];
                 let mut local_hold: u8 = 0;
                 let mut local_was_speaking = false;
@@ -1103,79 +1513,136 @@ impl GroupAudioEngine {
                 while !stop.load(Ordering::Relaxed) {
                     cap_reload.store(false, Ordering::Relaxed);
                     let dev = input_dev.lock().unwrap().clone();
-                    let child = spawn_pulse_capture(&dev).or_else(|| {
-                        if dev != "default" {
-                            spawn_pulse_capture("default")
-                        } else {
-                            None
-                        }
-                    });
-                    let Some(mut child) = child else {
-                        thread::sleep(Duration::from_millis(200));
-                        continue;
-                    };
-                    let Some(mut stdout) = child.stdout.take() else {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        thread::sleep(Duration::from_millis(200));
-                        continue;
-                    };
-                    kill_and_reap(&store);
-                    *store.lock().unwrap() = Some(child);
-
-                    let mut closed = false;
-                    while !stop.load(Ordering::Relaxed) && !cap_reload.load(Ordering::Relaxed) {
-                        if stdout.read_exact(&mut raw).is_err() {
-                            break;
-                        }
-                        let is_muted = muted_cap.load(Ordering::Relaxed);
-                        let pkt_res = if is_muted {
-                            local_hold = 0;
-                            enc.encode(&silence)
-                        } else {
-                            let pcm: Vec<i16> = raw
-                                .chunks_exact(2)
-                                .map(|c| i16::from_le_bytes([c[0], c[1]]))
-                                .collect();
-                            if frame_rms(&pcm) >= SPEAKING_RMS_THRESHOLD {
-                                local_hold = SPEAKING_HOLD_TICKS;
+                    #[cfg(target_os = "linux")]
+                    {
+                        let child = spawn_pulse_capture(&dev).or_else(|| {
+                            if dev != "default" {
+                                spawn_pulse_capture("default")
                             } else {
-                                local_hold = local_hold.saturating_sub(1);
+                                None
                             }
-                            enc.encode(&pcm)
+                        });
+                        let Some(mut child) = child else {
+                            thread::sleep(Duration::from_millis(200));
+                            continue;
                         };
-                        if local_ssrc != 0 {
-                            let now_sp = local_hold > 0;
-                            if now_sp != local_was_speaking {
-                                local_was_speaking = now_sp;
-                                let _ = stx.try_send((local_ssrc, now_sp));
-                            }
-                        }
-                        // Báo mức mic ~12 Hz cho đồng hồ đo trên UI (peak chuẩn hoá 0..1).
-                        frames = frames.wrapping_add(1);
-                        if frames % 4 == 0 {
-                            let peak = raw
-                                .chunks_exact(2)
-                                .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() as u32)
-                                .max()
-                                .unwrap_or(0) as f32
-                                / 32768.0;
-                            let lvl = if is_muted { 0.0 } else { peak.min(1.0) };
-                            let _ = ltx.try_send(lvl);
-                        }
-                        if let Ok(pkt) = pkt_res {
-                            if tx.send(pkt).is_err() {
-                                closed = true;
+                        let Some(mut stdout) = child.stdout.take() else {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            thread::sleep(Duration::from_millis(200));
+                            continue;
+                        };
+                        kill_and_reap(&store);
+                        *store.lock().unwrap() = Some(child);
+
+                        let mut closed = false;
+                        while !stop.load(Ordering::Relaxed) && !cap_reload.load(Ordering::Relaxed) {
+                            if stdout.read_exact(&mut raw).is_err() {
                                 break;
                             }
+                            let is_muted = muted_cap.load(Ordering::Relaxed);
+                            let pkt_res = if is_muted {
+                                local_hold = 0;
+                                enc.encode(&silence)
+                            } else {
+                                let pcm: Vec<i16> = raw
+                                    .chunks_exact(2)
+                                    .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                                    .collect();
+                                if frame_rms(&pcm) >= SPEAKING_RMS_THRESHOLD {
+                                    local_hold = SPEAKING_HOLD_TICKS;
+                                } else {
+                                    local_hold = local_hold.saturating_sub(1);
+                                }
+                                enc.encode(&pcm)
+                            };
+                            if local_ssrc != 0 {
+                                let now_sp = local_hold > 0;
+                                if now_sp != local_was_speaking {
+                                    local_was_speaking = now_sp;
+                                    let _ = stx.try_send((local_ssrc, now_sp));
+                                }
+                            }
+                            // Báo mức mic ~12 Hz cho đồng hồ đo trên UI (peak chuẩn hoá 0..1).
+                            frames = frames.wrapping_add(1);
+                            if frames % 4 == 0 {
+                                let peak = raw
+                                    .chunks_exact(2)
+                                    .map(|c| i16::from_le_bytes([c[0], c[1]]).unsigned_abs() as u32)
+                                    .max()
+                                    .unwrap_or(0) as f32
+                                    / 32768.0;
+                                let lvl = if is_muted { 0.0 } else { peak.min(1.0) };
+                                let _ = ltx.try_send(lvl);
+                            }
+                            if let Ok(pkt) = pkt_res {
+                                if tx.send(pkt).is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        kill_and_reap(&store);
+                        if closed || stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !cap_reload.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(120));
                         }
                     }
-                    kill_and_reap(&store);
-                    if closed || stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if !cap_reload.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(120));
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        let _ = &store;
+                        let Some(cap) = CpalCapture::open(&dev) else {
+                            thread::sleep(Duration::from_millis(250));
+                            continue;
+                        };
+                        let mut closed = false;
+                        while let Some(pcm) = cap.recv_frame(&stop, &cap_reload) {
+                            let is_muted = muted_cap.load(Ordering::Relaxed);
+                            let pkt_res = if is_muted {
+                                local_hold = 0;
+                                enc.encode(&silence)
+                            } else {
+                                if frame_rms(&pcm) >= SPEAKING_RMS_THRESHOLD {
+                                    local_hold = SPEAKING_HOLD_TICKS;
+                                } else {
+                                    local_hold = local_hold.saturating_sub(1);
+                                }
+                                enc.encode(&pcm)
+                            };
+                            if local_ssrc != 0 {
+                                let now_sp = local_hold > 0;
+                                if now_sp != local_was_speaking {
+                                    local_was_speaking = now_sp;
+                                    let _ = stx.try_send((local_ssrc, now_sp));
+                                }
+                            }
+                            frames = frames.wrapping_add(1);
+                            if frames % 4 == 0 {
+                                let peak = pcm
+                                    .iter()
+                                    .map(|s| s.unsigned_abs() as u32)
+                                    .max()
+                                    .unwrap_or(0) as f32
+                                    / 32768.0;
+                                let lvl = if is_muted { 0.0 } else { peak.min(1.0) };
+                                let _ = ltx.try_send(lvl);
+                            }
+                            if let Ok(pkt) = pkt_res {
+                                if tx.send(pkt).is_err() {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                        drop(cap);
+                        if closed || stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if !cap_reload.load(Ordering::Relaxed) {
+                            thread::sleep(Duration::from_millis(120));
+                        }
                     }
                 }
                 if local_ssrc != 0 && local_was_speaking {
@@ -1193,6 +1660,7 @@ impl GroupAudioEngine {
             let play_reload = play_reload.clone();
             thread::spawn(move || {
                 let mut mixer = MultiStreamOpusMixer::new();
+                #[cfg(target_os = "linux")]
                 let open_sink = |store: &Mutex<Option<Child>>, dev: &str| -> Option<ChildStdin> {
                     kill_and_reap(store);
                     let spawned = spawn_group_pulse_playback(dev).or_else(|| {
@@ -1207,15 +1675,25 @@ impl GroupAudioEngine {
                     Some(stdin)
                 };
 
+                #[cfg(target_os = "linux")]
                 let mut stdin_opt: Option<ChildStdin> = {
                     let initial = output_dev.lock().unwrap().clone();
                     open_sink(&store, &initial)
                 };
+                #[cfg(not(target_os = "linux"))]
+                let mut cpal_sink: Option<CpalPlayback> = {
+                    let initial = output_dev.lock().unwrap().clone();
+                    CpalPlayback::open(&initial)
+                };
                 let tick = Duration::from_millis(20);
                 let mut next_tick = Instant::now() + tick;
+                #[cfg(target_os = "linux")]
                 let mut sink_retry_ticks: u16 = if stdin_opt.is_none() { 50 } else { 0 };
+                #[cfg(not(target_os = "linux"))]
+                let mut sink_retry_ticks: u16 = if cpal_sink.is_none() { 50 } else { 0 };
 
                 while !stop.load(Ordering::Relaxed) {
+                    #[cfg(target_os = "linux")]
                     if play_reload.swap(false, Ordering::Relaxed)
                         || (stdin_opt.is_none() && sink_retry_ticks == 0)
                     {
@@ -1223,6 +1701,17 @@ impl GroupAudioEngine {
                         let dev = output_dev.lock().unwrap().clone();
                         stdin_opt = open_sink(&store, &dev);
                         sink_retry_ticks = if stdin_opt.is_none() { 50 } else { 0 };
+                    } else if sink_retry_ticks > 0 {
+                        sink_retry_ticks -= 1;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    if play_reload.swap(false, Ordering::Relaxed)
+                        || (cpal_sink.is_none() && sink_retry_ticks == 0)
+                    {
+                        drop(cpal_sink.take());
+                        let dev = output_dev.lock().unwrap().clone();
+                        cpal_sink = CpalPlayback::open(&dev);
+                        sink_retry_ticks = if cpal_sink.is_none() { 50 } else { 0 };
                     } else if sink_retry_ticks > 0 {
                         sink_retry_ticks -= 1;
                     }
@@ -1244,23 +1733,37 @@ impl GroupAudioEngine {
                         let _ = stx.try_send(delta);
                     }
                     if !speaker_off.load(Ordering::Relaxed) {
-                        let mut bytes = [0u8; FRAME_SAMPLES * 2];
-                        if let Some(mixed) = mixed_opt {
-                            for (i, &s) in mixed.iter().enumerate() {
-                                let le = s.to_le_bytes();
-                                bytes[i * 2] = le[0];
-                                bytes[i * 2 + 1] = le[1];
+                        #[cfg(target_os = "linux")]
+                        {
+                            let mut bytes = [0u8; FRAME_SAMPLES * 2];
+                            if let Some(mixed) = mixed_opt {
+                                for (i, &s) in mixed.iter().enumerate() {
+                                    let le = s.to_le_bytes();
+                                    bytes[i * 2] = le[0];
+                                    bytes[i * 2 + 1] = le[1];
+                                }
+                            }
+                            // Luôn ghi đủ 640 byte (20 ms) mỗi nhịp (kể cả im lặng khi chưa có tiếng)
+                            // để PipeWire/PulseAudio không bị xrun/underrun gây tiếng "rẹc rẹc".
+                            if let Some(stdin) = stdin_opt.as_mut() {
+                                if stdin.write_all(&bytes).is_err() {
+                                    drop(stdin_opt.take());
+                                    kill_and_reap(&store);
+                                    sink_retry_ticks = 50;
+                                } else {
+                                    let _ = stdin.flush();
+                                }
                             }
                         }
-                        // Luôn ghi đủ 640 byte (20 ms) mỗi nhịp (kể cả im lặng khi chưa có tiếng)
-                        // để PipeWire/PulseAudio không bị xrun/underrun gây tiếng "rẹc rẹc".
-                        if let Some(stdin) = stdin_opt.as_mut() {
-                            if stdin.write_all(&bytes).is_err() {
-                                drop(stdin_opt.take());
-                                kill_and_reap(&store);
-                                sink_retry_ticks = 50;
-                            } else {
-                                let _ = stdin.flush();
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            if let Some(mixed) = mixed_opt {
+                                if let Some(sink) = cpal_sink.as_ref() {
+                                    if !sink.write_pcm_16k(&mixed) {
+                                        drop(cpal_sink.take());
+                                        sink_retry_ticks = 50;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1276,7 +1779,10 @@ impl GroupAudioEngine {
                         next_tick = now + tick;
                     }
                 }
+                #[cfg(target_os = "linux")]
                 drop(stdin_opt.take());
+                #[cfg(not(target_os = "linux"))]
+                drop(cpal_sink.take());
                 kill_and_reap(&store);
             });
         }
@@ -1460,18 +1966,45 @@ fn dev_name(d: &cpal::Device, fallback: &str) -> String {
         .unwrap_or_else(|_| fallback.to_string())
 }
 
-/// Liệt kê input/output mặc định + cấu hình.
+/// Liệt kê đầy đủ thiết bị input/output (ưu tiên thiết bị mặc định lên đầu, khử trùng theo tên).
 pub fn list_devices() -> Result<Vec<DeviceInfo>, AudioError> {
     let host = cpal::default_host();
     let mut out = Vec::new();
+    let mut seen_in = std::collections::HashSet::<String>::new();
+    let mut seen_out = std::collections::HashSet::<String>::new();
+
     if let Some(d) = host.default_input_device() {
         if let Ok(cfg) = d.default_input_config() {
-            out.push(cfg_info(&cfg, true, dev_name(&d, "input")));
+            let name = dev_name(&d, "input");
+            seen_in.insert(name.clone());
+            out.push(cfg_info(&cfg, true, name));
+        }
+    }
+    if let Ok(devs) = host.input_devices() {
+        for d in devs {
+            if let Ok(cfg) = d.default_input_config() {
+                let name = dev_name(&d, "");
+                if !name.is_empty() && seen_in.insert(name.clone()) {
+                    out.push(cfg_info(&cfg, true, name));
+                }
+            }
         }
     }
     if let Some(d) = host.default_output_device() {
         if let Ok(cfg) = d.default_output_config() {
-            out.push(cfg_info(&cfg, false, dev_name(&d, "output")));
+            let name = dev_name(&d, "output");
+            seen_out.insert(name.clone());
+            out.push(cfg_info(&cfg, false, name));
+        }
+    }
+    if let Ok(devs) = host.output_devices() {
+        for d in devs {
+            if let Ok(cfg) = d.default_output_config() {
+                let name = dev_name(&d, "");
+                if !name.is_empty() && seen_out.insert(name.clone()) {
+                    out.push(cfg_info(&cfg, false, name));
+                }
+            }
         }
     }
     if out.is_empty() {
@@ -1694,5 +2227,24 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         assert!(gone, "node AEC còn sót sau stop(): {input}");
+    }
+
+    #[test]
+    fn streaming_downsampler_48k_to_16k_produces_exact_20ms_frames() {
+        let mut ds = StreamingDownsampler::new(48_000, SAMPLE_RATE);
+        let mut frames = Vec::new();
+        // 48000 Hz * 0.06s = 2880 samples -> đúng 3 khung 20ms @ 16kHz (3 * 320 = 960 samples).
+        let input: Vec<f32> = (0..2880)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5)
+            .collect();
+        // Đẩy từng lát lẻ (512 samples) giống callback WASAPI/CoreAudio.
+        for chunk in input.chunks(512) {
+            ds.push_mono_f32(chunk, |f| frames.push(f));
+        }
+        assert_eq!(frames.len(), 3);
+        for f in &frames {
+            assert_eq!(f.len(), FRAME_SAMPLES);
+            assert!(frame_rms(f) > 5_000, "phải giữ nguyên năng lượng sóng sin 440Hz");
+        }
     }
 }

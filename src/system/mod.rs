@@ -56,14 +56,46 @@ pub fn startup_grace_active() -> bool {
     in_startup_grace(BOOT_MS.load(std::sync::atomic::Ordering::SeqCst), unix_ms())
 }
 
+const BUNDLED_EMOJI_MAP: &[u8] = include_bytes!("../../ui/assets/emoji-map.json");
+const BUNDLED_EMOJI_SPRITE: &[u8] = include_bytes!("../../ui/assets/emoji-sprite.png");
+
+/// Tự động giải nén bộ tài nguyên emoji Zalo (`emoji-map.json` + `emoji-sprite.png`) vào
+/// thư mục dữ liệu ứng dụng (`<data_dir>`) nếu chưa tồn tại.
+/// Bảo đảm 100% các bản cài đặt sạch trên Windows (Installer / Portable `.exe`), macOS `.app`
+/// và Linux (`.AppImage` / `.deb` / `.rpm`) luôn có đầy đủ Emoji Picker và font màu `sbix`
+/// mà không phụ thuộc đường dẫn `CARGO_MANIFEST_DIR` hay thư mục repo gốc.
+pub fn ensure_bundled_emoji_assets_in(dir: &std::path::Path) {
+    let map_path = dir.join("emoji-map.json");
+    let sprite_path = dir.join("emoji-sprite.png");
+    if map_path.is_file() && sprite_path.is_file() {
+        return;
+    }
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    if !map_path.is_file() {
+        let tmp = dir.join("emoji-map.json.tmp");
+        if std::fs::write(&tmp, BUNDLED_EMOJI_MAP).is_ok() {
+            let _ = std::fs::rename(&tmp, &map_path);
+        }
+    }
+    if !sprite_path.is_file() {
+        let tmp = dir.join("emoji-sprite.png.tmp");
+        if std::fs::write(&tmp, BUNDLED_EMOJI_SPRITE).is_ok() {
+            let _ = std::fs::rename(&tmp, &sprite_path);
+        }
+    }
+}
+
 /// Bộ quản lý tích hợp desktop shell thuần Rust.
 pub struct SystemManager;
 
 impl SystemManager {
-    /// Khởi tạo notification, sounds, desktop entry (appicon) và DBus SNI tray.
+    /// Khởi tạo notification, sounds, emoji assets, desktop entry (appicon) và system tray.
     pub fn install(event_tx: EventTx) {
         notification::set_event_tx(event_tx.clone());
         sound::prepare(&sound::sounds_dir());
+        ensure_bundled_emoji_assets_in(&window_state::shell_data_dir());
         appicon::ensure_installed();
         tray::install(event_tx);
     }
@@ -220,5 +252,21 @@ mod tests {
     #[test]
     fn startup_grace_survives_clock_noise() {
         assert!(!in_startup_grace(2_000, 1_000));
+    }
+
+    #[test]
+    fn bundled_emoji_assets_extract_cleanly_to_fresh_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "zalux-emoji-extract-test-{}-{}",
+            std::process::id(),
+            unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_bundled_emoji_assets_in(&dir);
+        let map = std::fs::read(dir.join("emoji-map.json")).expect("emoji-map.json");
+        let sprite = std::fs::read(dir.join("emoji-sprite.png")).expect("emoji-sprite.png");
+        assert!(map.len() > 10_000);
+        assert!(sprite.starts_with(&[0x89, b'P', b'N', b'G']));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

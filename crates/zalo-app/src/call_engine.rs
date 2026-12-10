@@ -1550,6 +1550,7 @@ pub fn save_audio_device_pref(
     }
 }
 
+#[cfg(target_os = "linux")]
 fn pactl_default_device(arg: &str) -> Option<String> {
     let out = std::process::Command::new("pactl").arg(arg).output().ok()?;
     if !out.status.success() {
@@ -1567,6 +1568,11 @@ fn pactl_default_device(arg: &str) -> Option<String> {
     } else {
         Some(name)
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pactl_default_device(_arg: &str) -> Option<String> {
+    None
 }
 
 /// Lấy cặp `(mic, speaker)` mặc định hệ thống (ưu tiên `pactl get-default-source/sink`, fallback `"default"`).
@@ -1597,6 +1603,7 @@ pub fn preferred_audio_devices(data_dir: &std::path::Path) -> (String, String) {
 /// Liệt kê micro & loa thật (lọc thiết bị ảo `.monitor` / `echo-cancel` qua `pactl`,
 /// fallback `zalo_media::audio::list_devices()`). Trả `(inputs, outputs)` dạng `(id, label)`.
 pub fn list_audio_devices() -> (Vec<(String, String)>, Vec<(String, String)>) {
+    #[cfg(target_os = "linux")]
     fn parse_pactl(kind: &str) -> Vec<(String, String)> {
         let Ok(out) = std::process::Command::new("pactl")
             .args(["list", kind])
@@ -1642,6 +1649,11 @@ pub fn list_audio_devices() -> (Vec<(String, String)>, Vec<(String, String)>) {
         }
         flush(&mut cur_name, &mut cur_desc, &mut res);
         res
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn parse_pactl(_kind: &str) -> Vec<(String, String)> {
+        Vec::new()
     }
 
     let mut inputs = parse_pactl("sources");

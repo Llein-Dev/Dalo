@@ -510,7 +510,7 @@ fn dbg(line: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/tmp/zalo-media-debug.log")
+        .open(std::env::temp_dir().join("zalo-media-debug.log"))
     {
         let _ = writeln!(f, "{line}");
     }
@@ -1042,7 +1042,7 @@ impl MediaTransport {
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open("/tmp/zalo-srtp-in.log")
+                .open(std::env::temp_dir().join("zalo-srtp-in.log"))
             {
                 let full: String = srtp.iter().map(|b| format!("{b:02x}")).collect();
                 let _ = writeln!(f, "{}", full);

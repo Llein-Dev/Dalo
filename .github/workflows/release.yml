@@ -136,8 +136,18 @@ jobs:
             choco install innosetup -y
           }
           # Strawberry Perl must precede Git's MSYS /usr/bin/perl so openssl-src Configure VC-WIN64A succeeds.
+          # Do NOT add C:\Strawberry\c\bin (contains MinGW gcc/windres/gmake which conflicts with MSVC).
           "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          "C:\Strawberry\c\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Configure MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Verify Windows tests compile and pass
+        shell: pwsh
+        run: |
+          cargo test --workspace --no-run
+          cargo test --bin zalux-r -- --skip live
+          cargo test -p zalo-media --lib
       - name: Build release binary (with embedded zalux.ico)
         shell: pwsh
         run: |

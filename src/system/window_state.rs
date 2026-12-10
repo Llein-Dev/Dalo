@@ -416,6 +416,17 @@ fn settings_mutex() -> &'static std::sync::Mutex<ShellSettings> {
                 }
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            if let Some(exists) = query_windows_autostart_enabled() {
+                if st.autostart != exists {
+                    st.autostart = exists;
+                } else if exists {
+                    // Nếu người dùng di chuyển thư mục Portable .exe, tự cập nhật lại đường dẫn Run key.
+                    sync_autostart(true);
+                }
+            }
+        }
         std::sync::Mutex::new(st)
     })
 }
@@ -451,6 +462,23 @@ pub fn sync_autostart(enabled: bool) {
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(&path, content);
     }
+}
+
+/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\Zalux` có đang tồn tại không.
+#[cfg(target_os = "windows")]
+fn query_windows_autostart_enabled() -> Option<bool> {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let status = std::process::Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["query", RUN_KEY, "/v", "Zalux"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()?;
+    Some(status.success())
 }
 
 /// Đồng bộ tự khởi động trên Windows qua Registry user-scope (`HKCU\...\Run`, không cần UAC).

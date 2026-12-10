@@ -78,6 +78,38 @@ impl AnnexBParser {
     }
 }
 
+/// Tìm đường dẫn thực thi `ffmpeg` / `ffprobe` (ưu tiên binary nằm cạnh `current_exe()`
+/// cho bản Windows/macOS đóng gói kèm, sau đó mới fallback về `PATH` hệ thống).
+pub fn resolve_media_tool(name: &str) -> std::path::PathBuf {
+    #[cfg(target_os = "windows")]
+    let file_name = if name.to_ascii_lowercase().ends_with(".exe") {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    };
+    #[cfg(not(target_os = "windows"))]
+    let file_name = name.to_string();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(&file_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+            let in_bin = dir.join("bin").join(&file_name);
+            if in_bin.is_file() {
+                return in_bin;
+            }
+        }
+    }
+    std::path::PathBuf::from(name)
+}
+
+/// Đường dẫn `ffmpeg` ưu tiên cạnh binary hiện tại rồi fallback `PATH`.
+pub fn ffmpeg_executable() -> std::path::PathBuf {
+    resolve_media_tool("ffmpeg")
+}
+
 /// Ẩn cửa sổ CMD khi chạy tiến trình con `ffmpeg` trên Windows GUI (`windows_subsystem = "windows"`).
 fn apply_no_window(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
@@ -200,7 +232,7 @@ impl VideoCapture {
             // từ chối 15fps). Bỏ `slice-max-size=1100` (từng chẻ 1 frame thành 8-12 slice gây rách hình
             // khi gửi sang điện thoại) và bật `aud=1:repeat-headers=1` để gom trọn vẹn từng Access Unit;
             // `packetize_zrtc_annexb` sẽ tự phân mảnh chuẩn ZRTC 1140B.
-            let mut cmd = Command::new("ffmpeg");
+            let mut cmd = Command::new(ffmpeg_executable());
             apply_no_window(&mut cmd);
             cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
             cmd.args(&in_args);
@@ -288,7 +320,7 @@ impl VideoCapture {
                 height,
                 true,
             );
-            let mut cmd = Command::new("ffmpeg");
+            let mut cmd = Command::new(ffmpeg_executable());
             apply_no_window(&mut cmd);
             cmd.args([
                 "-nostdin",
@@ -618,7 +650,7 @@ impl VideoCapture {
         let max_w = max_w.clamp(640, 1920) & !1;
         let gop = ((fps * 3) / 2).clamp(15, 30).to_string();
         let scale_filter = format!("scale='min({max_w},iw)':-2,format=yuv420p");
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(ffmpeg_executable());
         apply_no_window(&mut cmd);
         let c = cmd
             .args([
@@ -798,7 +830,7 @@ impl VideoDecoder {
             let stop = stop.clone();
             let child = child.clone();
             thread::spawn(move || {
-                let mut cmd = Command::new("ffmpeg");
+                let mut cmd = Command::new(ffmpeg_executable());
                 apply_no_window(&mut cmd);
                 let c = cmd
                     .args([

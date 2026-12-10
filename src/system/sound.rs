@@ -13,6 +13,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_os = "windows"))]
 use tracing::debug;
 use serde_json::Value;
 
@@ -377,10 +378,118 @@ fn player_args(player: &str, file: &Path) -> Vec<String> {
 
 static PREVIEW_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
     std::sync::OnceLock::new();
+#[cfg(target_os = "windows")]
+static PREVIEW_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static MCI_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static RING_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static RING_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
     std::sync::OnceLock::new();
 
+#[cfg(target_os = "windows")]
+mod win_audio {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::Duration;
+
+    use super::MCI_SEQ;
+
+    #[link(name = "winmm")]
+    extern "system" {
+        fn mciSendStringW(
+            lpsz_command: *const u16,
+            lpsz_return_string: *mut u16,
+            cch_return: u32,
+            hwnd_callback: *mut core::ffi::c_void,
+        ) -> u32;
+    }
+
+    fn mci_send(cmd: &str) -> (u32, String) {
+        let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = [0u16; 128];
+        let rc = unsafe {
+            mciSendStringW(
+                wide.as_ptr(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                core::ptr::null_mut(),
+            )
+        };
+        let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let text = String::from_utf16_lossy(&buf[..nul]);
+        (rc, text)
+    }
+
+    fn sanitize_mci_path(file: &Path) -> String {
+        file.to_string_lossy().replace('"', "")
+    }
+
+    /// Phát tệp MP3/WAV bằng Windows Multimedia MCI (`winmm.dll`) — 0 cửa sổ CMD, 0 công cụ ngoài.
+    /// Chạy mở + phát + theo dõi + đóng trên cùng một luồng để bảo đảm an toàn MCI thread-affinity.
+    pub fn play_blocking_until(file: &Path, should_continue: impl Fn() -> bool) -> bool {
+        let alias = format!("zalux_snd_{}", MCI_SEQ.fetch_add(1, Ordering::Relaxed));
+        let path = sanitize_mci_path(file);
+        let open_cmd = format!("open \"{path}\" type mpegvideo alias {alias}");
+        if mci_send(&open_cmd).0 != 0 {
+            let fallback_open = format!("open \"{path}\" alias {alias}");
+            if mci_send(&fallback_open).0 != 0 {
+                return false;
+            }
+        }
+        let play_cmd = format!("play {alias}");
+        if mci_send(&play_cmd).0 != 0 {
+            let _ = mci_send(&format!("close {alias}"));
+            return false;
+        }
+        let status_cmd = format!("status {alias} mode");
+        loop {
+            if !should_continue() {
+                let _ = mci_send(&format!("stop {alias}"));
+                break;
+            }
+            let (rc, mode) = mci_send(&status_cmd);
+            if rc != 0 || !mode.trim().eq_ignore_ascii_case("playing") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let _ = mci_send(&format!("close {alias}"));
+        true
+    }
+
+    pub fn play_oneshot_async(file: std::path::PathBuf) {
+        let _ = std::thread::Builder::new()
+            .name("zalux-win-sound".into())
+            .spawn(move || {
+                let start = std::time::Instant::now();
+                let _ = play_blocking_until(&file, || start.elapsed() < Duration::from_secs(12));
+            });
+    }
+
+    pub fn play_preview_async(file: std::path::PathBuf, gen: u64, gen_cell: &'static AtomicU64) {
+        let _ = std::thread::Builder::new()
+            .name("zalux-win-preview".into())
+            .spawn(move || {
+                let _ = play_blocking_until(&file, || gen_cell.load(Ordering::SeqCst) == gen);
+            });
+    }
+
+    pub fn run_ringtone_loop(file: std::path::PathBuf, active: &'static AtomicBool) {
+        while active.load(Ordering::SeqCst) {
+            if !play_blocking_until(&file, || active.load(Ordering::SeqCst)) {
+                break;
+            }
+            for _ in 0..8 {
+                if !active.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn spawn_player(file: &Path) -> Option<std::process::Child> {
     let is_wav = file
         .extension()
@@ -402,6 +511,10 @@ fn spawn_player(file: &Path) -> Option<std::process::Child> {
 
 /// Dừng bản nghe thử đang phát (nếu có).
 pub fn stop_preview() {
+    #[cfg(target_os = "windows")]
+    {
+        PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
         if let Some(mut c) = g.take() {
             let _ = c.kill();
@@ -413,6 +526,13 @@ pub fn stop_preview() {
 /// Nghe thử âm thanh trong Zalux Studio (tự ngắt bản đang phát trước đó).
 pub fn play_preview(file: &Path) {
     stop_preview();
+    #[cfg(target_os = "windows")]
+    {
+        let gen = PREVIEW_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        win_audio::play_preview_async(file.to_path_buf(), gen, &PREVIEW_GEN);
+        return;
+    }
+    #[cfg(not(target_os = "windows"))]
     if let Some(child) = spawn_player(file) {
         if let Ok(mut g) = PREVIEW_CHILD.get_or_init(|| std::sync::Mutex::new(None)).lock() {
             *g = Some(child);
@@ -456,6 +576,12 @@ pub fn start_ringtone_loop() {
         return;
     };
     std::thread::spawn(move || {
+        #[cfg(target_os = "windows")]
+        {
+            win_audio::run_ringtone_loop(file, &RING_ACTIVE);
+            return;
+        }
+        #[cfg(not(target_os = "windows"))]
         while RING_ACTIVE.load(Ordering::SeqCst) {
             let Some(child) = spawn_player(&file) else {
                 break;
@@ -540,37 +666,53 @@ const BUNDLED_SOUNDS: &[(&str, &[u8])] = &[
     ("ringtone-waiting.mp3", include_bytes!("../../assets/sounds/ringtone-waiting.mp3")),
 ];
 
+fn which_in_dirs<I>(dirs: I, name: &str, windows_exe: bool) -> bool
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    dirs.into_iter().any(|dir| {
+        if dir.join(name).is_file() {
+            return true;
+        }
+        if windows_exe && !name.to_ascii_lowercase().ends_with(".exe") {
+            return dir.join(format!("{name}.exe")).is_file();
+        }
+        false
+    })
+}
+
 fn which(name: &str) -> bool {
-    // tự dò PATH thay vì kéo `which` crate
-    let Ok(path) = std::env::var("PATH") else {
+    let Some(path) = std::env::var_os("PATH") else {
         return false;
     };
-    path.split(':')
-        .any(|dir| Path::new(dir).join(name).is_file())
+    which_in_dirs(std::env::split_paths(&path), name, cfg!(target_os = "windows"))
 }
 
 /// Phát file âm (best-effort, non-blocking — spawn detached).
 pub fn play(file: &Path) {
-    let is_wav = file
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("wav"))
-        .unwrap_or(false);
-    let Some(player) = choose_player(which, is_wav) else {
-        debug!("[shell] không có audio player nào — bỏ qua sound");
-        return;
-    };
-    let mut cmd = std::process::Command::new(player);
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(0x0800_0000);
+        win_audio::play_oneshot_async(file.to_path_buf());
+        return;
     }
-    cmd.args(player_args(player, file))
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if cmd.spawn().is_err() {
-        debug!("[shell] spawn {player} thất bại — bỏ qua sound");
+    #[cfg(not(target_os = "windows"))]
+    {
+        let is_wav = file
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("wav"))
+            .unwrap_or(false);
+        let Some(player) = choose_player(which, is_wav) else {
+            debug!("[shell] không có audio player nào — bỏ qua sound");
+            return;
+        };
+        let mut cmd = std::process::Command::new(player);
+        cmd.args(player_args(player, file))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if cmd.spawn().is_err() {
+            debug!("[shell] spawn {player} thất bại — bỏ qua sound");
+        }
     }
 }
 
@@ -844,6 +986,15 @@ mod tests {
         fs::write(dir.join("noti-evil.sh"), b"x").unwrap();
         let still = resolve_notification_sound(&dir, &ShellSettings::default()).unwrap();
         assert_eq!(still, dir.join("noti-chime.ogg"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn which_in_dirs_supports_windows_exe_suffix() {
+        let dir = temp_dir("which");
+        fs::write(dir.join("ffplay.exe"), b"mz").unwrap();
+        assert!(which_in_dirs(vec![dir.clone()], "ffplay", true));
+        assert!(!which_in_dirs(vec![dir.clone()], "ffplay", false));
         fs::remove_dir_all(&dir).ok();
     }
 }

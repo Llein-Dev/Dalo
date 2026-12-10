@@ -284,6 +284,31 @@ impl Drop for VideoPlayer {
     }
 }
 
+fn resolve_media_bin(name: &str) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let file_name = if name.to_ascii_lowercase().ends_with(".exe") {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    };
+    #[cfg(not(target_os = "windows"))]
+    let file_name = name.to_string();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(&file_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+            let in_bin = dir.join("bin").join(&file_name);
+            if in_bin.is_file() {
+                return in_bin;
+            }
+        }
+    }
+    PathBuf::from(name)
+}
+
 fn configure_hidden_command(cmd: &mut Command) {
     #[cfg(target_os = "windows")]
     {
@@ -310,7 +335,7 @@ pub fn scaled_even_dims(src_w: u32, src_h: u32, max_w: u32) -> (u32, u32) {
 
 /// Dò nhanh thông số video bằng `ffprobe` (không phụ thuộc OS).
 pub fn probe_video(path: &Path) -> VideoProbe {
-    let mut cmd = Command::new("ffprobe");
+    let mut cmd = Command::new(resolve_media_bin("ffprobe"));
     configure_hidden_command(&mut cmd);
     cmd.args([
         "-v",
@@ -423,7 +448,7 @@ fn run_video_decode_loop(
     playing_ref: Arc<AtomicBool>,
     shared_ref: Arc<Mutex<SharedState>>,
 ) {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(resolve_media_bin("ffmpeg"));
     configure_hidden_command(&mut cmd);
     cmd.args(["-v", "error", "-nostdin"]);
     if start_sec > 0.05 {
@@ -455,7 +480,9 @@ fn run_video_decode_loop(
                 playing_ref.store(false, Ordering::SeqCst);
                 if let Ok(mut s) = shared_ref.lock() {
                     s.loading = false;
-                    s.error = Some(format!("Không tìm thấy ffmpeg: {e}"));
+                    s.error = Some(format!(
+                        "Không tìm thấy ffmpeg (cài ffmpeg vào PATH hoặc đặt cạnh zalux-r): {e}"
+                    ));
                 }
             }
             return;
@@ -614,7 +641,7 @@ fn run_audio_decode_loop(
         return;
     }
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(resolve_media_bin("ffmpeg"));
     configure_hidden_command(&mut cmd);
     cmd.args(["-v", "error", "-nostdin"]);
     if start_sec > 0.05 {

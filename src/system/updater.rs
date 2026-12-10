@@ -662,11 +662,18 @@ where
         let _ = write!(&mut actual_hex, "{b:02x}");
     }
 
-    if let Some(expected) = release.sha256.as_deref() {
-        if let Err(err) = verify_sha256_hex(&actual_hex, expected) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
+    let Some(expected) = release
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        let _ = fs::remove_file(&tmp_path);
+        return Err("Bản phát hành thiếu mã kiểm tra SHA-256 bắt buộc".into());
+    };
+    if let Err(err) = verify_sha256_hex(&actual_hex, expected) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
     if let Some(pubkey) = EMBEDDED_PUBKEY_B64.filter(|s| !s.trim().is_empty()) {
@@ -792,6 +799,12 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
     Ok(())
 }
 
+/// Lệnh PowerShell giải nén an toàn qua biến môi trường (tránh lỗi `-Command` nối chuỗi
+/// bỏ qua `$args[0]`/`$args[1]` và tránh lỗi escape đường dẫn có dấu cách / tiếng Việt).
+#[allow(dead_code)]
+const WINDOWS_EXPAND_ARCHIVE_CMD: &str =
+    "Expand-Archive -LiteralPath $env:ZALUX_UPDATE_ZIP -DestinationPath $env:ZALUX_UPDATE_DEST -Force";
+
 #[cfg(target_os = "windows")]
 fn extract_windows_exe_from_zip(
     zip_path: &Path,
@@ -808,14 +821,14 @@ fn extract_windows_exe_from_zip(
         cmd.creation_flags(0x0800_0000);
     }
     let status = cmd
+        .env("ZALUX_UPDATE_ZIP", zip_path)
+        .env("ZALUX_UPDATE_DEST", &extract_dir)
         .args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Expand-Archive -LiteralPath $args[0] -DestinationPath $args[1] -Force",
+            WINDOWS_EXPAND_ARCHIVE_CMD,
         ])
-        .arg(zip_path)
-        .arg(&extract_dir)
         .status()
         .map_err(|e| format!("Không chạy được PowerShell giải nén: {e}"))?;
     if !status.success() {
@@ -989,5 +1002,12 @@ mod tests {
             }
         }"#;
         assert!(parse_manifest(bad_json, "linux-x86_64-appimage").is_err());
+    }
+
+    #[test]
+    fn windows_expand_command_uses_env_vars_not_broken_powershell_args() {
+        assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:ZALUX_UPDATE_ZIP"));
+        assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:ZALUX_UPDATE_DEST"));
+        assert!(!WINDOWS_EXPAND_ARCHIVE_CMD.contains("$args"));
     }
 }

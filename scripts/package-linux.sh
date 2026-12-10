@@ -65,7 +65,7 @@ Name:           zalux-r
 Version:        ${VERSION}
 Release:        1%{?dist}
 Summary:        Lightweight native Rust desktop client for Zalo
-License:        MIT
+License:        GPL-3.0-only
 Requires:       vulkan-loader, libxkbcommon
 Recommends:     ffmpeg-free
 %global debug_package %{nil}

@@ -444,6 +444,31 @@ pub fn reveal_in_folder(path: &str) {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        if pb.is_file() {
+            use std::os::windows::process::CommandExt as _;
+            let mut cmd = std::process::Command::new("explorer");
+            cmd.creation_flags(0x0800_0000)
+                .arg("/select,")
+                .arg(pb);
+            if cmd.spawn().is_ok() {
+                return;
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if pb.is_file()
+            && std::process::Command::new("open")
+                .arg("-R")
+                .arg(pb)
+                .spawn()
+                .is_ok()
+        {
+            return;
+        }
+    }
     let target = if pb.is_dir() {
         pb.to_path_buf()
     } else {

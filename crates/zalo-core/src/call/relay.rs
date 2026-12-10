@@ -84,7 +84,7 @@ fn dbg(line: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/tmp/zalo-relay-debug.log")
+        .open(std::env::temp_dir().join("zalo-relay-debug.log"))
     {
         let _ = writeln!(f, "{line}");
     }

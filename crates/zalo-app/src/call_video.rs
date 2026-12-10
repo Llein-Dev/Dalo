@@ -204,6 +204,7 @@ pub fn is_ir_camera_label(label: &str) -> bool {
 /// - `Some(true)`: chỉ xuất ảnh xám/đơn sắc (`gray`/`grey`/`y16`/`y8`), không có màu → camera IR.
 /// - `Some(false)`: có định dạng màu (`yuyv`/`nv12`/`rgb`/`bgr`/`uyvy`/`mjpeg` không kèm `gray`).
 /// - `None`: không mở hoặc không xác định được (ví dụ metadata node).
+#[cfg(target_os = "linux")]
 fn probe_v4l2_is_ir(dev_path: &str) -> Option<bool> {
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-f", "v4l2", "-list_formats", "all", "-i", dev_path])
@@ -336,7 +337,7 @@ pub fn list_video_devices() -> Vec<VideoDeviceInfo> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(zalo_media::video::ffmpeg_executable());
         cmd.creation_flags(0x0800_0000)
             .args(["-hide_banner", "-list_devices", "true", "-f", "dshow", "-i", "dummy"])
             .stdin(Stdio::null())
@@ -985,7 +986,7 @@ fn video_pipe_with_id(
     }
 
     // Fallback: `ffmpeg` với cờ độ trễ thấp (`-fflags nobuffer -flags low_delay -probesize 32`).
-    let mut ff_cmd = Command::new("ffmpeg");
+    let mut ff_cmd = Command::new(zalo_media::video::ffmpeg_executable());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt as _;
