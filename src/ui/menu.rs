@@ -1099,7 +1099,13 @@ pub fn render_thread_context_menu(
     };
 
     let mw = 248.0;
-    let est_h = if labels.is_empty() { 340.0 } else { 408.0 };
+    let label_h = if labels.is_empty() {
+        0.0
+    } else {
+        38.0 + (labels.len() as f64 * 24.0).min(190.0)
+    };
+    let max_menu_h = (vp.1 - 24.0).max(280.0);
+    let est_h = (430.0 + label_h).min(max_menu_h);
     let (mx, my) = clamp_popover_pos(raw_x + 2.0, raw_y + 2.0, mw, est_h, vp);
 
     let mute_row_idx = if labels.is_empty() { 3 } else { 5 };
@@ -1117,7 +1123,10 @@ pub fn render_thread_context_menu(
     );
 
     let is_other = crate::ui::sidebar::is_other_thread(&thread);
-    let mut panel = ctx_panel(mx, my, mw as f32, pal);
+    let mut panel = ctx_panel(mx, my, mw as f32, pal)
+        .id("thread-ctx-panel-scroll")
+        .max_h(px(max_menu_h as f32))
+        .overflow_y_scroll();
 
     let make_close_mute = |st: Entity<AppStore>| -> Box<dyn Fn(&bool, &mut Window, &mut App) + 'static> {
         Box::new(move |hovered, _, cx| {
@@ -1378,6 +1387,34 @@ pub fn render_thread_context_menu(
         ));
     }
 
+    // Create local reminder linked to this conversation
+    {
+        let st = store.clone();
+        let tid_rem = tid.clone();
+        let name_rem = thread.name.clone();
+        panel = panel.child(ctx_row(
+            "tctx-reminder",
+            IconKind::Clock,
+            t(lang, "Tạo nhắc việc cho hội thoại này", "Create reminder for chat"),
+            false,
+            false,
+            false,
+            pal,
+            Some(make_close_mute(store.clone())),
+            move |_, cx| {
+                close_thread_menu(&st, cx);
+                st.update(cx, |s, cx| {
+                    s.prod_reminder_thread = Some((tid_rem.clone(), name_rem.clone()));
+                    s.prod_tab = 1;
+                    s.rail_tab = 5;
+                    s.search_open = false;
+                    cx.notify();
+                });
+                crate::app::productivity::refresh_all(st.clone(), cx);
+            },
+        ));
+    }
+
     // Export full conversation (HTML + JSON + TXT + local media)
     {
         let st = store.clone();
@@ -1394,6 +1431,26 @@ pub fn render_thread_context_menu(
             move |_, cx| {
                 close_thread_menu(&st, cx);
                 crate::app::export::export_conversation(st.clone(), tid_exp.clone(), cx);
+            },
+        ));
+    }
+
+    // Copy recent/unread digest for quick AI summary
+    {
+        let st = store.clone();
+        let tid_dig = tid.clone();
+        panel = panel.child(ctx_row(
+            "tctx-digest",
+            IconKind::Copy,
+            t(lang, "Sao chép tin gần đây (tóm tắt)", "Copy recent digest"),
+            false,
+            false,
+            false,
+            pal,
+            Some(make_close_mute(store.clone())),
+            move |_, cx| {
+                close_thread_menu(&st, cx);
+                crate::app::export::copy_recent_digest(st.clone(), tid_dig.clone(), cx);
             },
         ));
     }

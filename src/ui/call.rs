@@ -93,37 +93,55 @@ pub struct CallPillView {
     drag_start_mouse_y: f32,
     drag_start_top_y: f32,
     drag_moved: bool,
+    tick_running: bool,
     _sub: Subscription,
 }
 
 impl CallPillView {
-    pub fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
-        let sub = cx.observe(&store, |_, _, cx| cx.notify());
-        // Nhịp cập nhật đồng hồ 1s chỉ khi đang có cuộc gọi hoạt động.
-        let store_tick = store.clone();
+    fn is_call_active(s: &AppStore) -> bool {
+        let c_act = s.call_state.as_ref().is_some_and(|c| {
+            !matches!(c.state.as_str(), "incoming" | "ended" | "incoming-ended")
+        });
+        let g_act = s.group_call.as_ref().is_some_and(|g| {
+            !g.incoming() && !matches!(g.state.as_str(), "ended" | "incoming-ended")
+        });
+        c_act || g_act
+    }
+
+    fn ensure_tick(&mut self, cx: &mut Context<Self>) {
+        if self.tick_running {
+            return;
+        }
+        self.tick_running = true;
+        let store_tick = self.store.clone();
         cx.spawn(async move |weak, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_secs(1))
                 .await;
-            let active = cx.update(|cx| {
-                let s = store_tick.read(cx);
-                let c_act = s.call_state.as_ref().is_some_and(|c| {
-                    !matches!(c.state.as_str(), "incoming" | "ended" | "incoming-ended")
-                });
-                let g_act = s.group_call.as_ref().is_some_and(|g| {
-                    !g.incoming() && !matches!(g.state.as_str(), "ended" | "incoming-ended")
-                });
-                c_act || g_act
-            });
+            let active = cx.update(|cx| Self::is_call_active(store_tick.read(cx)));
             if active {
                 if weak.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
                 }
+            } else {
+                let _ = weak.update(cx, |this, _| {
+                    this.tick_running = false;
+                });
+                break;
             }
         })
         .detach();
+    }
 
-        Self {
+    pub fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
+        let sub = cx.observe(&store, |this, store, cx| {
+            if Self::is_call_active(store.read(cx)) {
+                this.ensure_tick(cx);
+            }
+            cx.notify();
+        });
+
+        let mut view = Self {
             store,
             top_y: 68.0,
             hovered: false,
@@ -132,8 +150,13 @@ impl CallPillView {
             drag_start_mouse_y: 0.0,
             drag_start_top_y: 68.0,
             drag_moved: false,
+            tick_running: false,
             _sub: sub,
+        };
+        if Self::is_call_active(view.store.read(cx)) {
+            view.ensure_tick(cx);
         }
+        view
     }
 
     fn pill_action_btn(

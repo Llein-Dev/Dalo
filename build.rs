@@ -3,6 +3,8 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/zalux.ico");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        // Tat spam warning LNK4099 (thieu ossl_static.pdb cua OpenSSL release).
+        println!("cargo:rustc-link-arg=/IGNORE:4099");
         embed_resource::compile("packaging/windows/zalux-r.rc", embed_resource::NONE)
             .manifest_optional()
             .unwrap();

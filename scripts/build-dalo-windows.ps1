@@ -1,5 +1,21 @@
 # Build Dalo release executable on Windows (requires Rust >= 1.91 & VS 2022 Build Tools)
+param(
+    [switch]$FullLto
+)
 $ErrorActionPreference = "Stop"
+
+# Luon chuyen ve thu muc goc du an du chay script tu bat ky dau
+Set-Location (Split-Path -Parent $PSScriptRoot)
+
+# Dong tien trinh dalo / Dalo dang chay (ke ca an o System Tray) de tranh loi Access is denied (os error 5)
+Get-Process -Name "dalo", "Dalo" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+
+# Mac dinh dung 16 codegen-units + tat LTO khi build nhanh tren may (~30s thay vi 5 phut).
+# Truyen -FullLto khi can dong goi ban phat hanh cuoi cung.
+if (-not $FullLto) {
+    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16"
+    $env:CARGO_PROFILE_RELEASE_LTO = "false"
+}
 
 # Uu tien toolchain rustup trong %USERPROFILE%\.cargo\bin len dau PATH (tranh dinh ban cu trong Program Files)
 $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"

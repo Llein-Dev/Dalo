@@ -39,7 +39,15 @@ impl AppCore {
 
         // Bạn bè & OA đã theo dõi (1-1): dùng cache singleflight dùng chung `fetch_friends_raw`
         // (`count: 20000, incInvalid: 1, actiontime: 0`), dùng chung giữa Danh bạ và Đồng bộ.
-        let raw_friends = self.fetch_friends_raw(false).await?;
+        // Nếu Zalo tạm rate-limit (HTTP 429), tiếp tục nạp nhóm & lịch sử cục bộ thay vì làm trống sidebar.
+        let raw_friends = match self.fetch_friends_raw(false).await {
+            Ok(list) => list,
+            Err(e) if e.contains("429") || e.to_ascii_lowercase().contains("too many") => {
+                eprintln!("[threads] getfriends tạm bị 429 ({e}) — tiếp tục nạp nhóm & hội thoại");
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
         }
@@ -4671,16 +4679,37 @@ impl AppCore {
                 "actiontime": 0,
                 "imei": parts.imei,
             });
-            let v = match zalo_core::api::pc_get_with_cookies(
-                &ctx,
-                &parts.secret,
-                &host,
-                "/api/social/friend/getfriends",
-                &payload,
-                Some(&parts.cookies),
-            )
-            .await
-            {
+            let mut attempt = 0u8;
+            let v = loop {
+                match zalo_core::api::pc_get_with_cookies(
+                    &ctx,
+                    &parts.secret,
+                    &host,
+                    "/api/social/friend/getfriends",
+                    &payload,
+                    Some(&parts.cookies),
+                )
+                .await
+                {
+                    Ok(v) => break Ok(v),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let is_429 = msg.contains("429")
+                            || msg.to_ascii_lowercase().contains("too many");
+                        if is_429 && attempt < 2 && self.check_session_guard(&guard) {
+                            let wait_ms = if attempt == 0 { 1800 } else { 4000 };
+                            attempt += 1;
+                            tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                            if !self.check_session_guard(&guard) {
+                                break Err("phiên đã thay đổi".to_string());
+                            }
+                            continue;
+                        }
+                        break Err(msg);
+                    }
+                }
+            };
+            let v = match v {
                 Ok(v) => v,
                 Err(e) if page == 1 => {
                     // Dự phòng cache cũ nếu máy chủ tạm bận (429/timeout) để UI không bị vỡ trắng.
@@ -4691,7 +4720,7 @@ impl AppCore {
                             }
                         }
                     }
-                    return Err(e.to_string());
+                    return Err(e);
                 }
                 Err(_) => break,
             };

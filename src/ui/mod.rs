@@ -13,11 +13,13 @@ pub mod features;
 pub mod icons;
 pub mod info;
 pub mod lightbox;
+pub mod lock_screen;
 pub mod login;
 pub mod media;
 pub mod menu;
 pub mod modals;
 pub mod picker;
+pub mod productivity;
 pub mod profile;
 pub mod rail;
 pub mod reaction;
@@ -58,6 +60,7 @@ fn render_custom_titlebar(
     vw: f64,
     lang: Lang,
     pal: theme::Palette,
+    cx: &App,
 ) -> AnyElement {
     let bar_bg = if pal.is_dark { pal.rail } else { pal.bg2 };
     let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
@@ -116,9 +119,12 @@ fn render_custom_titlebar(
             );
     }
 
-    // Nút tìm kiếm nhanh kiểu Command Bar mini trên titlebar (chỉ hiện khi đã đăng nhập & đủ rộng).
+    // Nút tìm kiếm nhanh kiểu Command Bar mini + nút Chống nhìn trộm trên titlebar.
     let show_cmd_pill = logged_in && vw >= 680.0;
+    let privacy_on = store.read(cx).privacy_mode;
     let st_cmd = store.clone();
+    let st_priv = store.clone();
+    let st_lock = store.clone();
     let center_drag = div()
         .id("zalux-titlebar-drag")
         .flex_1()
@@ -128,6 +134,7 @@ fn render_custom_titlebar(
         .flex()
         .items_center()
         .justify_center()
+        .gap(px(6.0))
         .when(show_cmd_pill, |d| {
             d.child(
                 div()
@@ -177,6 +184,59 @@ fn render_custom_titlebar(
                             .child("Ctrl+K"),
                     ),
             )
+            .child(
+                div()
+                    .id("zalux-titlebar-privacy")
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(if privacy_on { pal.accent_soft } else { pal.surface })
+                    .border_1()
+                    .border_color(if privacy_on { pal.mine_border } else { pal.border })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface2))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_priv.update(cx, |s, cx| {
+                            s.privacy_mode = !s.privacy_mode;
+                            let msg = if s.privacy_mode {
+                                t(lang, "Đã bật chống nhìn trộm (Ctrl+Shift+B)", "Privacy mode on (Ctrl+Shift+B)")
+                            } else {
+                                t(lang, "Đã tắt chống nhìn trộm", "Privacy mode off")
+                            };
+                            s.show_toast(msg, false, cx);
+                        });
+                    })
+                    .child(icon(
+                        if privacy_on { IconKind::EyeOff } else { IconKind::Eye },
+                        12.0,
+                        if privacy_on { pal.accent_fg } else { pal.muted },
+                    )),
+            )
+            .child(
+                div()
+                    .id("zalux-titlebar-lock")
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface2))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        lock_screen::trigger_app_lock(st_lock.clone(), cx);
+                    })
+                    .child(icon(IconKind::Lock, 12.0, pal.muted)),
+            )
         });
 
     let glyph_min = div()
@@ -201,7 +261,7 @@ fn render_custom_titlebar(
                    is_close: bool,
                    on_click: fn(&mut Window, &mut App)| {
         let hover_bg = if is_close { pal.danger } else { pal.hover_subtle };
-        div()
+        let btn = div()
             .id(id)
             .w(px(44.0))
             .h_full()
@@ -211,11 +271,15 @@ fn render_custom_titlebar(
             .justify_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                on_click(window, cx);
-            })
-            .child(glyph)
+            .child(glyph);
+        #[cfg(not(target_os = "windows"))]
+        let btn = btn.on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        });
+        #[cfg(target_os = "windows")]
+        let _ = on_click;
+        btn
     };
 
     let mut controls = div()
@@ -282,6 +346,8 @@ pub struct RootShell {
     picker: Entity<picker::PickerView>,
     info: Entity<info::InfoPanelView>,
     contacts: Entity<contacts::ContactsPaneView>,
+    productivity: Entity<productivity::ProductivityView>,
+    app_lock: Entity<lock_screen::AppLockView>,
     create_group_modal: Entity<contacts::CreateGroupModalView>,
     invite_members_modal: Entity<contacts::InviteMembersModalView>,
     group_call_pick_modal: Entity<call::GroupCallPickModalView>,
@@ -317,6 +383,9 @@ impl RootShell {
         let picker = cx.new(|cx| picker::PickerView::new(store.clone(), window, cx));
         let info = cx.new(|cx| info::InfoPanelView::new(store.clone(), window, cx));
         let contacts = cx.new(|cx| contacts::ContactsPaneView::new(store.clone(), window, cx));
+        let productivity =
+            cx.new(|cx| productivity::ProductivityView::new(store.clone(), window, cx));
+        let app_lock = cx.new(|cx| lock_screen::AppLockView::new(store.clone(), window, cx));
         let create_group_modal =
             cx.new(|cx| contacts::CreateGroupModalView::new(store.clone(), window, cx));
         let invite_members_modal =
@@ -439,6 +508,8 @@ impl RootShell {
             picker,
             info,
             contacts,
+            productivity,
+            app_lock,
             create_group_modal,
             invite_members_modal,
             group_call_pick_modal,
@@ -471,6 +542,10 @@ impl RootShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Khi đang ở màn hình khóa, chặn mọi phím tắt toàn cục để tránh lách qua khóa.
+        if self.store.read(cx).app_locked {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
@@ -540,6 +615,11 @@ impl RootShell {
                     s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
                     s.search_msg_filter = None;
                     s.global_msg_search_hits.clear();
+                    cx.notify();
+                    return true;
+                }
+                if s.app_lock_setup_open {
+                    s.app_lock_setup_open = false;
                     cx.notify();
                     return true;
                 }
@@ -695,19 +775,50 @@ impl RootShell {
             return;
         }
 
-        // Chuyển nhanh 4 tab thanh điều hướng trái (Ctrl+1..4)
-        if ctrl_or_cmd && !shift && !alt && matches!(key, "1" | "2" | "3" | "4") {
+        // Chuyển nhanh 5 tab thanh điều hướng trái (Ctrl+1..5)
+        if ctrl_or_cmd && !shift && !alt && matches!(key, "1" | "2" | "3" | "4" | "5") {
             if self.store.read(cx).logged_in {
                 let target_tab = match key {
                     "1" => 0,
                     "2" => 1,
                     "3" => 2,
-                    _ => 4,
+                    "4" => 4,
+                    _ => 5,
                 };
                 self.store.update(cx, |s, cx| {
                     s.rail_tab = target_tab;
                     s.search_open = false;
                     cx.notify();
+                });
+                if target_tab == 5 {
+                    crate::app::productivity::refresh_all(self.store.clone(), cx);
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // Khóa màn hình bằng mật khẩu (Ctrl+L)
+        if ctrl_or_cmd && !shift && !alt && key.eq_ignore_ascii_case("l") {
+            if self.store.read(cx).logged_in {
+                lock_screen::trigger_app_lock(self.store.clone(), cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        // Bật/tắt chế độ chống nhìn trộm (Ctrl+Shift+B)
+        if ctrl_or_cmd && shift && key.eq_ignore_ascii_case("b") {
+            if self.store.read(cx).logged_in {
+                self.store.update(cx, |s, cx| {
+                    s.privacy_mode = !s.privacy_mode;
+                    let lang = s.lang();
+                    let msg = if s.privacy_mode {
+                        t(lang, "Đã bật chống nhìn trộm (Ctrl+Shift+B)", "Privacy mode on (Ctrl+Shift+B)")
+                    } else {
+                        t(lang, "Đã tắt chống nhìn trộm", "Privacy mode off")
+                    };
+                    s.show_toast(msg, false, cx);
                 });
                 cx.stop_propagation();
             }
@@ -829,7 +940,8 @@ impl Render for RootShell {
 
         let pal = theme::palette(&theme_name);
         let lang = self.store.read(cx).lang();
-        let custom_titlebar = render_custom_titlebar(&self.store, logged_in, &me_name, vw, lang, pal);
+        let custom_titlebar =
+            render_custom_titlebar(&self.store, logged_in, &me_name, vw, lang, pal, cx);
 
         // Ưu tiên tuyệt đối bộ font màu `sbix` "Zalo Emoji" tổng hợp từ sprite Zalo
         // (mọi emoji gõ nhanh `:D`, `:)`, `:))` trong ô nhập dưới đều lên đúng bộ Zalo).
@@ -938,7 +1050,7 @@ impl Render for RootShell {
             .overflow_hidden()
             .child(rail::render_rail(&self.store, window, cx));
 
-        if !is_compact {
+        if !is_compact && rail_tab != 5 {
             body = body.child(self.sidebar.clone());
         }
 
@@ -959,6 +1071,15 @@ impl Render for RootShell {
                     .h_full()
                     .overflow_hidden()
                     .child(self.contacts.clone()),
+            );
+        } else if rail_tab == 5 {
+            main_stage = main_stage.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.productivity.clone()),
             );
         } else {
             main_stage = main_stage.child(
@@ -1179,6 +1300,11 @@ impl Render for RootShell {
         }
         if let Some(add_m) = accounts::render_add_account_modal(&self.store, cx) {
             root = root.child(gpui::deferred(add_m).with_priority(64));
+        }
+
+        // --- Màn hình khóa ứng dụng (Ctrl+L — ưu tiên cao nhất 90) ---
+        if self.store.read(cx).app_locked || self.store.read(cx).app_lock_setup_open {
+            root = root.child(gpui::deferred(self.app_lock.clone()).with_priority(90));
         }
 
         // --- Toast thông báo ---

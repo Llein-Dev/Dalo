@@ -5,14 +5,18 @@
 //! `threads=1`. Every complete IDR / P-frame produces an RGBA buffer in ~0.3–1.5 ms
 //! with strictly zero `libavformat` demuxer / `probesize` buffering.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::{c_char, c_int, c_void};
 use std::io::{self, Read, Write};
 use std::ptr;
+#[cfg(unix)]
 use std::sync::OnceLock;
 
 const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
 const SWS_BILINEAR: c_int = 2;
 const SWS_BICUBIC: c_int = 4;
+#[cfg(unix)]
 const AV_LOG_ERROR: c_int = 16;
 const SWS_ROW_ALIGN: usize = 64;
 const SWS_TAIL_PADDING: usize = 256;
@@ -51,7 +55,9 @@ type FnAvFree = unsafe extern "C" fn(*mut c_void);
 type FnAvDictSet =
     unsafe extern "C" fn(*mut *mut c_void, *const c_char, *const c_char, c_int) -> c_int;
 type FnAvDictFree = unsafe extern "C" fn(*mut *mut c_void);
+#[cfg(unix)]
 type FnAvGetPixFmt = unsafe extern "C" fn(*const c_char) -> c_int;
+#[cfg(unix)]
 type FnAvLogSetLevel = unsafe extern "C" fn(c_int);
 
 type FnSwsGetCachedContext = unsafe extern "C" fn(
@@ -138,6 +144,7 @@ struct FfmpegFfi {
 unsafe impl Send for FfmpegFfi {}
 unsafe impl Sync for FfmpegFfi {}
 
+#[cfg(unix)]
 static FFMPEG_FFI: OnceLock<Option<FfmpegFfi>> = OnceLock::new();
 
 #[cfg(unix)]

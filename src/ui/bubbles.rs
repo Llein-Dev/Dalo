@@ -1612,8 +1612,8 @@ pub fn render_message_row(
                 pal.border
             };
 
-            let r_big = px(17.0);
-            let r_tight = px(5.0);
+            let r_big = px(14.0);
+            let r_tight = px(4.0);
             let mut bubble_box = div()
                 .id(ElementId::Name(SharedString::from(format!("msg-bub-{idx}"))))
                 .relative()

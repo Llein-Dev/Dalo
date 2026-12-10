@@ -128,6 +128,9 @@ pub struct ShellSettings {
     pub hide_delivered: bool,
     /// Zalux Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
     pub hide_seen: bool,
+    /// Đã xem thông minh: không gửi "Đã xem" khi mở đọc; chỉ tự động gửi "Đã xem"
+    /// khi bắt đầu gõ, trả lời, gửi media/sticker hoặc thả cảm xúc.
+    pub smart_seen_on_reply: bool,
     /// Zalux Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
     pub quick_reply_enabled: bool,
     /// Tối đa 5 câu trả lời mẫu.
@@ -172,6 +175,7 @@ impl Default for ShellSettings {
             hide_typing: false,
             hide_delivered: false,
             hide_seen: false,
+            smart_seen_on_reply: false,
             quick_reply_enabled: true,
             quick_replies: default_quick_replies(),
             quick_react_default: "/-heart".to_string(),
@@ -211,6 +215,7 @@ impl ShellSettings {
                 | "hide_typing"
                 | "hide_delivered"
                 | "hide_seen"
+                | "smart_seen_on_reply"
                 | "quick_reply_enabled" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
@@ -226,6 +231,7 @@ impl ShellSettings {
                         "hide_typing" => out.hide_typing = b,
                         "hide_delivered" => out.hide_delivered = b,
                         "hide_seen" => out.hide_seen = b,
+                        "smart_seen_on_reply" => out.smart_seen_on_reply = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
@@ -840,6 +846,7 @@ mod tests {
             hide_typing: true,
             hide_delivered: false,
             hide_seen: true,
+            smart_seen_on_reply: false,
             quick_reply_enabled: true,
             quick_replies: vec!["Đang bận".into()],
             quick_react_default: "/-heart".into(),

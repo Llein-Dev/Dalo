@@ -19,16 +19,16 @@ use smallvec::SmallVec;
 
 use crate::api;
 
-const MAX_AVATAR_ENTRIES: usize = 380;
-const MAX_AVATAR_BYTES: usize = 24 * 1024 * 1024; // 24 MB (~380 avatar/thumb ≤160px nóng 0ms)
-const MAX_MEDIA_ENTRIES: usize = 128;
-const MAX_MEDIA_BYTES: usize = 48 * 1024 * 1024; // 48 MB (ảnh chat + lưới GIF thumb không tự đuổi)
+const MAX_AVATAR_ENTRIES: usize = 260;
+const MAX_AVATAR_BYTES: usize = 16 * 1024 * 1024; // 16 MB (~260 avatar/thumb ≤160px nóng 0ms)
+const MAX_MEDIA_ENTRIES: usize = 96;
+const MAX_MEDIA_BYTES: usize = 32 * 1024 * 1024; // 32 MB (ảnh chat + lưới GIF thumb gọn RAM)
 const MAX_LIGHTBOX_ENTRIES: usize = 3;
-const MAX_LIGHTBOX_BYTES: usize = 48 * 1024 * 1024; // 48 MB (đúng 3 ảnh: hiện tại ± 1)
+const MAX_LIGHTBOX_BYTES: usize = 36 * 1024 * 1024; // 36 MB (đúng 3 ảnh: hiện tại ± 1)
 const MAX_EMOJI_ENTRIES: usize = 1600;
-const MAX_EMOJI_BYTES: usize = 20 * 1024 * 1024; // 20 MB (đủ trọn 1.440 ô emoji Zalo 48px = ~12.7 MB)
-const MAX_STICKER_ENTRIES: usize = 40;
-const MAX_STICKER_BYTES: usize = 24 * 1024 * 1024; // 24 MB sticker động/tĩnh
+const MAX_EMOJI_BYTES: usize = 16 * 1024 * 1024; // 16 MB (đủ trọn 1.440 ô emoji Zalo 48px = ~12.7 MB)
+const MAX_STICKER_ENTRIES: usize = 24;
+const MAX_STICKER_BYTES: usize = 12 * 1024 * 1024; // 12 MB sticker động/tĩnh
 const FAIL_BACKOFF_SECS: u64 = 10;
 
 /// Dữ liệu khung hình giải mã sẵn cho sticker (tĩnh = 1 khung, động sprite/GIF = N khung)
@@ -300,17 +300,17 @@ pub fn clear_lightbox_hd() {
     enqueue_drops(dropped);
 }
 
-/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống lâu (> 45s):
-/// - Xả sạch ảnh HD Lightbox, cắt gọn sticker xuống 6 MB và ảnh chat xuống 12 MB
-/// - GIỮ NGUYÊN avatar (10 MB) + emoji + ~8–12 ảnh đang xem gần nhất để mở lại từ tray 0ms không chớp!
+/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống (> 15s):
+/// - Xả sạch ảnh HD Lightbox, cắt gọn sticker xuống 2 MB và ảnh chat xuống 6 MB
+/// - Giữ avatar (6 MB) + emoji (2 MB) + ảnh gần nhất để mở lại từ tray 0ms không chớp!
 pub fn trim_for_tray() {
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
-        g.media.evict_over_limit(18, 12 * 1024 * 1024, &mut dropped);
-        g.evict_stickers(12, 6 * 1024 * 1024, &mut dropped);
-        g.avatars.evict_over_limit(180, 10 * 1024 * 1024, &mut dropped);
-        g.emojis.evict_over_limit(320, 4 * 1024 * 1024, &mut dropped);
+        g.media.evict_over_limit(10, 6 * 1024 * 1024, &mut dropped);
+        g.evict_stickers(4, 2 * 1024 * 1024, &mut dropped);
+        g.avatars.evict_over_limit(100, 6 * 1024 * 1024, &mut dropped);
+        g.emojis.evict_over_limit(180, 2 * 1024 * 1024, &mut dropped);
         if let Some((_, sf)) = g.hover_gif.take() {
             dropped.extend(sf.frames.iter().cloned());
         }

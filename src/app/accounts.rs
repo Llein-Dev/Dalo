@@ -197,7 +197,11 @@ pub fn open_add_account(store: Entity<AppStore>, cx: &mut App) {
                 }
                 match res {
                     Ok(v) => {
-                        if let Some(img) = v.get("image").and_then(|x| x.as_str()) {
+                        if let Some(img) = v
+                            .get("qr_image")
+                            .or_else(|| v.get("image"))
+                            .and_then(|x| x.as_str())
+                        {
                             s.qr_image = Some(img.to_string());
                         }
                         s.qr_msg = t(

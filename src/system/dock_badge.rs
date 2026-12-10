@@ -38,6 +38,7 @@
 //! Không cài method `Query` (protocol gốc khuyến nghị nhưng Dash-to-Dock lẫn
 //! hầu hết trình quản lý dock hiện đại đều chỉ lắng nghe tín hiệu `Update`).
 
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;

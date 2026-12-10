@@ -37,6 +37,20 @@ pub struct AppStore {
     pub account_menu_open: bool,
     pub add_account_open: bool,
     pub switching_account: bool,
+    /// Chế độ chống nhìn trộm (Privacy Mode — `Ctrl+Shift+B`): che nội dung xem trước hội thoại.
+    pub privacy_mode: bool,
+    /// Màn hình khóa ứng dụng bằng mật khẩu (`Ctrl+L`, Argon2id off-UI-thread).
+    pub app_locked: bool,
+    pub app_lock_setup_open: bool,
+
+    // --- Productivity Hub (Clipboard + Reminder + File Explorer) ---
+    pub prod_tab: usize,
+    pub clipboard_items: Vec<crate::app::productivity::ClipboardItem>,
+    pub local_reminders: Vec<crate::app::productivity::LocalReminder>,
+    pub explorer_files: Vec<crate::app::productivity::ExplorerFileItem>,
+    pub prod_file_filter: usize,
+    pub prod_reminder_thread: Option<(String, String)>,
+    pub prod_loaded_gen: u64,
 
     // --- Hội thoại & Tin nhắn ---
     pub threads: Vec<api::Thread>,
@@ -278,6 +292,16 @@ impl AppStore {
             account_menu_open: false,
             add_account_open: false,
             switching_account: false,
+            privacy_mode: false,
+            app_locked: false,
+            app_lock_setup_open: false,
+            prod_tab: 0,
+            clipboard_items: Vec::new(),
+            local_reminders: Vec::new(),
+            explorer_files: Vec::new(),
+            prod_file_filter: 0,
+            prod_reminder_thread: None,
+            prod_loaded_gen: 0,
             threads: Vec::new(),
             active: None,
             messages: Vec::new(),

@@ -84,6 +84,71 @@ pub async fn start_add_account_qr() -> Result<Value, String> {
     core().qr_start_add_account().await
 }
 
+pub fn db_get_setting(key: &str) -> Option<String> {
+    core().db.setting(key)
+}
+
+pub fn db_set_setting(key: &str, value: &str) {
+    core().db.set_setting(key, value);
+}
+
+pub fn list_all_local_files() -> Vec<zalo_app::db::LocalFileRow> {
+    core().db.list_local_files()
+}
+
+const APP_LOCK_SETTING_KEY: &str = "dalo_app_lock_v1";
+
+pub fn has_app_lock_password() -> bool {
+    core()
+        .db
+        .setting(APP_LOCK_SETTING_KEY)
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .map(|v| {
+            let s = v.get("salt").and_then(|x| x.as_str()).unwrap_or("");
+            let h = v.get("hash").and_then(|x| x.as_str()).unwrap_or("");
+            !s.is_empty() && !h.is_empty()
+        })
+        .unwrap_or(false)
+}
+
+pub async fn set_app_lock_password(password: String) -> Result<(), String> {
+    let clean = password.trim().to_string();
+    if clean.chars().count() < 4 {
+        return Err("Mật khẩu khóa phải có ít nhất 4 ký tự".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let (salt, hash) = zalo_app::vault::hash_pin_argon2id(&clean)?;
+        let raw = json!({ "salt": salt, "hash": hash }).to_string();
+        core().db.set_setting(APP_LOCK_SETTING_KEY, &raw);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub async fn verify_app_lock_password(password: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Some(raw) = core().db.setting(APP_LOCK_SETTING_KEY) else {
+            return false;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            return false;
+        };
+        let salt = v.get("salt").and_then(|x| x.as_str()).unwrap_or("");
+        let hash = v.get("hash").and_then(|x| x.as_str()).unwrap_or("");
+        if salt.is_empty() || hash.is_empty() {
+            return false;
+        }
+        zalo_app::vault::verify_pin_hash(salt, hash, &password).0
+    })
+    .await
+    .unwrap_or(false)
+}
+
+pub fn clear_app_lock_password() {
+    core().db.set_setting(APP_LOCK_SETTING_KEY, "");
+}
+
 pub fn take_events() -> Option<UnboundedReceiver<(String, Value)>> {
     shared().events.lock().ok()?.take()
 }
@@ -2791,6 +2856,7 @@ fn sent_ids(v: &Value) -> (String, String) {
 
 /// Trả (clientId, msgId) của tin vừa gửi.
 pub async fn send_text(tid: &str, text: &str) -> Result<(String, String), String> {
+    flush_smart_seen_bg(tid);
     let v = core().send_text(tid, text).await?;
     invalidate_thread_msg_cache(tid);
     Ok(sent_ids(&v))
@@ -2802,6 +2868,7 @@ pub async fn send_text_quote(
     text: &str,
     quote: Value,
 ) -> Result<(String, String), String> {
+    flush_smart_seen_bg(tid);
     let v = core().send_text_with(tid, text, Some(quote), None).await?;
     invalidate_thread_msg_cache(tid);
     Ok(sent_ids(&v))
@@ -2814,6 +2881,7 @@ pub async fn send_text_styled(
     quote: Option<Value>,
     styles: Option<Value>,
 ) -> Result<(String, String), String> {
+    flush_smart_seen_bg(tid);
     let v = core()
         .send_text_with_styles(tid, text, quote, None, styles)
         .await?;
@@ -2821,9 +2889,44 @@ pub async fn send_text_styled(
     Ok(sent_ids(&v))
 }
 
+/// Khi bật **Đã xem thông minh (`smart_seen_on_reply`)**, tự động xả gói tin `seenv2` thật
+/// ngay lúc người dùng bắt đầu gõ, trả lời, gửi tệp/sticker hoặc thả cảm xúc (debounce 3s/thread).
+pub fn flush_smart_seen_bg(tid: &str) {
+    let tid = tid.trim();
+    if tid.is_empty() {
+        return;
+    }
+    let cfg = crate::system::window_state::settings();
+    if !cfg.smart_seen_on_reply {
+        return;
+    }
+    static SMART_SEEN_COOL: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    let cool = SMART_SEEN_COOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = std::time::Instant::now();
+    if let Ok(mut map) = cool.lock() {
+        if let Some(prev) = map.get(tid) {
+            if now.duration_since(*prev).as_secs() < 3 {
+                return;
+            }
+        }
+        if map.len() >= 256 {
+            map.retain(|_, t| now.duration_since(*t).as_secs() < 10);
+            if map.len() >= 256 {
+                map.clear();
+            }
+        }
+        map.insert(tid.to_string(), now);
+    }
+    let tid_owned = tid.to_string();
+    crate::app::spawn_bg(async move {
+        let _ = core().mark_seen(&tid_owned, &[]).await;
+    });
+}
+
 pub async fn mark_seen(tid: &str) -> Result<(), String> {
     let cfg = crate::system::window_state::settings();
-    if cfg.hide_delivered && cfg.hide_seen {
+    let suppress_seen = cfg.hide_seen || cfg.smart_seen_on_reply;
+    if cfg.hide_delivered && suppress_seen {
         tracing::debug!("[privacy] blocked deliveredv2 + seenv2 for thread={tid}");
         return Ok(());
     }
@@ -2834,10 +2937,10 @@ pub async fn mark_seen(tid: &str) -> Result<(), String> {
         } else {
             tracing::debug!("[privacy] blocked deliveredv2 for thread={tid}");
         }
-        if !cfg.hide_seen {
+        if !suppress_seen {
             core().mark_seen(&tid, &[]).await.map(|_| ())
         } else {
-            tracing::debug!("[privacy] blocked seenv2 for thread={tid}");
+            tracing::debug!("[privacy] blocked passive seenv2 for thread={tid}");
             Ok(())
         }
     })
@@ -3024,6 +3127,7 @@ pub async fn clear_unread_local(tid: &str) {
 }
 
 pub async fn typing(tid: &str) {
+    flush_smart_seen_bg(tid);
     if crate::system::window_state::settings().hide_typing {
         return;
     }
@@ -3038,6 +3142,7 @@ pub async fn typing_stop(tid: &str) {
 }
 
 pub async fn react(tid: &str, mid: &str, cid: &str, emoji: &str) -> Result<(), String> {
+    flush_smart_seen_bg(tid);
     let res = core().send_reaction(tid, mid, cid, emoji).await.map(|_| ());
     if res.is_ok() {
         invalidate_thread_msg_cache(tid);
@@ -4303,6 +4408,7 @@ pub async fn send_file_with_options(
     caption: &str,
     photo_group: Option<&PhotoGroupMeta>,
 ) -> Result<(), String> {
+    flush_smart_seen_bg(tid);
     let res = core()
         .send_file_with_options(tid, path, caption, photo_group)
         .await
@@ -6114,6 +6220,7 @@ pub async fn gif_search(query: &str) -> Result<Vec<GifItem>, String> {
 }
 
 pub async fn send_gif(tid: &str, gif: &GifItem) -> Result<(), String> {
+    flush_smart_seen_bg(tid);
     invalidate_thread_msg_cache(tid);
     core()
         .send_gif(tid, &gif.url, &gif.preview, gif.width, gif.height)
@@ -7175,6 +7282,7 @@ pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
 }
 
 pub async fn send_sticker(tid: &str, sid: i64, cid: i64, kind: i64) -> Result<(), String> {
+    flush_smart_seen_bg(tid);
     let res = core()
         .send_sticker(tid, sid, cid, Some(kind))
         .await

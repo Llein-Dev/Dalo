@@ -1261,6 +1261,7 @@ impl SettingsModalView {
         let st_typing = self.store.clone();
         let st_deliv = self.store.clone();
         let st_seen = self.store.clone();
+        let st_smart_seen = self.store.clone();
 
         div()
             .flex()
@@ -1324,7 +1325,37 @@ impl SettingsModalView {
                 false,
                 pal,
                 move |v, window, cx| {
-                    apply_shell_patch(&st_seen, json!({ "hide_seen": v }), Some(window), cx);
+                    let patch = if v {
+                        json!({ "hide_seen": true, "smart_seen_on_reply": false })
+                    } else {
+                        json!({ "hide_seen": false })
+                    };
+                    apply_shell_patch(&st_seen, patch, Some(window), cx);
+                },
+            ))
+            .child(toggle_row(
+                "set-smart-seen",
+                IconKind::Eye,
+                t(
+                    lang,
+                    "Đã xem thông minh (chỉ báo khi gõ / trả lời)",
+                    "Smart Seen (only on typing or reply)",
+                ),
+                t(
+                    lang,
+                    "Xem tin nhắn không hiện \"Đã xem\"; tự động báo \"Đã xem\" khi bạn gõ, trả lời hoặc thả cảm xúc",
+                    "Read without \"Seen\"; automatically send \"Seen\" once you start typing, reply, or react",
+                ),
+                cfg.smart_seen_on_reply,
+                false,
+                pal,
+                move |v, window, cx| {
+                    let patch = if v {
+                        json!({ "smart_seen_on_reply": true, "hide_seen": false })
+                    } else {
+                        json!({ "smart_seen_on_reply": false })
+                    };
+                    apply_shell_patch(&st_smart_seen, patch, Some(window), cx);
                 },
             ))
             // Info note (matches .za-info-note)
@@ -2600,6 +2631,12 @@ impl SettingsModalView {
                 t(lang, "Chuyển tài khoản", "Switch account"),
                 pal,
             ))
+            .child(kbd_chip(
+                "Ctrl+Shift+B",
+                t(lang, "Chống nhìn trộm", "Privacy mode"),
+                pal,
+            ))
+            .child(kbd_chip("Ctrl+L", t(lang, "Khóa màn hình", "Lock screen"), pal))
             .child(kbd_chip("Ctrl+,", t(lang, "Thiết lập", "Settings"), pal))
             .child(kbd_chip(
                 "Ctrl+V",

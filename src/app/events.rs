@@ -110,14 +110,18 @@ pub fn start_event_pump(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Khởi động vòng làm mới hội thoại định kỳ 45s khi đã đăng nhập.
+/// Khởi động vòng làm mới hội thoại định kỳ 120s khi đã đăng nhập và cửa sổ đang hoạt động.
+/// (Tin nhắn mới đã được WebSocket đẩy realtime; bỏ qua hoàn toàn khi ẩn tray hoặc khóa màn hình).
 pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| loop {
         cx.background_executor()
-            .timer(Duration::from_secs(45))
+            .timer(Duration::from_secs(120))
             .await;
-        let logged_in = cx.update(|cx| store.read(cx).logged_in);
-        if logged_in {
+        let should_refresh = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && !s.app_locked && system::tray::window_focused()
+        });
+        if should_refresh {
             load_threads_async(store.clone(), cx).await;
         }
     })
@@ -276,12 +280,21 @@ pub fn logout_now(store: Entity<AppStore>, cx: &mut App) {
         match res {
             Ok(()) => {
                 cx.update(|cx| {
-                    reset_session(store.clone(), cx);
-                    store.update(cx, |s, cx| {
-                        let msg = i18n::t(s.lang(), "Đã đăng xuất", "Logged out");
-                        s.show_toast(msg, false, cx);
-                    });
-                    start_qr(store, cx);
+                    let remaining = api::list_accounts();
+                    if let Some(next) = remaining.first().cloned() {
+                        store.update(cx, |s, _| {
+                            s.saved_accounts = remaining;
+                        });
+                        crate::app::accounts::switch_to_account(store.clone(), next.uid, cx);
+                    } else {
+                        reset_session(store.clone(), cx);
+                        store.update(cx, |s, cx| {
+                            s.saved_accounts.clear();
+                            let msg = i18n::t(s.lang(), "Đã đăng xuất", "Logged out");
+                            s.show_toast(msg, false, cx);
+                        });
+                        start_qr(store, cx);
+                    }
                 });
             }
             Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
@@ -580,9 +593,14 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
             cx.background_executor()
                 .timer(Duration::from_millis(800))
                 .await;
-            let logged_in = cx.update(|cx| store_qr.read(cx).logged_in);
+            let (logged_in, add_open) = cx.update(|cx| {
+                let s = store_qr.read(cx);
+                (s.logged_in, s.add_account_open)
+            });
             if !logged_in {
                 cx.update(|cx| start_qr(store_qr, cx));
+            } else if add_open {
+                cx.update(|cx| crate::app::accounts::open_add_account(store_qr, cx));
             }
         })
         .detach();

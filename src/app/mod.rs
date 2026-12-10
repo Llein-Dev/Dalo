@@ -8,6 +8,7 @@ pub mod events;
 pub mod export;
 pub mod media_actions;
 pub mod media_cache;
+pub mod productivity;
 pub mod social_actions;
 pub mod store;
 pub mod types;
@@ -16,7 +17,9 @@ pub mod video_player;
 
 use std::future::Future;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use std::sync::atomic::Ordering;
+use std::sync::atomic::AtomicI64;
 use std::sync::{Mutex, OnceLock};
 
 pub use store::AppStore;
@@ -30,9 +33,9 @@ static LAST_MALLOC_TRIM_SECS: AtomicI64 = AtomicI64::new(0);
 pub fn tokio_rt() -> &'static tokio::runtime::Runtime {
     TOKIO_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .max_blocking_threads(12)
-            .thread_keep_alive(std::time::Duration::from_secs(15))
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .thread_keep_alive(std::time::Duration::from_secs(10))
             .enable_all()
             .build()
             .expect("khoi tao tokio runtime that bai")
@@ -100,6 +103,7 @@ pub fn clear_all_app_caches() {
 }
 
 pub fn copy_to_clipboard(text: &str) -> bool {
+    productivity::record_copied_text_bg(text);
     if let Ok(mut cb) = arboard::Clipboard::new() {
         if cb.set_text(text.to_string()).is_ok() {
             return true;
@@ -139,11 +143,13 @@ pub fn copy_to_clipboard(text: &str) -> bool {
 /// Trên Linux ưu tiên `wl-copy --type image/png` (Wayland) / `xclip -t image/png` (X11) vì giữ
 /// quyền sở hữu clipboard ngay cả sau khi trả về; fallback `arboard` giữ kết nối sống trong process.
 pub fn copy_image_to_clipboard(
-    png_bytes: &[u8],
+    _png_bytes: &[u8],
     width: usize,
     height: usize,
     rgba: Vec<u8>,
 ) -> bool {
+    #[cfg(target_os = "linux")]
+    let png_bytes = _png_bytes;
     #[cfg(target_os = "linux")]
     {
         use std::io::Write;

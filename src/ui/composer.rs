@@ -2009,17 +2009,13 @@ impl ComposerView {
             )
         };
 
-        // Thanh công cụ khung soạn tin:
-        // ĐÚNG 4 nút: Biểu cảm gộp (Emoji · Sticker · GIF), Gửi ảnh, Gửi tệp, Định dạng Aa + gợi ý phím tắt bên phải.
+        // Thanh công cụ tách rời phía trên vùng nhập tin nhắn (phẳng, không đường viền thừa).
         div()
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .px(px(8.0))
-            .pt(px(5.0))
-            .pb(px(4.0))
-            .border_b_1()
-            .border_color(pal.line_soft)
+            .gap(px(3.0))
+            .px(px(4.0))
+            .pb(px(5.0))
             // 1. Nút biểu cảm gộp duy nhất (Emoji · Sticker · GIF)
             .child(
                 div()
@@ -2310,60 +2306,27 @@ impl Render for ComposerView {
             root = root.child(self.render_attachments_strip(&pending_att, lang, pal, cx));
         }
 
-        // Vỏ 2 tầng nổi (floating card) trên nền đồng màu `pal.chat_bg`, viền sáng + glow khi focus:
+        // Tách riêng thanh công cụ nằm phía trên hộp nhập tin nhắn (phẳng, hairline 1px, không glow).
+        root = root.child(self.render_action_row(
+            picker_open,
+            pick_tab,
+            fmt_open,
+            send_on_enter,
+            lang,
+            pal,
+            cx,
+        ));
+
         let mut shell = div()
             .id("composer-shell")
             .w_full()
             .flex()
             .flex_col()
-            .rounded(px(16.0))
+            .rounded(px(12.0))
             .bg(pal.composer_bg)
             .border_1()
-            .border_color(if is_focused {
-                if pal.is_dark {
-                    hexa(0x3b9eff, 0.80)
-                } else {
-                    pal.accent
-                }
-            } else {
-                pal.border_strong
-            })
-            .shadow(if is_focused {
-                vec![
-                    BoxShadow {
-                        color: hexa(0x0b7cff, if pal.is_dark { 0.30 } else { 0.18 }),
-                        offset: point(px(0.0), px(0.0)),
-                        blur_radius: px(14.0),
-                        spread_radius: px(1.0),
-                        inset: false,
-                    },
-                    BoxShadow {
-                        color: hexa(0x000000, if pal.is_dark { 0.34 } else { 0.08 }),
-                        offset: point(px(0.0), px(4.0)),
-                        blur_radius: px(16.0),
-                        spread_radius: px(0.0),
-                        inset: false,
-                    },
-                ]
-            } else {
-                vec![BoxShadow {
-                    color: hexa(0x000000, if pal.is_dark { 0.32 } else { 0.08 }),
-                    offset: point(px(0.0), px(4.0)),
-                    blur_radius: px(16.0),
-                    spread_radius: px(0.0),
-                    inset: false,
-                }]
-            })
-            .overflow_hidden()
-            .child(self.render_action_row(
-                picker_open,
-                pick_tab,
-                fmt_open,
-                send_on_enter,
-                lang,
-                pal,
-                cx,
-            ));
+            .border_color(if is_focused { pal.accent } else { pal.border })
+            .overflow_hidden();
 
         if fmt_open {
             shell = shell.child(self.render_fmt_toolbar(&draft, &fmt, lang, pal, cx));

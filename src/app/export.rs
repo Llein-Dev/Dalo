@@ -580,7 +580,89 @@ btn.addEventListener('click', ()=>{{ mediaOnly=!mediaOnly; btn.classList.toggle(
     })
 }
 
-/// Bắt đầu luồng **Tải toàn bộ hội thoại** chạy hoàn toàn ở nền (không chặn UI GPUI).
+/// Sao chép nhanh tối đa 100 tin nhắn gần nhất (hoặc toàn bộ tin chưa đọc) theo định dạng gọn
+/// `[YYYY-MM-DD HH:MM] Người gửi: Nội dung` vào clipboard để tóm tắt nhanh.
+pub fn copy_recent_digest(store: Entity<AppStore>, thread_id: String, cx: &mut App) {
+    let (session_gen, lang, thread_name, unread, me_name) = {
+        let s = store.read(cx);
+        let th = s.threads.iter().find(|x| x.id == thread_id);
+        (
+            s.session_gen,
+            s.lang(),
+            th.map(|x| x.name.clone())
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| thread_id.clone()),
+            th.map(|x| x.unread.max(0) as usize).unwrap_or(0),
+            s.me.name.trim().to_string(),
+        )
+    };
+    let take_n = if unread > 0 {
+        unread.clamp(10, 150)
+    } else {
+        80
+    };
+    let weak = store.downgrade();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = thread_id.clone();
+        let res = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || api::export_thread_snapshot(&tid_bg))
+                .await
+                .map_err(|e| e.to_string())?
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| r);
+
+        let _ = weak.update(cx, |s, cx| {
+            if s.session_gen != session_gen {
+                return;
+            }
+            match res {
+                Ok((pairs, _)) => {
+                    let start = pairs.len().saturating_sub(take_n);
+                    let slice = &pairs[start..];
+                    let mut out = format!("=== {thread_name} ({} tin gần nhất) ===\n", slice.len());
+                    for (m, _) in slice {
+                        let ts = fmt_ts_local(m.ts);
+                        let who = if m.mine {
+                            if me_name.is_empty() { "Bạn" } else { me_name.as_str() }
+                        } else if !m.sender.trim().is_empty() {
+                            m.sender.as_str()
+                        } else {
+                            thread_name.as_str()
+                        };
+                        let body = if !m.text.trim().is_empty() {
+                            m.text.trim().to_string()
+                        } else if let Some(a) = &m.attachment {
+                            format!("[{}] {}", a.kind, a.title)
+                        } else {
+                            format!("[{}]", m.kind)
+                        };
+                        out.push_str(&format!("[{ts}] {who}: {body}\n"));
+                    }
+                    if crate::app::copy_to_clipboard(&out) {
+                        let msg = if lang == Lang::Vi {
+                            format!("Đã sao chép {} tin nhắn gọn vào clipboard", slice.len())
+                        } else {
+                            format!("Copied {} recent messages to clipboard", slice.len())
+                        };
+                        s.show_toast(msg, false, cx);
+                    } else {
+                        s.show_toast(
+                            t(lang, "Không thể ghi vào clipboard", "Could not copy to clipboard"),
+                            true,
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => {
+                    s.show_toast(format!("{}: {err}", t(lang, "Lỗi đọc tin nhắn", "Read failed")), true, cx);
+                }
+            }
+        });
+    })
+    .detach();
+}
 pub fn export_conversation(store: Entity<AppStore>, thread_id: String, cx: &mut App) {
     let (session_gen, lang, meta, initial_dir) = {
         let s = store.read(cx);

@@ -4585,7 +4585,10 @@ fn render_thread_row(
         sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
     }
 
-    let preview_full = if sender_prefix.is_empty() {
+    let privacy_mode = store.read(cx).privacy_mode;
+    let preview_full = if privacy_mode && !active {
+        "••••••••••••".to_string()
+    } else if sender_prefix.is_empty() {
         preview
     } else {
         format!("{sender_prefix}{preview}")
@@ -4625,7 +4628,7 @@ fn render_thread_row(
         .flex()
         .flex_col()
         .justify_center()
-        .gap(px(2.0))
+        .gap(px(3.5))
         .child(name_row)
         .child(sub_row);
 
@@ -4655,11 +4658,7 @@ fn render_thread_row(
     } else {
         gpui::transparent_black()
     };
-    let row_border = if active {
-        pal.mine_border
-    } else {
-        gpui::transparent_black()
-    };
+    let row_border = gpui::transparent_black();
     let hover_bg = if active {
         pal.accent_soft
     } else {
@@ -4689,6 +4688,7 @@ fn render_thread_row(
                 .id(ElementId::Name(SharedString::from(format!(
                     "{id_prefix}-{tid}"
                 ))))
+                .relative()
                 .w_full()
                 .h_full()
                 .overflow_hidden()
@@ -4700,6 +4700,17 @@ fn render_thread_row(
                 .flex()
                 .items_center()
                 .gap(px(10.0))
+                .when(active, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .w(px(3.0))
+                            .h(px(22.0))
+                            .rounded_r(px(3.0))
+                            .bg(pal.accent),
+                    )
+                })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_, _, cx| {

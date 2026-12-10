@@ -505,10 +505,11 @@ fn main() {
             .detach();
         }
 
-        // Khởi chạy event pump WS/Sync/Call/System + refresh định kỳ + kiểm tra cập nhật nền + khôi phục phiên.
+        // Khởi chạy event pump WS/Sync/Call/System + refresh định kỳ + nhắc việc + khôi phục phiên.
+        // Không tự gọi kiểm tra cập nhật upstream Zalux để tránh tốn kết nối TLS/RAM nền.
         app::events::start_event_pump(store.clone(), cx);
         app::events::start_periodic_refresh(store.clone(), cx);
-        app::updater_actions::start_background_update_check(store.clone(), cx);
+        app::productivity::start_reminder_loop(store.clone(), cx);
         app::events::boot_session(store.clone(), cx);
 
         // Mặc định đóng cửa sổ (nút X) luôn thu gọn xuống khay hệ thống; chỉ thoát hẳn khi người dùng
@@ -533,11 +534,11 @@ fn main() {
                 {
                     cx.quit();
                 } else if cx.windows().is_empty() {
-                    // Đang thu gọn xuống khay hệ thống: đợi 45s nếu người dùng chưa mở lại thì mới
-                    // thu gọn RAM có chọn lọc (giữ avatar + emoji + ảnh màn hình gần nhất để mở lại 0ms).
+                    // Đang thu gọn xuống khay hệ thống: đợi 15s nếu người dùng chưa mở lại thì
+                    // thu gọn RAM có chọn lọc (giữ avatar + emoji + ảnh gần nhất để mở lại 0ms).
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         cx.background_executor()
-                            .timer(std::time::Duration::from_secs(45))
+                            .timer(std::time::Duration::from_secs(15))
                             .await;
                         let _ = cx.update(|cx| {
                             if cx.windows().is_empty() && !system::is_quitting() {

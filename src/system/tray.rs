@@ -19,6 +19,7 @@ fn tray_notify() -> &'static tokio::sync::Notify {
 pub fn request_rebuild_menu() {
     MENU_DIRTY.store(true, ORDERING);
     tray_notify().notify_one();
+    platform::wake_sync();
 }
 
 static FOCUSED: AtomicBool = AtomicBool::new(true);
@@ -81,7 +82,13 @@ pub fn set_unread(total: i64) {
     if BADGE_TOTAL.swap(clamped, Ordering::SeqCst) != clamped {
         BADGE_DIRTY.store(true, Ordering::SeqCst);
         tray_notify().notify_one();
+        platform::wake_sync();
     }
+}
+
+pub fn notify_quit() {
+    tray_notify().notify_one();
+    platform::wake_sync();
 }
 
 pub fn unread_total() -> i64 {
@@ -295,6 +302,8 @@ pub fn rgba_to_premultiplied_bgra(rgba: &[u8]) -> Vec<u8> {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    pub fn wake_sync() {}
+
     use ksni::TrayMethods;
     use serde_json::json;
     use tracing::warn;
@@ -471,9 +480,9 @@ mod platform {
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
         HWND_MESSAGE, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        RegisterClassW, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER, WNDCLASSW,
     };
 
     use super::{
@@ -485,11 +494,23 @@ mod platform {
     use crate::system::{EventTx, window_state};
 
     const WM_TRAYICON: u32 = WM_USER + 1;
+    const WM_TRAY_SYNC: u32 = WM_USER + 2;
     const TRAY_UID: u32 = 1;
-    const TIMER_SYNC_ID: usize = 1;
     const CMD_SHOW_MAIN: usize = 1001;
     const CMD_SETTINGS: usize = 1002;
     const CMD_QUIT: usize = 1003;
+
+    static TRAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Đánh thức vòng lặp thông điệp Win32 tray theo sự kiện (0 timer polling khi rảnh).
+    pub fn wake_sync() {
+        let raw = TRAY_HWND.load(ORDERING);
+        if raw != 0 {
+            unsafe {
+                PostMessageW(raw as HWND, WM_TRAY_SYNC, 0, 0);
+            }
+        }
+    }
 
     fn wide_nul(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -701,13 +722,13 @@ mod platform {
                 }
 
                 BADGE_DIRTY.store(false, ORDERING);
+                TRAY_HWND.store(hwnd as usize, ORDERING);
                 TRAY_ALIVE.store(true, ORDERING);
                 note_installed();
-                SetTimer(hwnd, TIMER_SYNC_ID, 350, None);
 
                 let mut msg: MSG = core::mem::zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                    if msg.message == WM_TIMER && msg.wParam == TIMER_SYNC_ID {
+                    if msg.message == WM_TRAY_SYNC {
                         if crate::system::is_quitting() {
                             break;
                         }
@@ -730,11 +751,13 @@ mod platform {
                                 }
                             }
                         }
+                        continue;
                     }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
 
+                TRAY_HWND.store(0, ORDERING);
                 TRAY_ALIVE.store(false, ORDERING);
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 if !current_icon.is_null() {
@@ -748,6 +771,8 @@ mod platform {
 mod platform {
     use super::EVENT_TX;
     use crate::system::EventTx;
+
+    pub fn wake_sync() {}
 
     pub fn install(event_tx: EventTx) {
         let _ = EVENT_TX.set(event_tx);

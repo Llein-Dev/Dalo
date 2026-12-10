@@ -10,6 +10,7 @@ use crate::system::updater::{self, CheckOutcome, UpdatePhase};
 
 /// Khởi chạy kiểm tra cập nhật nền sau khi mở app (trễ 12 giây để không chặn khởi động)
 /// và lặp lại định kỳ mỗi 8 giờ nếu `auto_check_updates` đang bật.
+#[allow(dead_code)]
 pub fn start_background_update_check(store: Entity<AppStore>, cx: &mut App) {
     spawn_bg(async {
         updater::cleanup_stale_update_files();

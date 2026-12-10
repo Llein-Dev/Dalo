@@ -965,11 +965,19 @@ impl AppCore {
                 "Đã đạt giới hạn tối đa {MAX_SAVED_ACCOUNTS} tài khoản"
             ));
         }
-        // Dùng HttpClient mới độc lập cho luồng QR để không làm hỏng phiên hiện tại nếu hủy.
-        let client = HttpClient::builder()
-            .cookie_store(true)
-            .build()
-            .map_err(|e| e.to_string())?;
+        // Sao lưu cookie phiên hiện tại để khôi phục nếu người dùng hủy/hết hạn QR,
+        // đồng thời xoá sạch kho cookie `webqr` và dùng đúng `qr::http_client()` (HTTP/1.1 + PC_USER_AGENT)
+        // để người khác quét mã QR không bị dính cookie của tài khoản đang mở.
+        let prev_cookies = Self::lock(&self.cookies)
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        zalo_core::webqr::clear_cookies();
+        let client = qr::http_client().map_err(|e| {
+            if !prev_cookies.is_empty() {
+                zalo_core::webqr::seed_cookie_string(&prev_cookies);
+            }
+            e.to_string()
+        })?;
         let mut work_ctx = create_pc_context(None);
         work_ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
 
@@ -977,12 +985,15 @@ impl AppCore {
         let generation = self.next_qr_generation();
         self.set_last_status(json!({"state": "starting"}));
 
-        let begun = qr::request_qr(&client, &mut work_ctx)
-            .await
-            .map_err(|e| e.to_string())?;
+        let begun = qr::request_qr(&client, &mut work_ctx).await.map_err(|e| {
+            if !prev_cookies.is_empty() {
+                zalo_core::webqr::seed_cookie_string(&prev_cookies);
+            }
+            e.to_string()
+        })?;
         self.emit_status(json!({
             "state": "waiting",
-            "image": begun.qr_image_b64,
+            "qr_image": begun.qr_image_b64,
         }));
 
         let core = self.clone();
@@ -999,12 +1010,13 @@ impl AppCore {
                 timeout_secs,
                 interval_secs,
                 generation,
+                prev_cookies,
             )
             .await;
         });
 
         Ok(json!({
-            "image": begun.qr_image_b64,
+            "qr_image": begun.qr_image_b64,
             "timeout": begun.timeout_secs,
         }))
     }
@@ -1014,23 +1026,46 @@ impl AppCore {
         self,
         client: HttpClient,
         mut work_ctx: zalo_core::context::Context,
-        scan_url: String,
-        confirm_url: String,
+        mut scan_url: String,
+        mut confirm_url: String,
         timeout_secs: u64,
         interval_secs: u64,
         generation: u64,
+        prev_cookies: String,
     ) {
+        let restore_prev = |cookies: &str| {
+            if !cookies.is_empty() {
+                zalo_core::webqr::seed_cookie_string(cookies);
+            }
+        };
         let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(60));
         loop {
             if generation != self.current_qr_generation() || self.cancel_flag() {
+                restore_prev(&prev_cookies);
                 self.emit_status(json!({"state": "cancelled"}));
                 return;
             }
             if Instant::now() > deadline {
+                restore_prev(&prev_cookies);
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
             match qr::poll_scan(&client, &scan_url).await {
+                Ok(qr::QrStatus::NewQr {
+                    qr_image_b64,
+                    scan_url: s2,
+                    confirm_url: c2,
+                }) => {
+                    scan_url = s2;
+                    if !c2.is_empty() {
+                        confirm_url = c2;
+                    }
+                    self.emit_status(json!({
+                        "state": "waiting",
+                        "qr_image": qr_image_b64,
+                        "refreshed": true,
+                    }));
+                }
                 Ok(qr::QrStatus::Waiting) => {}
                 Ok(qr::QrStatus::Scanned { avatar, name }) => {
                     self.emit_status(json!({
@@ -1041,6 +1076,7 @@ impl AppCore {
                     break;
                 }
                 Ok(qr::QrStatus::Expired) => {
+                    restore_prev(&prev_cookies);
                     self.emit_status(json!({"state": "expired"}));
                     return;
                 }
@@ -1052,16 +1088,19 @@ impl AppCore {
         let confirm_deadline = deadline + Duration::from_secs(60);
         let confirm_data = loop {
             if generation != self.current_qr_generation() || self.cancel_flag() {
+                restore_prev(&prev_cookies);
                 self.emit_status(json!({"state": "cancelled"}));
                 return;
             }
             if Instant::now() > confirm_deadline {
+                restore_prev(&prev_cookies);
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
             match qr::poll_confirm(&client, &confirm_url).await {
                 Ok(qr::QrStatus::Confirmed(data)) => break data,
                 Ok(qr::QrStatus::Expired) => {
+                    restore_prev(&prev_cookies);
                     self.emit_status(json!({"state": "expired"}));
                     return;
                 }
@@ -1148,6 +1187,7 @@ impl AppCore {
                 }
             }
             Err(e) => {
+                restore_prev(&prev_cookies);
                 self.emit_status(json!({"state": "error", "message": e.to_string()}));
             }
         }
